@@ -1,0 +1,19 @@
+[Unit]
+Description=Least-loaded balancer in front of Strata (atlant + zeus)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/opt/strata-balancer/strata-balancer --config /opt/strata-balancer/config.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

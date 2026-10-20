@@ -1,0 +1,21 @@
+{
+  "listen": "0.0.0.0",
+  "port": 20129,
+  "poll_interval_s": 1.0,
+  "stick_ttl_s": 1800,
+  "connect_timeout_s": 5.0,
+  "read_timeout_s": 1800,
+  "down_cooldown_s": 10.0,
+  "backends": [
+    {
+      "name": "atlant",
+      "base_url": "http://127.0.0.1:48081",
+      "default_slots": 3
+    },
+    {
+      "name": "zeus",
+      "base_url": "http://10.0.33.2:8095",
+      "default_slots": 4
+    }
+  ]
+}
