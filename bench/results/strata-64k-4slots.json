@@ -1,0 +1,236 @@
+[
+ {
+  "tag": "strata-iq3s",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4796,
+  "decode_med": 40.5,
+  "ttft_med": 6.61,
+  "aggregate_med": 21.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     37.2
+    ],
+    "ttft": [
+     10.08
+    ],
+    "aggregate": 14.3,
+    "prompt_tokens": 4796
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     43.7
+    ],
+    "ttft": [
+     3.13
+    ],
+    "aggregate": 28.5,
+    "prompt_tokens": 4841
+   }
+  ]
+ },
+ {
+  "tag": "strata-iq3s",
+  "tokens": 2700,
+  "clients": 4,
+  "prompt_tokens": 4778,
+  "decode_med": 13.7,
+  "ttft_med": 8.68,
+  "aggregate_med": 37.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     14.3,
+     9.9,
+     12.2,
+     17.3
+    ],
+    "ttft": [
+     11.16,
+     3.13,
+     8.08,
+     14.29
+    ],
+    "aggregate": 35.2,
+    "prompt_tokens": 4778
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     12.9,
+     15.3,
+     18.6,
+     11.2
+    ],
+    "ttft": [
+     6.17,
+     9.3,
+     12.32,
+     3.03
+    ],
+    "aggregate": 39.4,
+    "prompt_tokens": 4810
+   }
+  ]
+ },
+ {
+  "tag": "strata-iq3s",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19385,
+  "decode_med": 42.7,
+  "ttft_med": 14.11,
+  "aggregate_med": 12.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     40.3
+    ],
+    "ttft": [
+     18.18
+    ],
+    "aggregate": 10.4,
+    "prompt_tokens": 19385
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     45.1
+    ],
+    "ttft": [
+     10.03
+    ],
+    "aggregate": 15.3,
+    "prompt_tokens": 19397
+   }
+  ]
+ },
+ {
+  "tag": "strata-iq3s",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19318,
+  "decode_med": 9.0,
+  "ttft_med": 25.62,
+  "aggregate_med": 18.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     5.6,
+     7.3,
+     18.2,
+     10.6
+    ],
+    "ttft": [
+     9.95,
+     20.68,
+     41.66,
+     31.58
+    ],
+    "aggregate": 18.4,
+    "prompt_tokens": 19318
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     18.0,
+     5.8,
+     10.6,
+     7.5
+    ],
+    "ttft": [
+     40.18,
+     10.06,
+     30.15,
+     20.09
+    ],
+    "aggregate": 18.9,
+    "prompt_tokens": 19321
+   }
+  ]
+ },
+ {
+  "tag": "strata-iq3s",
+  "tokens": 22000,
+  "clients": 1,
+  "prompt_tokens": 38629,
+  "decode_med": 46.5,
+  "ttft_med": 22.2,
+  "aggregate_med": 9.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     45.2
+    ],
+    "ttft": [
+     24.27
+    ],
+    "aggregate": 8.3,
+    "prompt_tokens": 38629
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     47.7
+    ],
+    "ttft": [
+     20.12
+    ],
+    "aggregate": 10.1,
+    "prompt_tokens": 38718
+   }
+  ]
+ },
+ {
+  "tag": "strata-iq3s",
+  "tokens": 22000,
+  "clients": 4,
+  "prompt_tokens": 38793,
+  "decode_med": 9.5,
+  "ttft_med": 63.22,
+  "aggregate_med": 8.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     10.0,
+     9.0,
+     8.8,
+     37.8
+    ],
+    "ttft": [
+     21.78,
+     79.47,
+     51.2,
+     107.26
+    ],
+    "aggregate": 8.6,
+    "prompt_tokens": 38793
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     5.8,
+     9.8,
+     9.2,
+     38.0
+    ],
+    "ttft": [
+     19.82,
+     74.46,
+     47.74,
+     101.5
+    ],
+    "aggregate": 8.7,
+    "prompt_tokens": 38656
+   }
+  ]
+ }
+]

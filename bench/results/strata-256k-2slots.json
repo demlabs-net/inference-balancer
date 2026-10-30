@@ -1,0 +1,212 @@
+[
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4804,
+  "decode_med": 32.4,
+  "ttft_med": 5.87,
+  "aggregate_med": 18.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     32.7
+    ],
+    "ttft": [
+     7.12
+    ],
+    "aggregate": 17.2,
+    "prompt_tokens": 4804
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     32.0
+    ],
+    "ttft": [
+     4.61
+    ],
+    "aggregate": 20.4,
+    "prompt_tokens": 4838
+   }
+  ]
+ },
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4865,
+  "decode_med": 44.4,
+  "ttft_med": 8.41,
+  "aggregate_med": 30.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     20.0,
+     66.6
+    ],
+    "ttft": [
+     4.23,
+     15.32
+    ],
+    "aggregate": 25.1,
+    "prompt_tokens": 4865
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     63.4,
+     27.6
+    ],
+    "ttft": [
+     10.13,
+     3.96
+    ],
+    "aggregate": 36.1,
+    "prompt_tokens": 4791
+   }
+  ]
+ },
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19364,
+  "decode_med": 97.2,
+  "ttft_med": 7.97,
+  "aggregate_med": 23.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     92.7
+    ],
+    "ttft": [
+     7.94
+    ],
+    "aggregate": 23.9,
+    "prompt_tokens": 19364
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     101.6
+    ],
+    "ttft": [
+     8.0
+    ],
+    "aggregate": 22.6,
+    "prompt_tokens": 19220
+   }
+  ]
+ },
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19295,
+  "decode_med": 49.3,
+  "ttft_med": 18.29,
+  "aggregate_med": 15.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     87.9,
+     14.8
+    ],
+    "ttft": [
+     28.42,
+     8.07
+    ],
+    "aggregate": 15.7,
+    "prompt_tokens": 19295
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     14.6,
+     80.0
+    ],
+    "ttft": [
+     8.04,
+     28.62
+    ],
+    "aggregate": 16.1,
+    "prompt_tokens": 19284
+   }
+  ]
+ },
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 22000,
+  "clients": 1,
+  "prompt_tokens": 38642,
+  "decode_med": 58.6,
+  "ttft_med": 20.31,
+  "aggregate_med": 8.7,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     104.4
+    ],
+    "ttft": [
+     20.37
+    ],
+    "aggregate": 11.2,
+    "prompt_tokens": 38642
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     12.8
+    ],
+    "ttft": [
+     20.25
+    ],
+    "aggregate": 6.2,
+    "prompt_tokens": 38570
+   }
+  ]
+ },
+ {
+  "tag": "strata-256k-2slots",
+  "tokens": 22000,
+  "clients": 2,
+  "prompt_tokens": 38489,
+  "decode_med": 38.0,
+  "ttft_med": 67.28,
+  "aggregate_med": 5.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     15.6,
+     59.5
+    ],
+    "ttft": [
+     64.11,
+     99.12
+    ],
+    "aggregate": 4.6,
+    "prompt_tokens": 38489
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     13.3,
+     63.7
+    ],
+    "ttft": [
+     20.08,
+     85.82
+    ],
+    "aggregate": 5.7,
+    "prompt_tokens": 38602
+   }
+  ]
+ }
+]
