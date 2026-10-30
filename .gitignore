@@ -2,3 +2,4 @@
 /target-linux
 /target-linux-build.log
 Cargo.lock
+.env
