@@ -1,0 +1,108 @@
+[
+ {
+  "tag": "qwen27b-19k",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19340,
+  "decode_med": 14.8,
+  "ttft_med": 47.84,
+  "aggregate_med": 15.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     7.3,
+     10.8,
+     20.8,
+     19.4
+    ],
+    "ttft": [
+     31.15,
+     42.84,
+     54.44,
+     52.53
+    ],
+    "aggregate": 15.3,
+    "prompt_tokens": 19340
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     7.0,
+     21.6,
+     19.5,
+     9.6
+    ],
+    "ttft": [
+     30.26,
+     55.6,
+     54.99,
+     40.98
+    ],
+    "aggregate": 15.0,
+    "prompt_tokens": 19407
+   }
+  ]
+ },
+ {
+  "tag": "qwen27b-19k",
+  "tokens": 11000,
+  "clients": 8,
+  "prompt_tokens": 19300,
+  "decode_med": 5.4,
+  "ttft_med": 77.31,
+  "aggregate_med": 16.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     2.7,
+     3.7,
+     4.9,
+     3.2,
+     10.0,
+     6.1,
+     17.7,
+     15.1
+    ],
+    "ttft": [
+     31.18,
+     54.54,
+     72.02,
+     43.0,
+     100.27,
+     83.63,
+     110.94,
+     108.99
+    ],
+    "aggregate": 16.3,
+    "prompt_tokens": 19300
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     2.7,
+     3.2,
+     4.8,
+     3.6,
+     5.8,
+     10.3,
+     15.6,
+     17.6
+    ],
+    "ttft": [
+     31.09,
+     42.82,
+     70.98,
+     53.45,
+     82.61,
+     100.3,
+     109.6,
+     111.17
+    ],
+    "aggregate": 16.2,
+    "prompt_tokens": 19227
+   }
+  ]
+ }
+]

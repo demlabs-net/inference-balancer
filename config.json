@@ -10,12 +10,21 @@
     {
       "name": "atlant",
       "base_url": "http://127.0.0.1:48081",
-      "default_slots": 3
+      "default_slots": 1,
+      "kind": "strata"
     },
     {
       "name": "zeus",
       "base_url": "http://10.0.33.2:8095",
-      "default_slots": 4
+      "default_slots": 1,
+      "kind": "strata"
+    },
+    {
+      "name": "spark",
+      "base_url": "http://10.0.33.2:8096",
+      "default_slots": 2,
+      "kind": "vllm",
+      "hw_url": "http://10.0.33.2:8097/hw"
     }
   ]
 }

@@ -290,12 +290,23 @@ function engineTps(e) {
 function engineHit(e) {
   const rs = (e.metrics && e.metrics.requests) || [];
   const hs = rs.map((r) => r.hit_rate).filter((x) => typeof x === "number").slice(0, 12);
-  return { value: hs.length ? hs.reduce((a, b) => a + b, 0) / hs.length : null, n: hs.length };
+  if (hs.length) return { value: hs.reduce((a, b) => a + b, 0) / hs.length, n: hs.length };
+  // vLLM backends: prefix-cache hit ratio is the nearest analogue.
+  const v = e.metrics && e.metrics.vllm;
+  if (v && v.prefix_cache_queries > 0) {
+    return { value: v.prefix_cache_hits / v.prefix_cache_queries, n: 1 };
+  }
+  return { value: null, n: 0 };
 }
 function enginePcie(e) {
   const rs = (e.metrics && e.metrics.requests) || [];
   const ps = rs.map((r) => r.pcie_share).filter((x) => typeof x === "number").slice(0, 12);
-  return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : null;
+  if (ps.length) return ps.reduce((a, b) => a + b, 0) / ps.length;
+  // vLLM backends: show MTP acceptance instead — the rate this engine is
+  // trading draft compute for generated tokens.
+  const v = e.metrics && e.metrics.vllm;
+  if (v && v.spec_draft_tokens > 0) return v.spec_accepted_tokens / v.spec_draft_tokens;
+  return null;
 }
 function hwOf(e) {
   const hw = (e.metrics && e.metrics.hardware) || {};
@@ -465,11 +476,20 @@ function updateCard(name, e, hb, nowSec, record = true) {
   st.className = "badge " + (!up ? "down" : cooling ? "cooldown"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
-  $("#cap-" + name).innerHTML = `${busySlots}/${requested} busy · free ${Math.max(0, requested - busySlots)}<br>outside ${outside} · adm ${waiting} · slot ${slotWait}<br>done ${served} · ${compact(outTokens)} tok`;
+  const kv = e.metrics && e.metrics.vllm && e.metrics.vllm.kv_cache_usage;
+  $("#cap-" + name).innerHTML = `${busySlots}/${requested} busy · free ${Math.max(0, requested - busySlots)}<br>outside ${outside} · adm ${waiting} · slot ${slotWait}<br>done ${served} · ${compact(outTokens)} tok${typeof kv === "number" ? ` · <span title="vLLM KV pool usage">KV ${pct(kv)}</span>` : ""}`;
   $("#tps-" + name).textContent = fmt(tps, 1);
   $("#pref-" + name).textContent = fmt(prefill, 0);
   $("#hit-" + name).textContent = pct(hit);
   $("#pcie-" + name).textContent = pct(pcie);
+  if (e.kind === "vllm") {
+    // The same tiles carry vLLM-side analogues: prefix-cache reuse and MTP
+    // acceptance (see engineHit/enginePcie).
+    const hitK = $("#hit-" + name).previousElementSibling;
+    const pcieK = $("#pcie-" + name).previousElementSibling;
+    if (hitK) hitK.textContent = "Prefix cache";
+    if (pcieK) pcieK.textContent = "MTP accept";
+  }
 
   // slots
   const slotsBox = $("#slots-" + name);
@@ -547,8 +567,12 @@ function updateCard(name, e, hb, nowSec, record = true) {
     // tok_s is a whole-request mean since the first token and is shown as "avg" below.
     box.querySelector(".tps").textContent = ss === "decoding"
       ? (curTps != null ? fmt(curTps, 1) : "—") : "—";
-    box.querySelector(".sub").textContent = ss === "idle" ? "held " + (s.held_tokens || 0) + " tok"
-      : `avg ${fmt(s.tok_s, 1)} · ${gen} gen · ${s.prompt_tokens || 0} prompt · ${fmt(s.elapsed_s, 1)}s`;
+    // vLLM slots carry no per-slot counters (synthetic state): say "in use"
+    // instead of the meaningless "held 0 tok" / all-zero stats line.
+    box.querySelector(".sub").textContent = e.kind === "vllm"
+      ? (ss === "idle" ? "free" : "in use")
+      : (ss === "idle" ? "held " + (s.held_tokens || 0) + " tok"
+        : `avg ${fmt(s.tok_s, 1)} · ${gen} gen · ${s.prompt_tokens || 0} prompt · ${fmt(s.elapsed_s, 1)}s`);
     const bar = box.querySelector(".bar i");
     // 60 tok/s is the nominal single-slot ceiling on this hardware; the bar
     // shows how far the slot is from it (a raw % of 100 would hide 3–10 tok/s).
