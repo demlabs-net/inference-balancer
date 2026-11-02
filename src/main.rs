@@ -1489,6 +1489,94 @@ fn dashboard_allowed(balancer: &Balancer, headers: &HeaderMap) -> bool {
     false
 }
 
+/// The balancer's own Prometheus metrics. `/metrics` stays a passthrough to the
+/// backends (existing scrapers depend on it), so this lives on its own path.
+async fn prometheus_metrics(State(balancer): State<Arc<Balancer>>) -> Response {
+    let health = balancer.health().await;
+    let snapshots: Vec<(String, BackendState)> = {
+        let states = balancer.states.read().await;
+        balancer
+            .backends
+            .iter()
+            .filter_map(|b| states.get(&b.name).map(|s| (b.name.clone(), s.clone())))
+            .collect()
+    };
+    let groups = balancer.model_groups(&snapshots);
+    let mut out = String::with_capacity(4096);
+    out.push_str("# HELP inference_balancer_up Backend reachable (1) or not (0).\n");
+    out.push_str("# TYPE inference_balancer_up gauge\n");
+    for (metric, key) in [
+        ("inference_balancer_busy_slots", "busy"),
+        ("inference_balancer_capacity_slots", "gate_slots"),
+        ("inference_balancer_inflight", "inflight"),
+        ("inference_balancer_draining", "draining"),
+    ] {
+        out.push_str(&format!(
+            "# HELP {metric} Inference balancer {key} per node.\n# TYPE {metric} gauge\n"
+        ));
+    }
+    for b in health.get("backends").and_then(Value::as_array).into_iter().flatten() {
+        let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+        out.push_str(&format!(
+            "inference_balancer_up{{node=\"{name}\",kind=\"{}\"}} {}\n",
+            b.get("kind").and_then(Value::as_str).unwrap_or(""),
+            if b.get("up").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 }
+        ));
+        for (metric, key) in [
+            ("inference_balancer_busy_slots", "busy"),
+            ("inference_balancer_capacity_slots", "gate_slots"),
+            ("inference_balancer_inflight", "inflight"),
+            ("inference_balancer_draining", "draining"),
+        ] {
+            let value = if key == "draining" {
+                if balancer.draining(name) { 1.0 } else { 0.0 }
+            } else {
+                b.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+            };
+            out.push_str(&format!("{metric}{{node=\"{name}\"}} {value}\n"));
+        }
+    }
+    out.push_str("# HELP inference_balancer_queue_waiting Requests parked in the proxy queue.\n# TYPE inference_balancer_queue_waiting gauge\n");
+    out.push_str(&format!(
+        "inference_balancer_queue_waiting {}\n",
+        balancer.queued_here.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP inference_balancer_paused Global admissions pause (1 = paused).\n# TYPE inference_balancer_paused gauge\n");
+    out.push_str(&format!(
+        "inference_balancer_paused {}\n",
+        if balancer.paused() { 1 } else { 0 }
+    ));
+    out.push_str("# HELP inference_balancer_sticky_conversations Pinned conversations.\n# TYPE inference_balancer_sticky_conversations gauge\n");
+    out.push_str(&format!(
+        "inference_balancer_sticky_conversations {}\n",
+        balancer.sticky.read().await.len()
+    ));
+    out.push_str("# HELP inference_balancer_model_tps Decode tokens/s per model (2 s window).\n# TYPE inference_balancer_model_tps gauge\n");
+    out.push_str("# HELP inference_balancer_model_busy_slots Busy slots per model.\n# TYPE inference_balancer_model_busy_slots gauge\n");
+    out.push_str("# HELP inference_balancer_model_capacity_slots Capacity per model.\n# TYPE inference_balancer_model_capacity_slots gauge\n");
+    for g in &groups {
+        let label = g.get("label").and_then(Value::as_str).unwrap_or("?");
+        let label = label.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "inference_balancer_model_tps{{model=\"{label}\"}} {:.1}\n",
+            g.get("tps").and_then(Value::as_f64).unwrap_or(0.0)
+        ));
+        out.push_str(&format!(
+            "inference_balancer_model_busy_slots{{model=\"{label}\"}} {}\n",
+            g.get("busy").and_then(Value::as_u64).unwrap_or(0)
+        ));
+        out.push_str(&format!(
+            "inference_balancer_model_capacity_slots{{model=\"{label}\"}} {}\n",
+            g.get("capacity").and_then(Value::as_u64).unwrap_or(0)
+        ));
+    }
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        out,
+    )
+        .into_response()
+}
+
 async fn dashboard_page(
     State(balancer): State<Arc<Balancer>>,
     Query(auth): Query<DashboardAuthQuery>,
@@ -3023,6 +3111,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/dashboard", get(dashboard_page))
         .route("/api/dashboard", get(dashboard_api))
+        .route("/balancer/metrics", get(prometheus_metrics))
         .route("/admin", get(admin_page))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/validate", post(admin_validate))

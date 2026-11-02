@@ -85,7 +85,8 @@ GET  /api/admin/diagnostics
 ```
 
 Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
-`/dashboard`, `/admin`.
+`/dashboard`, `/admin`. The balancer's own Prometheus metrics are at
+`/balancer/metrics`; `/metrics` remains a passthrough to the backends.
 
 ## Benchmarks
 
