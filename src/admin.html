@@ -139,7 +139,7 @@
         <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
           <input id="fHw" placeholder="http://host:8097/hw"></div>
         <div class="field"><label>API key <span class="hint" data-tip="Optional bearer token sent to this node on every probe and proxied request. Clients of the balancer keep their own key.">?</span></label>
-          <input id="fKey" type="password" placeholder="leave empty for none"></div>
+          <input id="fKey" type="password" placeholder="*** = keep current, empty = remove"></div>
       </div>
       <div class="row" style="margin-top:8px">
         <button id="testNodeBtn" title="Probe the node without saving: /v1/models, plus /v1/status or /metrics">check connection</button>
@@ -175,7 +175,7 @@
         <div class="field"><label>Down cooldown, s <span class="hint" data-tip="After a failed request the node is skipped this long while health probes decide whether it recovered.">?</span></label><input id="sCooldown" type="number" min="0"></div>
         <div class="field"><label>Connect timeout, s <span class="hint" data-tip="TCP/socket connect timeout to a node.">?</span></label><input id="sConnect" type="number" min="0"></div>
         <div class="field"><label>Read timeout, s <span class="hint" data-tip="How long a streaming response may stay idle before it is considered failed.">?</span></label><input id="sRead" type="number" min="0"></div>
-        <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /admin (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="empty = open"></div>
+        <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /admin (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="*** = keep current, empty = open"></div>
       </div>
       <div class="row" style="margin-top:8px">
         <button id="saveSettingsBtn" class="primary">save settings</button>
@@ -249,6 +249,7 @@ let state = null;
 let draft = null;       // working copy of config
 let editing = null;     // index in draft.backends, null = new
 let nodeTypes = [];
+let dirty = false;
 
 function toast(msg, bad) {
   const el = $("#toast");
@@ -285,7 +286,10 @@ function slotsOf(b) { return typeof b.default_slots === "number" ? b.default_slo
 
 function renderWarn() {
   const auth = state.auth || {};
-  if (auth.warning) { $("#warn").textContent = "⚠ " + auth.warning; $("#warn").style.display = "block"; }
+  const notes = [];
+  if (auth.warning) notes.push(auth.warning);
+  if (state.config_error) notes.push(state.config_error);
+  if (notes.length) { $("#warn").textContent = "⚠ " + notes.join(" · "); $("#warn").style.display = "block"; }
   else $("#warn").style.display = "none";
   $("#authPill").textContent = auth.token_required ? "token on" : "token off";
   $("#authPill").className = "pill " + (auth.token_required ? "up" : "warnc");
@@ -383,6 +387,7 @@ function saveNode() {
   else draft.backends[editing] = Object.assign({}, draft.backends[editing], node);
   $("#editorPanel").style.display = "none";
   editing = null;
+  dirty = true;
   renderNodes();
   renderRaw();
   toast("node saved locally — press apply & restart to activate");
@@ -400,6 +405,7 @@ async function saveConfig(apply) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ config: draft, apply: !!apply }),
     });
+    dirty = false;
     showOk(r.message || "saved");
     toast((r.message || "saved") + (r.backup ? "\nbackup: " + r.backup : ""));
     if (r.restarting) waitForRestart();
@@ -463,6 +469,7 @@ function saveSettings(apply) {
   draft.read_timeout_s = Number($("#sRead").value || 0);
   const token = $("#sToken").value.trim();
   if (token) draft.dashboard_token = token; else delete draft.dashboard_token;
+  dirty = true;
   renderRaw();
   saveConfig(apply);
 }
@@ -550,7 +557,7 @@ $("#nodeRows").addEventListener("click", async (ev) => {
   if (act === "edit") return openEditor(i);
   if (act === "remove") {
     if (!confirm("Remove node '" + (draft.backends[i] || {}).name + "' from the config? Apply & restart to activate.")) return;
-    draft.backends.splice(i, 1); renderNodes(); renderRaw(); return;
+    draft.backends.splice(i, 1); dirty = true; renderNodes(); renderRaw(); return;
   }
   if (act === "drain") {
     const b = draft.backends[i] || {};
@@ -613,19 +620,28 @@ $("#useRawBtn").addEventListener("click", () => {
     const cfg = JSON.parse($("#rawConfig").value);
     draft = cfg;
     if (!draft.backends) draft.backends = [];
+    dirty = true;
     renderNodes(); renderSettings();
     showOk("raw JSON loaded into the editor");
   } catch (e) { showErr("invalid JSON: " + (e.message || e)); }
 });
-$("#loadRawBtn").addEventListener("click", () => { draft = JSON.parse(JSON.stringify(state.config || {})); if (!draft.backends) draft.backends = []; renderRaw(); renderNodes(); renderSettings(); showOk("loaded the file on disk"); });
-$("#reloadBtn").addEventListener("click", () => loadState());
+$("#loadRawBtn").addEventListener("click", () => { draft = JSON.parse(JSON.stringify(state.config || {})); if (!draft.backends) draft.backends = []; dirty = true; renderRaw(); renderNodes(); renderSettings(); showOk("loaded the file on disk"); });
+$("#reloadBtn").addEventListener("click", () => { dirty = false; loadState(); });
+document.querySelectorAll("#tab-settings input, #tab-settings textarea, #editorPanel input, #editorPanel select").forEach((el) => {
+  el.addEventListener("input", () => { dirty = true; });
+  el.addEventListener("change", () => { dirty = true; });
+});
 
 loadState().then(() => {
   const hash = (location.hash || "").replace("#", "");
   if (["settings", "diagnostics", "help"].includes(hash)) activateTab(hash);
   if (hash === "add") { activateTab("nodes"); openEditor(null); }
 });
-setInterval(() => { if (state && document.visibilityState === "visible") loadState(); }, 5000);
+// Do not clobber unsaved form/raw edits with the periodic refresh.
+setInterval(() => {
+  if (state && document.visibilityState === "visible" && !dirty
+      && $("#editorPanel").style.display === "none") loadState();
+}, 5000);
 </script>
 </body>
 </html>

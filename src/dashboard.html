@@ -344,9 +344,10 @@ function updateCard(name, e, hb, nowSec) {
   cards[name].classList.toggle("down", !up);
   const cooling = up && hb.usable === false;
   const kvFull = up && hb.kv_full === true;
+  const drained = up && hb.draining === true;
   const badge = $("#state-" + name);
-  badge.textContent = !up ? "down" : cooling ? "cooldown" : kvFull ? "kv full" : state;
-  badge.className = "badge " + (!up ? "down" : cooling ? "cooldown" : kvFull ? "kvfull"
+  badge.textContent = !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
+  badge.className = "badge " + (!up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
   $("#sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;

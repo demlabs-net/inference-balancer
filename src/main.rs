@@ -429,6 +429,8 @@ struct Balancer {
     config_path: PathBuf,
     /// Global admin switch: every inference request is refused while paused.
     paused: AtomicBool,
+    /// One hyper client per Unix socket path (connection pooling per node).
+    unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
 }
 
 impl Balancer {
@@ -438,25 +440,11 @@ impl Balancer {
     }
 
     fn new_at(cfg: Config, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
-        if cfg.backends.is_empty() {
-            anyhow::bail!("config has no backends");
-        }
-        let mut seen = HashSet::new();
-        for backend in &cfg.backends {
-            if !seen.insert(backend.name.clone()) {
-                anyhow::bail!("duplicate backend name: {}", backend.name);
-            }
-        }
-        if let Some(token) = cfg.dashboard_token.as_deref() {
-            if !token.is_empty()
-                && !token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
-            {
-                anyhow::bail!(
-                    "dashboard_token must contain only letters, digits, '-', '.', '_' or '~'"
-                );
-            }
+        // Refuse to start with a config the admin would reject: a hand-edited
+        // endpoint or kind must not silently turn into "route nowhere".
+        let errors = validate_config(&cfg);
+        if !errors.is_empty() {
+            anyhow::bail!("invalid config:\n{}", errors.join("\n"));
         }
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs_f64(cfg.connect_timeout_s))
@@ -486,6 +474,7 @@ impl Balancer {
             started: Instant::now(),
             config_path,
             paused: AtomicBool::new(false),
+            unix_clients: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -513,6 +502,17 @@ impl Balancer {
 
     fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    fn unix_client_for(&self, sock: &str) -> HyperClient<UnixConnector, Full<Bytes>> {
+        let mut clients = self
+            .unix_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clients
+            .entry(sock.to_string())
+            .or_insert_with(unix_client)
+            .clone()
     }
 
 
@@ -680,6 +680,11 @@ impl Balancer {
         exclude: Option<&str>,
         model: Option<&str>,
     ) -> Option<(String, InflightGuard)> {
+        // A global pause must also hold retries/failovers, not only new
+        // requests entering through proxy_handler.
+        if self.paused() {
+            return None;
+        }
         let mut states = self.states.write().await;
         let down = self.down_until.read().await;
         let fits = |states: &HashMap<String, BackendState>, name: &str| -> bool {
@@ -904,7 +909,7 @@ impl Balancer {
     ) -> anyhow::Result<(u16, HeaderMap, Bytes)> {
         let dur = Duration::from_secs_f64(timeout_s);
         if let Some(sock) = backend.unix_path() {
-            let client = unix_client();
+            let client = self.unix_client_for(sock);
             let uri = UnixUri::new(sock, path);
             let mut builder = hyper::Request::builder()
                 .method(hyper::Method::GET)
@@ -1303,6 +1308,15 @@ impl Balancer {
             // Capacity is a static gate, not a live signal: a down engine
             // still counts towards the model's advertised slots.
             acc.capacity += cfg.default_slots;
+            // Cumulative counters survive a temporary outage: excluding them
+            // would make the dashboard's "done" count go down.
+            if let Some(totals) = state.detail.get("totals") {
+                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
+                acc.output_tokens += totals
+                    .get("output_tokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+            }
             if !state.up {
                 continue;
             }
@@ -1324,10 +1338,6 @@ impl Balancer {
             acc.busy += state.busy_slots.max(self.inflight(name));
             acc.waiting += state.waiting;
             acc.outside += state.outside;
-            if let Some(totals) = state.detail.get("totals") {
-                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
-                acc.output_tokens += totals.get("output_tokens").and_then(Value::as_f64).unwrap_or(0.0);
-            }
             if let Some(kv) = state
                 .detail
                 .get("vllm")
@@ -1420,6 +1430,7 @@ impl Balancer {
                 "models": s.models,
                 "max_context": s.max_context,
                 "kv_full": kv_full(&s),
+                "draining": self.draining(&b.name),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
             }));
@@ -1720,6 +1731,18 @@ fn validate_config(cfg: &Config) -> Vec<String> {
     if cfg.port == 0 {
         errors.push("port must be between 1 and 65535".to_string());
     }
+    if let Some(token) = cfg.dashboard_token.as_deref() {
+        if !token.is_empty()
+            && !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+        {
+            errors.push(
+                "dashboard_token may contain only letters, digits, '-', '.', '_' or '~'"
+                    .to_string(),
+            );
+        }
+    }
     for (label, value) in [
         ("poll_interval_s", cfg.poll_interval_s),
         ("stick_ttl_s", cfg.stick_ttl_s),
@@ -1808,11 +1831,111 @@ fn node_types() -> Value {
     ])
 }
 
-fn read_config_json(path: &PathBuf) -> Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| json!({}))
+fn read_config_checked(path: &PathBuf) -> (Value, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(value) => (value, None),
+            Err(err) => (
+                json!({}),
+                Some(format!("config file does not parse: {err}")),
+            ),
+        },
+        Err(err) => (json!({}), Some(format!("cannot read config file: {err}"))),
+    }
+}
+
+/// The admin state must not hand secrets back to the browser: masks are shown
+/// as `***` and restored server-side when the config is saved unchanged.
+fn redact_config(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if object
+        .get("dashboard_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty())
+    {
+        object.insert("dashboard_token".to_string(), json!("***"));
+    }
+    if let Some(backends) = object.get_mut("backends").and_then(Value::as_array_mut) {
+        for backend in backends {
+            if let Some(map) = backend.as_object_mut() {
+                if map
+                    .get("api_key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+                {
+                    map.insert("api_key".to_string(), json!("***"));
+                }
+            }
+        }
+    }
+}
+
+/// Put the real secrets back when the editor sends the masked value. An empty
+/// string still means "remove this key"; only `***` means "keep it".
+fn restore_secrets(incoming: &mut Value, current: &Value) {
+    let (Some(inc), Some(cur)) = (incoming.as_object_mut(), current.as_object()) else {
+        return;
+    };
+    let current_token = cur
+        .get("dashboard_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty());
+    match inc.get("dashboard_token").and_then(Value::as_str) {
+        Some("***") => match current_token {
+            Some(token) => {
+                inc.insert("dashboard_token".to_string(), json!(token));
+            }
+            None => {
+                inc.remove("dashboard_token");
+            }
+        },
+        Some("") => {
+            inc.remove("dashboard_token");
+        }
+        _ => {}
+    }
+    let current_keys: HashMap<String, String> = cur
+        .get("backends")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|b| {
+                    Some((
+                        b.get("name")?.as_str()?.to_string(),
+                        b.get("api_key")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(backends) = inc.get_mut("backends").and_then(Value::as_array_mut) {
+        for backend in backends {
+            let Some(map) = backend.as_object_mut() else {
+                continue;
+            };
+            let name = map
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match map.get("api_key").and_then(Value::as_str) {
+                Some("***") => match current_keys.get(&name) {
+                    Some(key) => {
+                        map.insert("api_key".to_string(), json!(key));
+                    }
+                    None => {
+                        map.remove("api_key");
+                    }
+                },
+                Some("") => {
+                    map.remove("api_key");
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn list_backups(path: &PathBuf) -> Vec<Value> {
@@ -1851,7 +1974,10 @@ fn backup_config(path: &PathBuf) -> anyhow::Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
-    let stamp = unix_now() as u64;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let name = format!("config.json.bak-{stamp}");
     let target = path.with_file_name(&name);
     std::fs::copy(path, &target)?;
@@ -1976,12 +2102,15 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
         .dashboard_token
         .as_deref()
         .is_some_and(|t| !t.is_empty());
+    let (mut config, config_error) = read_config_checked(&balancer.config_path);
+    redact_config(&mut config);
     (
         [(header::CACHE_CONTROL, "no-store")],
         axum::Json(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "config_path": balancer.config_path.display().to_string(),
-            "config": read_config_json(&balancer.config_path),
+            "config": config,
+            "config_error": config_error,
             "backends": backends,
             "paused": balancer.paused(),
             "queue_waiting": balancer.queued_here.load(Ordering::Relaxed),
@@ -2051,7 +2180,11 @@ async fn admin_test(
                 return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": format!("unknown node '{name}'")}))).into_response()
             }
         }
-    } else if let Some(node) = body.node {
+    } else if let Some(mut node) = body.node {
+        // A draft that keeps the masked key tests with the node's real key.
+        if node.api_key.as_deref() == Some("***") {
+            node.api_key = balancer.backend(&node.name).and_then(|b| b.api_key.clone());
+        }
         backend_from_cfg(&node)
     } else {
         return (
@@ -2149,7 +2282,12 @@ async fn admin_put_config(
     if !admin_allowed(&balancer, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
-    let cfg: Config = match serde_json::from_value(body.config.clone()) {
+    // The browser only ever sees masked secrets; put the real values back
+    // when the editor did not change them.
+    let mut incoming = body.config;
+    let (current, _) = read_config_checked(&balancer.config_path);
+    restore_secrets(&mut incoming, &current);
+    let cfg: Config = match serde_json::from_value(incoming.clone()) {
         Ok(cfg) => cfg,
         Err(err) => {
             return (
@@ -2184,7 +2322,7 @@ async fn admin_put_config(
                 .into_response()
         }
     };
-    let text = match serde_json::to_string_pretty(&body.config) {
+    let text = match serde_json::to_string_pretty(&incoming) {
         Ok(text) => text,
         Err(err) => {
             return (
@@ -2995,7 +3133,7 @@ async fn forward_inner(
     if let Some(sock) = backend.unix_path() {
         // Local IPC: HTTP/1.1 over a Unix domain socket. The URI's authority
         // is a placeholder; hyperlocal's connector owns the socket.
-        let client = unix_client();
+        let client = balancer.unix_client_for(sock);
         let uri = UnixUri::new(sock, path);
         let mut request = hyper::Request::builder()
             .method(parts.method.clone())
@@ -3008,7 +3146,11 @@ async fn forward_inner(
                 hyper::header::HeaderValue::from_str(&format!("Bearer {key}"))?,
             );
         }
-        let response = client.request(request).await?;
+        let response = timeout(
+            Duration::from_secs_f64(balancer.cfg.read_timeout_s.max(1.0)),
+            client.request(request),
+        )
+        .await??;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let stream = response
@@ -3390,6 +3532,34 @@ mod tests {
         assert_eq!(pick(&balancer, None).await, Some("atlant".into()));
     }
 
+    #[test]
+    fn admin_state_masks_and_restores_secrets() {
+        let original = json!({
+            "dashboard_token": "tok",
+            "backends": [{"name": "a", "api_key": "k1"}, {"name": "b"}]
+        });
+        let mut shown = original.clone();
+        redact_config(&mut shown);
+        assert_eq!(shown["dashboard_token"], "***");
+        assert_eq!(shown["backends"][0]["api_key"], "***");
+        assert!(shown["backends"][1].get("api_key").is_none());
+        restore_secrets(&mut shown, &original);
+        assert_eq!(shown["dashboard_token"], "tok");
+        assert_eq!(shown["backends"][0]["api_key"], "k1");
+        // An explicit empty value removes the secret instead of restoring it.
+        let mut cleared = json!({
+            "dashboard_token": "",
+            "backends": [{"name": "a", "api_key": ""}]
+        });
+        restore_secrets(&mut cleared, &original);
+        assert!(cleared.get("dashboard_token").is_none());
+        assert!(cleared["backends"][0].get("api_key").is_none());
+        // A new node never inherits another node's key.
+        let mut fresh = json!({"backends": [{"name": "c", "api_key": "***"}]});
+        restore_secrets(&mut fresh, &original);
+        assert!(fresh["backends"][0].get("api_key").is_none());
+    }
+
     #[tokio::test]
     async fn model_groups_split_tps_by_model() {
         let cfg: Config = serde_json::from_str(
@@ -3414,7 +3584,7 @@ mod tests {
             b.up = false;
             b.model = Some("flash".into());
             // A down engine keeps its last metrics: they must not count.
-            b.detail = Arc::new(json!({"live": {"tok_s": 999.0}}));
+            b.detail = Arc::new(json!({"live": {"tok_s": 999.0}, "totals": {"requests": 5.0, "output_tokens": 50.0}}));
             let c = states.get_mut("c").unwrap();
             c.up = true;
             c.busy_slots = 3;
@@ -3435,6 +3605,8 @@ mod tests {
         assert_eq!(flash["tps"], 100.0);
         assert_eq!(flash["busy"], 1);
         assert_eq!(flash["capacity"], 2);
+        // Cumulative counters from a down engine are kept, live TPS is not.
+        assert_eq!(flash["served"], 15.0);
         assert_eq!(flash["hit"]["kind"], "expert");
         assert!((flash["hit"]["value"].as_f64().unwrap() - 0.85).abs() < 1e-9);
         let small = groups.iter().find(|g| g["label"] == "small").unwrap();
