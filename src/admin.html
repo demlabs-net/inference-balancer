@@ -311,6 +311,7 @@ function renderNodes() {
   const rows = (draft.backends || []).map((b, i) => {
     const rt = runtime.get(b.name) || {};
     const up = rt.up === true;
+    const enabled = rt.enabled !== false;
     const drain = rt.draining === true;
     const models = (rt.models || []).slice(0, 3).join(", ");
     return `<tr>
@@ -320,11 +321,15 @@ function renderNodes() {
       <td class="mono">${esc(b.base_url || "")}</td>
       <td class="mono">${slotsOf(b)}</td>
       <td class="mono">${b.priority || 0}</td>
-      <td><span class="pill ${drain ? "drain" : up ? "up" : "down"}">${drain ? "drained" : up ? "up" : "down"}</span>
+      <td><span class="pill ${!enabled ? "down" : drain ? "drain" : up ? "up" : "down"}">${!enabled ? "disabled" : drain ? "drained" : up ? "up" : "down"}</span>
         ${rt.checked_ago_s != null ? `<span class="muted"> ${rt.checked_ago_s.toFixed(1)}s</span>` : ""}</td>
       <td class="muted">${esc(models)}${(rt.models || []).length > 3 ? " …" : ""}</td>
       <td>
+        <a class="pill" href="/node/${encodeURIComponent(b.name)}/" target="_blank" rel="noreferrer"
+           title="Open the engine's own UI/API through the balancer (works for IPC nodes too)">open</a>
         <button data-act="test" data-i="${i}" title="Probe this node now">check</button>
+        <button data-act="toggle" data-i="${i}" data-name="${esc(b.name)}" class="${enabled ? "danger" : ""}"
+          title="${enabled ? "Stop routing to this node and persist it in the config" : "Enable this node again and persist it"}">${enabled ? "disable" : "enable"}</button>
         <button data-act="drain" data-i="${i}" data-name="${esc(b.name)}" title="Stop admitting new requests to this node">${drain ? "undrain" : "drain"}</button>
         <button data-act="edit" data-i="${i}">edit</button>
         <button class="danger" data-act="remove" data-i="${i}">remove</button>
@@ -588,6 +593,21 @@ $("#nodeRows").addEventListener("click", async (ev) => {
     try {
       await api("/api/admin/drain", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: b.name, drain }) });
       toast(b.name + (drain ? " drained" : " accepting work again"));
+      await loadState();
+    } catch (e) { toast(String(e.message || e), true); }
+    return;
+  }
+  if (act === "toggle") {
+    const b = draft.backends[i] || {};
+    const rt = backendFromRuntime(b.name);
+    const enabled = !(rt && rt.enabled !== false);
+    try {
+      const r = await api("/api/admin/enable", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: b.name, enabled }),
+      });
+      toast(b.name + (enabled ? " enabled" : " disabled") + (r.persisted ? " (saved)" : " (runtime only)"), !r.ok);
+      if (!r.persisted) toast("config file not writable: the change is runtime-only", true);
       await loadState();
     } catch (e) { toast(String(e.message || e), true); }
     return;

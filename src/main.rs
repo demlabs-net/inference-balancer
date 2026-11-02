@@ -94,10 +94,18 @@ struct BackendCfg {
     /// free slot. Stickiness still keeps a conversation where it already is.
     #[serde(default)]
     priority: u32,
+    /// Disabled nodes are polled (the dashboard still shows them) but never
+    /// receive work. Persisted; toggled from the admin without a restart.
+    #[serde(default = "default_true")]
+    enabled: bool,
 }
 
 fn one() -> u32 {
     1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_kind() -> String {
@@ -255,6 +263,8 @@ struct Backend {
     api_key: Option<String>,
     max_context_override: Option<u32>,
     priority: u32,
+    /// Persisted admin switch: disabled nodes are skipped by the gate.
+    enabled: Arc<AtomicBool>,
     /// Runtime admin switch: a drained backend keeps being polled (the
     /// dashboard stays live) but the gate never admits new work to it.
     draining: Arc<AtomicBool>,
@@ -277,6 +287,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         api_key: b.api_key.clone(),
         max_context_override: b.max_context,
         priority: b.priority,
+        enabled: Arc::new(AtomicBool::new(b.enabled)),
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -355,6 +366,7 @@ struct LogGuard {
     name: String,
     path: String,
     status: u16,
+    model: Option<String>,
     started: Instant,
     recent: Arc<Mutex<VecDeque<Value>>>,
 }
@@ -374,6 +386,7 @@ fn push_recent(
     path: &str,
     status: u16,
     ms: u64,
+    model: Option<&str>,
 ) {
     // Health probes and discovery polls are not traffic worth a dashboard row;
     // they used to fill the balancer log with the same /metrics line every 2 s.
@@ -399,6 +412,7 @@ fn push_recent(
         "path": path,
         "status": status,
         "ms": ms,
+        "model": model,
     }));
     while queue.len() > 200 {
         queue.pop_back();
@@ -412,7 +426,14 @@ impl Drop for LogGuard {
             "[balancer] {} {} HTTP {} total={}ms",
             self.name, self.path, self.status, ms
         );
-        push_recent(&self.recent, &self.name, &self.path, self.status, ms);
+        push_recent(
+            &self.recent,
+            &self.name,
+            &self.path,
+            self.status,
+            ms,
+            self.model.as_deref(),
+        );
     }
 }
 
@@ -511,6 +532,12 @@ impl Balancer {
             .get(name)
             .map(|counter| counter.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    fn enabled(&self, name: &str) -> bool {
+        self.backend(name)
+            .map(|b| b.enabled.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     fn draining(&self, name: &str) -> bool {
@@ -765,6 +792,7 @@ impl Balancer {
                     && fits(&states, name)
                     && serves(&states, name)
                     && !self.draining(name)
+                    && self.enabled(name)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1490,6 +1518,7 @@ impl Balancer {
                 "max_context": s.max_context,
                 "kv_full": kv_full(&s),
                 "draining": self.draining(&b.name),
+                "enabled": self.enabled(&b.name),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
             }));
@@ -1576,6 +1605,55 @@ fn dashboard_allowed(balancer: &Balancer, headers: &HeaderMap) -> bool {
         }
     }
     false
+}
+
+/// Open a node's own UI/API through the balancer (admin session required).
+/// Works for network nodes and for local Unix-socket nodes, whose socket is
+/// not otherwise reachable from a browser.
+async fn node_proxy(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(params): axum::extract::Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(name) = params.get("name").cloned() else {
+        return (StatusCode::BAD_REQUEST, "missing node name").into_response();
+    };
+    // A trailing slash arrives as "/" (or empty); collapsing it keeps the
+    // upstream path at "/" instead of "//".
+    let tail = params
+        .get("path")
+        .map(|p| p.trim_start_matches('/'))
+        .unwrap_or("");
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{tail}")
+    };
+    let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("body: {err}")).into_response(),
+    };
+    match forward_inner(&balancer, &name, &parts, &body, &path).await {
+        Ok(response) => relay(
+            response,
+            &name,
+            &path,
+            Instant::now(),
+            None,
+            Arc::clone(&balancer.recent),
+            None,
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({"error": {"message": format!("node {name}: {err}")}})),
+        )
+            .into_response(),
+    }
 }
 
 /// The balancer's own Prometheus metrics. `/metrics` stays a passthrough to the
@@ -2240,6 +2318,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "max_context_override": b.max_context_override,
             "hw_url": b.hw_url,
             "up": s.up,
+            "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
             "models": s.models,
             "model": s.model,
@@ -2559,6 +2638,61 @@ async fn admin_drain(
 }
 
 #[derive(Deserialize)]
+struct EnableBody {
+    name: String,
+    enabled: bool,
+}
+
+/// Persistent enable/disable. The running gate changes immediately and the
+/// config file is rewritten, so the state survives a restart; no restart is
+/// needed for this field.
+async fn admin_enable(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<EnableBody>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(backend) = balancer.backend(&body.name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown node"})),
+        )
+            .into_response();
+    };
+    backend.enabled.store(body.enabled, Ordering::Relaxed);
+    let mut persisted = false;
+    if !balancer.config_path.as_os_str().is_empty() {
+        let (mut current, _) = read_config_checked(&balancer.config_path);
+        if let Some(rows) = current.get_mut("backends").and_then(Value::as_array_mut) {
+            for row in rows {
+                if row.get("name").and_then(Value::as_str) == Some(body.name.as_str()) {
+                    if let Some(map) = row.as_object_mut() {
+                        map.insert("enabled".to_string(), json!(body.enabled));
+                    }
+                }
+            }
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&current) {
+            let _ = backup_config(&balancer.config_path);
+            persisted = atomic_write(&balancer.config_path, &text).is_ok();
+        }
+    }
+    balancer.audit(
+        "node_enabled",
+        json!({"name": body.name, "enabled": body.enabled, "persisted": persisted}),
+    );
+    axum::Json(json!({
+        "ok": true,
+        "name": body.name,
+        "enabled": body.enabled,
+        "persisted": persisted,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
 struct PauseBody {
     #[serde(default)]
     paused: bool,
@@ -2679,6 +2813,7 @@ async fn admin_diagnostics(
         backends.push(json!({
             "name": b.name,
             "up": s.up,
+            "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
             "inflight": balancer.inflight(&b.name),
             "serving": s.serving,
@@ -2962,6 +3097,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 &path,
                 StatusCode::NOT_FOUND.as_u16(),
                 started.elapsed().as_millis() as u64,
+                req_model.as_deref(),
             );
             let available = balancer.served_models().await;
             return (
@@ -2984,6 +3120,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
             &path,
             StatusCode::SERVICE_UNAVAILABLE.as_u16(),
             started.elapsed().as_millis() as u64,
+            None,
         );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3005,6 +3142,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
             &path,
             StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             started.elapsed().as_millis() as u64,
+            None,
         );
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -3029,6 +3167,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 &path,
                 StatusCode::GATEWAY_TIMEOUT.as_u16(),
                 started.elapsed().as_millis() as u64,
+                None,
             );
             return (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -3046,7 +3185,17 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
     drop(_queued_guard);
 
     for attempt in 0..2 {
-        let send = forward_reserved(&balancer, &name, &parts, &body, &path, guard, started).await;
+        let send = forward_reserved(
+            &balancer,
+            &name,
+            &parts,
+            &body,
+            &path,
+            guard,
+            started,
+            req_model.as_deref(),
+        )
+        .await;
         match send {
             ForwardResult::Sent { response, status: _status } => {
                 // The guard/log bookkeeping lives in relay's LogGuard.
@@ -3192,6 +3341,7 @@ async fn forward_reserved(
     path: &str,
     guard: InflightGuard,
     started: Instant,
+    model: Option<&str>,
 ) -> ForwardResult {
     match forward_inner(balancer, name, parts, body, path).await {
         Ok(response) => {
@@ -3254,7 +3404,7 @@ async fn forward_reserved(
                     status,
                 };
             }
-            let relayed = relay(response, name, path, started, Some(guard), Arc::clone(&balancer.recent));
+            let relayed = relay(response, name, path, started, Some(guard), Arc::clone(&balancer.recent), model);
             ForwardResult::Sent { response: relayed, status }
         }
         Err(err) => ForwardResult::ConnectError { err: err.to_string(), guard },
@@ -3272,7 +3422,7 @@ async fn forward(
 ) -> anyhow::Result<(Response, u16)> {
     let response = forward_inner(balancer, name, parts, body, path).await?;
     let status = response.status;
-    let relayed = relay(response, name, path, started, None, Arc::clone(&balancer.recent));
+    let relayed = relay(response, name, path, started, None, Arc::clone(&balancer.recent), None);
     Ok((relayed, status))
 }
 
@@ -3366,6 +3516,7 @@ fn relay(
     started: Instant,
     guard: Option<InflightGuard>,
     recent: Arc<Mutex<VecDeque<Value>>>,
+    model: Option<&str>,
 ) -> Response {
     let status = response.status;
     let content_type = response
@@ -3392,6 +3543,7 @@ fn relay(
             name: name.to_string(),
             path: path.to_string(),
             status,
+            model: model.map(str::to_string),
             started,
             recent,
         },
@@ -3441,6 +3593,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/config", put(admin_put_config))
         .route("/api/admin/restart", post(admin_restart))
         .route("/api/admin/drain", post(admin_drain))
+        .route("/api/admin/enable", post(admin_enable))
+        .route("/node/:name", any(node_proxy))
+        .route("/node/:name/", any(node_proxy))
+        .route("/node/:name/*path", any(node_proxy))
         .route("/api/admin/pause", post(admin_pause))
         .route("/api/admin/sticky/clear", post(admin_clear_sticky))
         .route("/api/admin/backups", get(admin_backups))

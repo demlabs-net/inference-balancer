@@ -36,8 +36,12 @@
   .ctl.active{color:var(--amber);border-color:rgba(255,200,87,.5)}
   #err{display:none;margin:6px 16px 0;padding:6px 10px;border:1px solid rgba(255,91,110,.4);
     background:rgba(255,91,110,.08);border-radius:8px;color:#ffb3bd;font-size:11px}
-  .wrap{height:calc(100vh - 42px);display:grid;grid-template-rows:auto minmax(0,auto) minmax(0,1fr);
+  .wrap{height:calc(100vh - 42px);display:grid;grid-template-rows:auto minmax(0,auto) auto minmax(0,1fr);
     gap:8px;padding:8px 16px 10px;overflow:hidden}
+  .charts3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-height:0}
+  .chartp{display:flex;flex-direction:column;min-height:0;padding:6px 9px}
+  .chartp .k{font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:2px}
+  .chartp canvas{width:100%;height:72px;display:block}
   .panel{background:linear-gradient(170deg,rgba(18,26,40,.9),rgba(11,16,26,.9));
     border:1px solid var(--line);border-radius:12px;padding:8px 10px;overflow:hidden;min-height:0}
   .panel h2{margin:0 0 5px;font-size:9px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase}
@@ -153,6 +157,12 @@
 
   <section class="engines" id="engines"></section>
 
+  <section class="charts3">
+    <div class="panel chartp"><div class="k">TPS by model · 2 s</div><canvas id="chartTps"></canvas></div>
+    <div class="panel chartp"><div class="k">Queue depth</div><canvas id="chartQueue"></canvas></div>
+    <div class="panel chartp"><div class="k">Busy slots by model</div><canvas id="chartBusy"></canvas></div>
+  </section>
+
   <section class="bottom">
     <div class="panel">
       <h2>Queues</h2>
@@ -215,6 +225,8 @@
 "use strict";
 const $ = (s) => document.querySelector(s);
 const modelHist = {};
+const chartHist = { tps: {}, queue: [], busy: {} };
+const PALETTE = ["#38d9f5", "#8b7bff", "#3ee08f", "#ffc857", "#ff5b6e", "#ff9f43"];
 const prevSlots = {};
 const reqSlots = {};
 const cards = {};
@@ -546,6 +558,21 @@ function updateLogs(data, engineModel) {
       rows.push({ name, model: engineModel[name] || "—", r });
     }
   }
+  // vLLM/OpenAI engines have no per-request telemetry. The balancer itself
+  // sees every request, so show those completions from its own log.
+  const vllmNames = new Set(Object.entries(data.engines || {})
+    .filter(([, e]) => e.kind && e.kind !== "strata" && e.kind !== "inference")
+    .map(([name]) => name));
+  for (const r of (data.recent || [])) {
+    if (!vllmNames.has(r.backend)) continue;
+    const p = (r.path || "").split("?")[0];
+    if (p !== "/v1/chat/completions" && p !== "/v1/messages") continue;
+    rows.push({
+      proxy: true, name: r.backend, model: r.model || engineModel[r.backend] || "—",
+      r: { time: r.at, prompt_tokens: null, output_tokens: null, decode_tok_s: null,
+           hit_rate: null, duration_s: (r.ms || 0) / 1000, finish: "proxy " + r.status },
+    });
+  }
   rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
   $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r }) => `
     <tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
@@ -553,7 +580,7 @@ function updateLogs(data, engineModel) {
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td>${r.prompt_tokens ?? "—"}</td><td>${r.output_tokens ?? "—"}</td>
       <td>${fmt(r.decode_tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
-      <td class="finish ${esc(r.finish || "")}">${esc(r.finish || "—")}</td></tr>`).join("")
+      <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
   $("#proxylog").innerHTML = (data.recent || []).slice(0, 20).map((r) =>
     `<div class="proxyline"><span>${new Date(r.at * 1000).toLocaleTimeString()}</span>
@@ -650,6 +677,52 @@ function drawLine(canvas, points) {
   ctx.fillText(compact(max), 4 * dpr, 12 * dpr);
 }
 
+function drawMulti(canvas, series, legend) {
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
+  canvas.width = Math.floor(cw * dpr); canvas.height = Math.floor(ch * dpr);
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "rgba(30,42,61,.7)"; ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const y = (h * i) / 4; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  const vals = series.flatMap((s) => s.values);
+  if (!vals.length) {
+    ctx.fillStyle = "rgba(125,142,168,.8)"; ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+    ctx.fillText("collecting samples…", 6 * dpr, 14 * dpr);
+    return;
+  }
+  const max = Math.max(1, ...vals) * 1.15;
+  const top = (legend ? 15 : 2) * dpr;
+  const step = w / Math.max(1, Math.max(...series.map((s) => s.values.length)) - 1 || 1);
+  series.forEach((s) => {
+    if (s.values.length < 2) return;
+    ctx.strokeStyle = s.color; ctx.lineWidth = 1.6 * dpr; ctx.lineJoin = "round";
+    ctx.beginPath();
+    s.values.forEach((v, i) => {
+      const x = i * step;
+      const y = top + (h - top - 3) * (1 - Math.min(1, (v || 0) / max));
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  });
+  if (legend) {
+    ctx.font = `${8 * dpr}px ui-monospace, monospace`;
+    let x = 4 * dpr;
+    series.forEach((s) => {
+      ctx.fillStyle = s.color;
+      ctx.fillRect(x, 3 * dpr, 5 * dpr, 5 * dpr);
+      ctx.fillStyle = "rgba(219,230,245,.9)";
+      const label = s.label;
+      ctx.fillText(label, x + 8 * dpr, 8 * dpr);
+      x += (8 + label.length * 5.2) * dpr;
+    });
+  }
+}
+
 function renderData(data) {
   lastData = data;
   const entries = Object.entries(data.engines || {});
@@ -670,6 +743,26 @@ function renderData(data) {
     if (!models.some((m) => (m.backends || []).includes(name)) && cards[name]) $("#engines").append(cards[name]);
   }
   updateModelRows(models, true);
+  // Compact charts: TPS per model, queue depth, busy slots per model.
+  const modelLabels = models.map((m) => m.label);
+  modelLabels.forEach((label) => {
+    const m = models.find((x) => x.label === label) || {};
+    (chartHist.tps[label] = chartHist.tps[label] || []).push(m.tps || 0);
+    if (chartHist.tps[label].length > 120) chartHist.tps[label].shift();
+    (chartHist.busy[label] = chartHist.busy[label] || []).push(m.busy || 0);
+    if (chartHist.busy[label].length > 120) chartHist.busy[label].shift();
+  });
+  const engineQueue = models.reduce((a, m) => a + (m.waiting || 0) + (m.outside || 0), 0);
+  chartHist.queue.push({ proxy: (data.health && data.health.queue_waiting) || 0, engine: engineQueue });
+  if (chartHist.queue.length > 120) chartHist.queue.shift();
+  drawMulti($("#chartTps"),
+    modelLabels.map((label, i) => ({ label, color: PALETTE[i % PALETTE.length], values: chartHist.tps[label] || [] })), true);
+  drawMulti($("#chartQueue"), [
+    { label: "proxy", color: "#ffc857", values: chartHist.queue.map((q) => q.proxy) },
+    { label: "engine", color: "#8b7bff", values: chartHist.queue.map((q) => q.engine) },
+  ], true);
+  drawMulti($("#chartBusy"),
+    modelLabels.map((label, i) => ({ label, color: PALETTE[i % PALETTE.length], values: chartHist.busy[label] || [] })), true);
   updateLive(entries, engineModel);
   updateLogs(data, engineModel);
 

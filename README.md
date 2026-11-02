@@ -21,8 +21,8 @@ a model request never lands on an engine that does not serve it.
 | Routing | least-loaded per slot, node priority tiers, conversation stickiness (`x-conversation-id` / `x-session-id` / `x-thread-id`), per-model matching, max-context routing, 400 context-overflow failover |
 | Admission | hard slot gate (CAS reservations), proxy queue with timeout and `Retry-After`, vLLM KV gate at 90%, immediate 413 for prompts that fit no backend, 404 for unknown models |
 | Backends | Strata and Inference Server (`/v1/status` + JSON `/metrics`), vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI (`/v1/models` + optional Prometheus metrics), network or Unix-socket IPC, per-node API key and context override |
-| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, balancer request log, hardware merge from `hw_url` |
-| Admin | node CRUD + live probe, drain/undrain, global pause, sticky reset, settings forms, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, restart |
+| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history plus proxy-observed vLLM/OpenAI completions, TPS/queue/slot charts, balancer request log, hardware merge from `hw_url` |
+| Admin | node CRUD + live probe, enable/disable (persisted), drain/undrain, open a node's own UI/API through the balancer, global pause, sticky reset, settings forms, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
 | Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), token-protected dashboard, secrets never echoed back, admin audit log |
 
 ## Run
@@ -84,6 +84,7 @@ POST /api/admin/test              {name} | {node}
 PUT  /api/admin/config            {config, apply}
 POST /api/admin/restart
 POST /api/admin/drain             {name, drain}
+POST /api/admin/enable            {name, enabled}   (persisted, no restart)
 POST /api/admin/pause             {paused}
 POST /api/admin/sticky/clear
 GET  /api/admin/backups
@@ -92,7 +93,8 @@ GET  /api/admin/diagnostics
 ```
 
 Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
-`/dashboard`, `/admin`. The balancer's own Prometheus metrics are at
+`/dashboard`, `/admin`. `/node/<name>/…` opens a node's own UI/API through the
+balancer (admin session required; also works for Unix-socket nodes). The balancer's own Prometheus metrics are at
 `/balancer/metrics`; `/metrics` remains a passthrough to the backends.
 
 ## Benchmarks
