@@ -1,8 +1,12 @@
 [package]
-name = "strata-balancer"
-version = "0.1.0"
+name = "inference-balancer"
+version = "0.2.0"
 edition = "2021"
-description = "Least-loaded OpenAI-compatible balancer in front of two Strata engines"
+description = "Inference Balancer: least-loaded, model-aware proxy for Strata, vLLM, LM Studio, MLX-VLM, HyperQwen and OpenAI-compatible backends over HTTP or a Unix socket"
+
+[[bin]]
+name = "inference-balancer"
+path = "src/main.rs"
 
 [dependencies]
 axum = "0.7"
@@ -13,6 +17,11 @@ serde_json = "1"
 sha2 = "0.10"
 futures-util = "0.3"
 anyhow = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyperlocal = "0.9"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 [profile.release]
 lto = true

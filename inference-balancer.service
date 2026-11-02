@@ -1,12 +1,13 @@
 [Unit]
-Description=Least-loaded balancer in front of Strata (atlant + zeus)
+Description=Inference Balancer (Strata, vLLM, LM Studio, MLX-VLM, HyperQwen, OpenAI; HTTP or local IPC)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-DynamicUser=yes
-ExecStart=/opt/strata-balancer/strata-balancer --config /opt/strata-balancer/config.json
+User=inference
+Group=inference
+ExecStart=/opt/inference-balancer/inference-balancer --config /opt/inference-balancer/config.json
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

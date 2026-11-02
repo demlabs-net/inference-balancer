@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference Balancer — admin</title>
+<link rel="icon" href="data:,">
+<style>
+  :root{
+    --bg:#070a10; --panel:#0e1420; --panel2:#121a28; --line:#1e2a3d;
+    --text:#dbe6f5; --muted:#7d8ea8; --cyan:#38d9f5; --violet:#8b7bff;
+    --green:#3ee08f; --blue:#4aa8ff; --amber:#ffc857; --red:#ff5b6e;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--text);height:100%;overflow:hidden;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+  body{background:radial-gradient(900px 420px at 8% -10%,rgba(139,123,255,.12),transparent 60%),var(--bg)}
+  header{display:flex;align-items:center;gap:10px;padding:8px 16px;border-bottom:1px solid var(--line)}
+  h1{margin:0;font-size:15px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
+  h1 span{color:var(--cyan)} h1 b{color:var(--muted);font-weight:400;font-size:11px}
+  .spacer{flex:1}
+  .tabs{display:flex;gap:6px;padding:8px 16px 0}
+  .tab{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:8px 8px 0 0;
+    padding:5px 12px;font:inherit;font-size:11px;cursor:pointer}
+  .tab.active{color:var(--text);border-color:var(--cyan);background:rgba(56,217,245,.08)}
+  .page{height:calc(100vh - 78px);overflow:auto;padding:10px 16px 20px}
+  .panel{background:linear-gradient(170deg,rgba(18,26,40,.9),rgba(11,16,26,.9));
+    border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:10px}
+  .panel h2{margin:0 0 6px;font-size:10px;letter-spacing:.14em;color:var(--muted);text-transform:uppercase}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:8px;
+    padding:4px 10px;font:inherit;font-size:11px;cursor:pointer}
+  button:hover{color:var(--text);border-color:var(--cyan)}
+  button.primary{color:#04121a;background:var(--cyan);border-color:var(--cyan);font-weight:700}
+  button.danger{color:var(--red);border-color:rgba(255,91,110,.5)}
+  button.warn{color:var(--amber);border-color:rgba(255,200,87,.45)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  input,select,textarea{background:#0a101a;border:1px solid var(--line);color:var(--text);
+    border-radius:7px;padding:4px 7px;font:inherit;font-size:11px;min-width:0}
+  input:focus,select:focus,textarea:focus{outline:1px solid var(--cyan);border-color:var(--cyan)}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  th{color:var(--muted);text-align:left;font-weight:500;padding:4px 7px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:4px 7px;border-bottom:1px solid rgba(30,42,61,.5);white-space:nowrap;vertical-align:middle}
+  tr:last-child td{border-bottom:none}
+  .muted{color:var(--muted)} .ok{color:var(--green)} .bad{color:var(--red)} .warnc{color:var(--amber)}
+  .pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 7px;font-size:9px;
+    letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .pill.up{color:var(--green);border-color:rgba(62,224,143,.45)}
+  .pill.down{color:var(--red);border-color:rgba(255,91,110,.45)}
+  .pill.drain{color:var(--amber);border-color:rgba(255,200,87,.45)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}
+  .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px 14px}
+  .field{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .field label{color:var(--muted);font-size:10px;display:flex;gap:5px;align-items:center}
+  .hint{position:relative;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;
+    border:1px solid var(--line);border-radius:50%;font-size:9px;color:var(--muted);cursor:help;flex:0 0 auto}
+  .hint:hover{border-color:var(--cyan);color:var(--cyan)}
+  .hint::after{content:attr(data-tip);position:absolute;left:0;top:19px;z-index:20;width:max-content;max-width:340px;
+    background:#0b1220;border:1px solid var(--cyan);border-radius:8px;padding:7px 9px;color:var(--text);
+    font-size:10px;line-height:1.4;white-space:normal;display:none;box-shadow:0 10px 30px rgba(0,0,0,.6)}
+  .hint:hover::after{display:block}
+  .errbox{border:1px solid rgba(255,91,110,.45);background:rgba(255,91,110,.08);color:#ffb3bd;
+    border-radius:8px;padding:6px 9px;font-size:11px;margin:6px 0;display:none;white-space:pre-wrap}
+  .warnbox{border:1px solid rgba(255,200,87,.45);background:rgba(255,200,87,.07);color:#ffe0a3;
+    border-radius:8px;padding:6px 9px;font-size:11px;margin:6px 0}
+  .okbox{border:1px solid rgba(62,224,143,.4);background:rgba(62,224,143,.07);color:#b6f3d3;
+    border-radius:8px;padding:6px 9px;font-size:11px;margin:6px 0}
+  .toast{position:fixed;right:16px;bottom:16px;z-index:80;background:#0b1220;border:1px solid var(--cyan);
+    border-radius:10px;padding:9px 12px;font-size:11px;max-width:520px;display:none;white-space:pre-wrap}
+  .toast.bad{border-color:var(--red);color:#ffb3bd}
+  .mono{font-variant-numeric:tabular-nums}
+  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+  .kv .cell{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 9px}
+  .kv .k{font-size:9px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
+  .kv .v{font-size:15px;font-weight:700;margin-top:1px;font-variant-numeric:tabular-nums}
+  .kv .v small{font-size:10px;color:var(--muted);font-weight:400}
+  details{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 9px;margin:6px 0}
+  summary{cursor:pointer;color:var(--text);font-size:11px}
+  code{background:#0a101a;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:10px}
+  textarea{width:100%;min-height:180px;font-family:inherit;font-size:10px;line-height:1.4;white-space:pre}
+  .split{display:grid;grid-template-columns:1.25fr .75fr;gap:10px}
+  @media (max-width:1200px){.split{grid-template-columns:1fr}.grid3{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Inference <span>Balancer</span> <b>· admin</b></h1>
+  <div class="spacer"></div>
+  <span class="pill" id="authPill">auth</span>
+  <a class="pill" href="/dashboard" style="text-decoration:none">dashboard</a>
+  <button id="reloadBtn" title="Re-read config and runtime state from the balancer">reload</button>
+</header>
+<div class="tabs">
+  <button class="tab active" data-tab="nodes">Nodes</button>
+  <button class="tab" data-tab="settings">Settings</button>
+  <button class="tab" data-tab="diagnostics">Diagnostics</button>
+  <button class="tab" data-tab="help">Help</button>
+</div>
+<div class="page">
+  <div id="warn" class="warnbox" style="display:none"></div>
+  <div id="err" class="errbox"></div>
+  <div id="okmsg" class="okbox" style="display:none"></div>
+
+  <!-- NODES -->
+  <section id="tab-nodes">
+    <div class="panel">
+      <div class="row">
+        <h2 style="margin:0 auto 0 0">Nodes — inference backends</h2>
+        <button id="addNodeBtn" class="primary" title="Add a new engine to the routing pool">+ add node</button>
+        <button id="applyBtn" class="warn" title="Save the edited config and restart the balancer (about 5 seconds of downtime)">apply &amp; restart</button>
+      </div>
+      <div class="muted" style="margin:6px 0">
+        Each row is one backend the balancer can route to. Tests: <b>check</b> probes the node live.
+        Edits are local until <b>apply &amp; restart</b>.
+      </div>
+      <table>
+        <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots</th><th>status</th><th>models</th><th>actions</th></tr></thead>
+        <tbody id="nodeRows"></tbody>
+      </table>
+    </div>
+
+    <div class="panel" id="editorPanel" style="display:none">
+      <h2 id="editorTitle">Node editor</h2>
+      <div class="grid3">
+        <div class="field"><label>Name <span class="hint" data-tip="Short unique name used in logs, routing and the dashboard (letters, digits, '-', '_', '.').">?</span></label>
+          <input id="fName" placeholder="atlant"></div>
+        <div class="field"><label>Type <span class="hint" data-tip="Wire protocol family. Strata/Inference Server expose /v1/status and JSON /metrics; vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI use /v1/models and optional Prometheus /metrics.">?</span></label>
+          <select id="fKind"></select></div>
+        <div class="field"><label>Transport <span class="hint" data-tip="Network = http(s):// URL. IPC = HTTP over a local Unix domain socket (unix:/run/name.sock), no TCP port needed.">?</span></label>
+          <select id="fTransport"><option value="http">Network (http/https)</option><option value="unix">Local IPC (Unix socket)</option></select></div>
+        <div class="field" id="endpointField"><label>Endpoint <span class="hint" data-tip="Base URL without /v1: http://host:port or https://host. For IPC use the socket path, e.g. unix:/run/inference.sock.">?</span></label>
+          <input id="fEndpoint" placeholder="http://127.0.0.1:8000"></div>
+        <div class="field"><label>Slots <span class="hint" data-tip="How many concurrent requests the balancer may admit to this node. Must match the engine's real capacity; 0 pauses the node. For vLLM this is the gate, not --max-num-seqs.">?</span></label>
+          <input id="fSlots" type="number" min="0" max="64" value="1"></div>
+        <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
+          <input id="fLabel" placeholder="qwen3.8-flash-next"></div>
+        <div class="field"><label>Max context override <span class="hint" data-tip="Only for engines that do not report a context window (LM Studio, MLX-VLM, plain OpenAI). 0 = read from telemetry. Requests longer than this are never routed here.">?</span></label>
+          <input id="fMaxCtx" type="number" min="0" value="0"></div>
+        <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
+          <input id="fHw" placeholder="http://host:8097/hw"></div>
+        <div class="field"><label>API key <span class="hint" data-tip="Optional bearer token sent to this node on every probe and proxied request. Clients of the balancer keep their own key.">?</span></label>
+          <input id="fKey" type="password" placeholder="leave empty for none"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="testNodeBtn" title="Probe the node without saving: /v1/models, plus /v1/status or /metrics">check connection</button>
+        <button id="saveNodeBtn" class="primary">save node</button>
+        <button id="cancelNodeBtn">cancel</button>
+        <span id="testResult" class="muted"></span>
+      </div>
+      <div id="editorErr" class="errbox"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Apply / runtime</h2>
+      <div class="row">
+        <button id="applyBtn2" class="warn" title="Write config.json and restart the balancer">apply &amp; restart</button>
+        <button id="restartBtn" class="danger" title="Restart the balancer without saving config changes">restart process</button>
+        <button id="pauseBtn" title="Stop admitting new inference requests; in-flight requests finish">pause admissions</button>
+        <button id="stickyBtn" title="Forget conversation-to-node pins; clients get rebalanced on their next request">clear sticky</button>
+        <span class="muted" id="runtimeNote"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="tab-settings" style="display:none">
+    <div class="panel">
+      <h2>Routing and limits</h2>
+      <div class="grid3">
+        <div class="field"><label>Listen address <span class="hint" data-tip="Interface for the balancer itself. Requires restart.">?</span></label><input id="sListen"></div>
+        <div class="field"><label>Port <span class="hint" data-tip="TCP port for the balancer API. Requires restart.">?</span></label><input id="sPort" type="number"></div>
+        <div class="field"><label>Poll interval, s <span class="hint" data-tip="How often each node's telemetry is read. 1s is a good default.">?</span></label><input id="sPoll" type="number" step="0.1" min="0.2"></div>
+        <div class="field"><label>Sticky TTL, s <span class="hint" data-tip="How long a conversation stays pinned to its node to reuse its prompt/prefix cache. 1800s default.">?</span></label><input id="sSticky" type="number" min="0"></div>
+        <div class="field"><label>Queue timeout, s <span class="hint" data-tip="How long a request may wait in the balancer queue for a free slot before 504. The request is never sent to a busy engine.">?</span></label><input id="sQueue" type="number" min="0"></div>
+        <div class="field"><label>Down cooldown, s <span class="hint" data-tip="After a failed request the node is skipped this long while health probes decide whether it recovered.">?</span></label><input id="sCooldown" type="number" min="0"></div>
+        <div class="field"><label>Connect timeout, s <span class="hint" data-tip="TCP/socket connect timeout to a node.">?</span></label><input id="sConnect" type="number" min="0"></div>
+        <div class="field"><label>Read timeout, s <span class="hint" data-tip="How long a streaming response may stay idle before it is considered failed.">?</span></label><input id="sRead" type="number" min="0"></div>
+        <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /admin (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="empty = open"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="saveSettingsBtn" class="primary">save settings</button>
+        <button id="applySettingsBtn" class="warn">apply &amp; restart</button>
+      </div>
+      <div class="muted" style="margin-top:6px">Settings are saved into the same config file; structural changes (listen/port/token) only take effect after a restart.</div>
+    </div>
+    <div class="panel">
+      <h2>Raw config (advanced)</h2>
+      <div class="muted">The exact JSON written to disk. Useful for fields the forms do not expose; validate before applying.</div>
+      <textarea id="rawConfig" spellcheck="false"></textarea>
+      <div class="row">
+        <button id="validateRawBtn">validate</button>
+        <button id="loadRawBtn">load from file</button>
+        <button id="useRawBtn" class="primary">use this JSON</button>
+      </div>
+      <div id="rawErr" class="errbox"></div>
+    </div>
+  </section>
+
+  <!-- DIAGNOSTICS -->
+  <section id="tab-diagnostics" style="display:none">
+    <div class="panel">
+      <h2>Balancer</h2>
+      <div class="kv" id="diagCards"></div>
+    </div>
+    <div class="panel">
+      <h2>Nodes</h2>
+      <table><thead><tr><th>node</th><th>up</th><th>draining</th><th>inflight</th><th>serving</th><th>context</th><th>poll</th><th>error</th></tr></thead>
+        <tbody id="diagRows"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Config backups</h2>
+      <div class="muted">A backup is written before every save/rollback. The last ten are kept.</div>
+      <table><thead><tr><th>file</th><th>size</th><th>time</th><th></th></tr></thead><tbody id="backupRows"></tbody></table>
+    </div>
+  </section>
+
+  <!-- HELP -->
+  <section id="tab-help" style="display:none">
+    <div class="panel">
+      <h2>How the balancer works</h2>
+      <details open><summary>Node (backend)</summary>
+        <div class="muted">One inference engine the balancer can send work to. It has a type (protocol), a transport (network or local IPC), a slot count and an optional model label. Add nodes on the Nodes tab; changes need <b>apply &amp; restart</b>.</div></details>
+      <details><summary>Slot and hard gate</summary>
+        <div class="muted">A slot is one concurrent request a node may run. The balancer never sends more than the configured slots; extra requests wait in the balancer's own queue. This is deliberate: engines slow down sharply when over-admitted. Set slots to the engine's real concurrency (e.g. vLLM <code>--max-num-seqs</code>, Strata <code>--batch</code>).</div></details>
+      <details><summary>Drain vs pause</summary>
+        <div class="muted"><b>Drain</b> stops new work to one node while others keep serving (use before maintenance). <b>Pause admissions</b> stops all new inference fleet-wide; in-flight requests finish. Both are runtime switches and are not written to config.</div></details>
+      <details><summary>Model routing and context</summary>
+        <div class="muted">Each node advertises its models in <code>/v1/models</code>. A request goes only to nodes that serve its <code>model</code> and whose context window can hold it. Engines that do not report a window (LM Studio, MLX-VLM) need <b>max context override</b>.</div></details>
+      <details><summary>Sticky conversations</summary>
+        <div class="muted">Requests carrying <code>x-conversation-id</code>, <code>x-session-id</code> or <code>x-thread-id</code> stay on one node while it has a free slot, so the engine's prompt/prefix cache is reused. Clear sticky pins on the Nodes tab.</div></details>
+      <details><summary>Network vs local IPC</summary>
+        <div class="muted">Network nodes use an http(s) base URL. IPC nodes use HTTP over a Unix domain socket, e.g. <code>unix:/run/inference.sock</code>; no TCP port is opened and traffic never leaves the machine. Streaming (SSE) works on both.</div></details>
+      <details><summary>Node types</summary>
+        <div class="muted"><b>Strata</b> and <b>Inference Server</b>: native <code>/v1/status</code> + JSON <code>/metrics</code> (slots, expert cache, queue). <b>vLLM</b>: OpenAI API + Prometheus metrics (running/waiting, KV, MTP). <b>LM Studio</b>, <b>MLX-VLM</b>, <b>HyperQwen</b>, <b>OpenAI-compatible</b>: OpenAI API, metrics optional.</div></details>
+      <details><summary>Apply, restart, rollback</summary>
+        <div class="muted">The config is validated, backed up, written atomically and the process exits; systemd restarts it in about five seconds. A bad config is rejected before writing. Roll back from Diagnostics → Config backups.</div></details>
+      <details><summary>Security</summary>
+        <div class="muted">Set <b>Dashboard token</b> to protect the dashboard and admin (append <code>?token=…</code> to the URL once; a Strict cookie is set). Without it, anyone who can reach the port can administer the balancer. Node API keys are stored in the config file (mode 0600 after a save) and never shown back by the UI.</div></details>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+let state = null;
+let draft = null;       // working copy of config
+let editing = null;     // index in draft.backends, null = new
+let nodeTypes = [];
+
+function toast(msg, bad) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = "toast" + (bad ? " bad" : "");
+  el.style.display = "block";
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => { el.style.display = "none"; }, 5000);
+}
+function showErr(msg) {
+  const el = $("#err");
+  el.textContent = msg || "";
+  el.style.display = msg ? "block" : "none";
+}
+function showOk(msg) {
+  const el = $("#okmsg");
+  el.textContent = msg || "";
+  el.style.display = msg ? "block" : "none";
+  if (msg) setTimeout(() => { el.style.display = "none"; }, 5000);
+}
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ cache: "no-store" }, opts || {}));
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = { error: text }; }
+  if (!res.ok) throw new Error((data && (data.error || (data.errors || []).join("; "))) || ("HTTP " + res.status));
+  return data;
+}
+function nodeType(id) { return nodeTypes.find((t) => t.id === id) || nodeTypes[0] || { id: "strata", protocol: "strata", slots: 1 }; }
+function backendFromRuntime(name) { return (state.backends || []).find((b) => b.name === name); }
+function transportOf(b) { return b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "unix" : "http"; }
+function endpointOf(b) { return b.base_url || ""; }
+function slotsOf(b) { return typeof b.default_slots === "number" ? b.default_slots : 1; }
+
+function renderWarn() {
+  const auth = state.auth || {};
+  if (auth.warning) { $("#warn").textContent = "⚠ " + auth.warning; $("#warn").style.display = "block"; }
+  else $("#warn").style.display = "none";
+  $("#authPill").textContent = auth.token_required ? "token on" : "token off";
+  $("#authPill").className = "pill " + (auth.token_required ? "up" : "warnc");
+}
+
+function renderNodes() {
+  const runtime = new Map((state.backends || []).map((b) => [b.name, b]));
+  const rows = (draft.backends || []).map((b, i) => {
+    const rt = runtime.get(b.name) || {};
+    const up = rt.up === true;
+    const drain = rt.draining === true;
+    const models = (rt.models || []).slice(0, 3).join(", ");
+    return `<tr>
+      <td><b>${esc(b.name)}</b>${b.label ? ` <span class="muted">${esc(b.label)}</span>` : ""}</td>
+      <td>${esc(b.kind || "")}${nodeType(b.kind).protocol !== b.kind ? `<span class="muted"> · ${esc(nodeType(b.kind).protocol)}</span>` : ""}</td>
+      <td>${b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "IPC" : "network"}</td>
+      <td class="mono">${esc(b.base_url || "")}</td>
+      <td class="mono">${slotsOf(b)}</td>
+      <td><span class="pill ${drain ? "drain" : up ? "up" : "down"}">${drain ? "drained" : up ? "up" : "down"}</span>
+        ${rt.checked_ago_s != null ? `<span class="muted"> ${rt.checked_ago_s.toFixed(1)}s</span>` : ""}</td>
+      <td class="muted">${esc(models)}${(rt.models || []).length > 3 ? " …" : ""}</td>
+      <td>
+        <button data-act="test" data-i="${i}" title="Probe this node now">check</button>
+        <button data-act="drain" data-i="${i}" data-name="${esc(b.name)}" title="Stop admitting new requests to this node">${drain ? "undrain" : "drain"}</button>
+        <button data-act="edit" data-i="${i}">edit</button>
+        <button class="danger" data-act="remove" data-i="${i}">remove</button>
+      </td></tr>`;
+  });
+  $("#nodeRows").innerHTML = rows.join("") || `<tr><td colspan="8" class="muted">no nodes configured</td></tr>`;
+  $("#runtimeNote").textContent = `${(draft.backends || []).length} nodes · paused=${state.paused ? "yes" : "no"} · queue=${state.queue_waiting ?? 0}`;
+  $("#pauseBtn").textContent = state.paused ? "resume admissions" : "pause admissions";
+  $("#pauseBtn").className = state.paused ? "warn" : "";
+}
+
+function fillKindSelect(selected) {
+  const sel = $("#fKind");
+  sel.innerHTML = nodeTypes.map((t) => `<option value="${esc(t.id)}">${esc(t.title)}</option>`).join("");
+  sel.value = selected || (nodeTypes[0] && nodeTypes[0].id) || "strata";
+}
+
+function openEditor(index) {
+  editing = index;
+  const b = index == null ? { name: "", kind: (nodeTypes[0] || {}).id || "strata", base_url: "http://127.0.0.1:8000", default_slots: (nodeTypes[0] || {}).slots || 1, label: "", max_context: 0, hw_url: "", api_key: "" } : (draft.backends[index] || {});
+  const transport = transportOf(b);
+  $("#editorTitle").textContent = index == null ? "Add node" : "Edit node — " + (b.name || "");
+  fillKindSelect(b.kind);
+  $("#fName").value = b.name || "";
+  $("#fTransport").value = transport;
+  $("#fEndpoint").value = endpointOf(b);
+  $("#fSlots").value = slotsOf(b);
+  $("#fLabel").value = b.label || "";
+  $("#fMaxCtx").value = b.max_context || 0;
+  $("#fHw").value = b.hw_url || "";
+  $("#fKey").value = b.api_key || "";
+  updateEndpointHint();
+  $("#editorErr").style.display = "none";
+  $("#testResult").textContent = "";
+  $("#editorPanel").style.display = "block";
+  $("#editorPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function updateEndpointHint() {
+  const unix = $("#fTransport").value === "unix";
+  const ep = $("#fEndpoint");
+  ep.placeholder = unix ? "unix:/run/inference.sock" : "http://127.0.0.1:8000";
+  if (unix && ep.value.startsWith("http")) ep.value = "unix:/run/inference.sock";
+  if (!unix && ep.value.startsWith("unix:")) ep.value = "http://127.0.0.1:8000";
+}
+
+function collectNode() {
+  const transport = $("#fTransport").value;
+  let ep = $("#fEndpoint").value.trim();
+  if (transport === "unix" && !ep.startsWith("unix:") && !ep.startsWith("ipc:")) ep = "unix:" + ep;
+  const node = {
+    name: $("#fName").value.trim(),
+    kind: $("#fKind").value,
+    base_url: ep,
+    default_slots: Number($("#fSlots").value || 0),
+    label: $("#fLabel").value.trim() || undefined,
+    max_context: Number($("#fMaxCtx").value || 0) || undefined,
+    hw_url: $("#fHw").value.trim() || undefined,
+    api_key: $("#fKey").value || undefined,
+  };
+  Object.keys(node).forEach((k) => { if (node[k] === undefined) delete node[k]; });
+  return node;
+}
+
+function saveNode() {
+  const node = collectNode();
+  if (!node.name) { $("#editorErr").textContent = "Name is required"; $("#editorErr").style.display = "block"; return; }
+  if (!draft.backends) draft.backends = [];
+  const clash = draft.backends.findIndex((b, i) => b.name === node.name && i !== editing);
+  if (clash >= 0) { $("#editorErr").textContent = "Another node already uses this name"; $("#editorErr").style.display = "block"; return; }
+  if (editing == null) draft.backends.push(node);
+  else draft.backends[editing] = Object.assign({}, draft.backends[editing], node);
+  $("#editorPanel").style.display = "none";
+  editing = null;
+  renderNodes();
+  renderRaw();
+  toast("node saved locally — press apply & restart to activate");
+}
+
+async function saveConfig(apply) {
+  const errors = [];
+  // basic client-side checks before the round trip
+  if (!(draft.backends || []).length) errors.push("at least one node is required");
+  if (errors.length) { showErr(errors.join("\n")); return; }
+  try {
+    showErr("");
+    const r = await api("/api/admin/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config: draft, apply: !!apply }),
+    });
+    showOk(r.message || "saved");
+    toast((r.message || "saved") + (r.backup ? "\nbackup: " + r.backup : ""));
+    if (r.restarting) waitForRestart();
+    else await loadState();
+  } catch (e) {
+    showErr(String(e.message || e));
+  }
+}
+
+async function waitForRestart() {
+  $("#liveMsg") && ($("#liveMsg").textContent = "restarting…");
+  showOk("restarting the balancer…");
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const res = await fetch("/healthz", { cache: "no-store" });
+      if (res.ok) { await loadState(); showOk("balancer is back with the new config"); return; }
+    } catch (e) { /* still down */ }
+  }
+  showErr("the balancer did not come back within 30 s — check systemctl status inference-balancer");
+}
+
+async function loadState() {
+  try {
+    state = await api("/api/admin/state");
+    draft = JSON.parse(JSON.stringify(state.config || {}));
+    if (!draft.backends) draft.backends = [];
+    nodeTypes = state.node_types || [];
+    renderWarn();
+    renderNodes();
+    renderSettings();
+    renderRaw();
+    renderDiagnostics();
+    // preserve an open editor on refresh
+  } catch (e) {
+    showErr("cannot load admin state: " + (e.message || e));
+  }
+}
+
+function renderSettings() {
+  const c = draft || {};
+  $("#sListen").value = c.listen || "0.0.0.0";
+  $("#sPort").value = c.port || 20129;
+  $("#sPoll").value = c.poll_interval_s ?? 1;
+  $("#sSticky").value = c.stick_ttl_s ?? 1800;
+  $("#sQueue").value = c.queue_timeout_s ?? 1800;
+  $("#sCooldown").value = c.down_cooldown_s ?? 10;
+  $("#sConnect").value = c.connect_timeout_s ?? 5;
+  $("#sRead").value = c.read_timeout_s ?? 1800;
+  $("#sToken").value = c.dashboard_token || "";
+}
+
+function saveSettings(apply) {
+  draft.listen = $("#sListen").value.trim() || "0.0.0.0";
+  draft.port = Number($("#sPort").value || 20129);
+  draft.poll_interval_s = Number($("#sPoll").value || 1);
+  draft.stick_ttl_s = Number($("#sSticky").value || 0);
+  draft.queue_timeout_s = Number($("#sQueue").value || 0);
+  draft.down_cooldown_s = Number($("#sCooldown").value || 0);
+  draft.connect_timeout_s = Number($("#sConnect").value || 0);
+  draft.read_timeout_s = Number($("#sRead").value || 0);
+  const token = $("#sToken").value.trim();
+  if (token) draft.dashboard_token = token; else delete draft.dashboard_token;
+  renderRaw();
+  saveConfig(apply);
+}
+
+function renderRaw() {
+  $("#rawConfig").value = JSON.stringify(draft, null, 2);
+}
+
+function renderDiagnostics() {
+  if (!state) return;
+  const cards = [
+    ["version", state.version],
+    ["uptime", Math.floor((state.uptime_s || 0) / 60) + " min"],
+    ["queue", state.queue_waiting ?? 0],
+    ["paused", state.paused ? "yes" : "no"],
+    ["config", state.config_path || "—"],
+    ["backups", (state.backups || []).length],
+  ];
+  $("#diagCards").innerHTML = cards.map(([k, v]) =>
+    `<div class="cell"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  $("#diagRows").innerHTML = (state.backends || []).map((b) => `
+    <tr><td><b>${esc(b.name)}</b> <span class="muted">${esc(b.kind)}</span></td>
+      <td class="${b.up ? "ok" : "bad"}">${b.up ? "up" : "down"}</td>
+      <td class="${b.draining ? "warnc" : "muted"}">${b.draining ? "yes" : "no"}</td>
+      <td>${b.inflight ?? 0}</td><td>${b.serving ?? 0}</td><td>${b.max_context || "—"}</td>
+      <td>${b.checked_ago_s != null ? b.checked_ago_s.toFixed(1) + "s" : "—"}</td>
+      <td class="bad">${esc(b.error || "")}</td></tr>`).join("")
+    || `<tr><td colspan="8" class="muted">no nodes</td></tr>`;
+  $("#backupRows").innerHTML = (state.backups || []).map((b) => `
+    <tr><td>${esc(b.file)}</td><td>${b.bytes}</td>
+      <td>${new Date((b.at || 0) * 1000).toLocaleString()}</td>
+      <td><button class="danger" data-rollback="${esc(b.file)}" title="Restore this config and restart">rollback</button></td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted">no backups yet</td></tr>`;
+}
+
+// tabs
+function activateTab(name) {
+  const btn = Array.from(document.querySelectorAll("[data-tab]")).find((b) => b.dataset.tab === name);
+  if (!btn) return;
+  document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+  for (const id of ["nodes", "settings", "diagnostics", "help"]) {
+    $("#tab-" + id).style.display = name === id ? "" : "none";
+  }
+}
+document.querySelectorAll("[data-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => { activateTab(btn.dataset.tab); if (location.hash !== "#" + btn.dataset.tab) history.replaceState(null, "", "#" + btn.dataset.tab); });
+});
+
+$("#addNodeBtn").addEventListener("click", () => openEditor(null));
+$("#saveNodeBtn").addEventListener("click", saveNode);
+$("#cancelNodeBtn").addEventListener("click", () => { $("#editorPanel").style.display = "none"; editing = null; });
+$("#fTransport").addEventListener("change", updateEndpointHint);
+$("#fKind").addEventListener("change", () => {
+  const t = nodeType($("#fKind").value);
+  if ($("#fSlots").value === "" || Number($("#fSlots").value) === 1) $("#fSlots").value = t.slots || 1;
+});
+
+$("#testNodeBtn").addEventListener("click", async () => {
+  const node = collectNode();
+  $("#testResult").textContent = "checking…";
+  $("#editorErr").style.display = "none";
+  try {
+    const r = await api("/api/admin/test", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node }),
+    });
+    $("#testResult").innerHTML = r.ok
+      ? `<span class="ok">ok</span> · ${r.latency_ms} ms · models: ${esc((r.models || []).join(", ") || "—")}`
+      : `<span class="bad">failed</span> · ${esc(r.error || "no models")}`;
+  } catch (e) {
+    $("#testResult").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`;
+  }
+});
+
+$("#applyBtn").addEventListener("click", () => { if (confirm("Save the config and restart the balancer? In-flight requests will be interrupted.")) saveConfig(true); });
+$("#applyBtn2").addEventListener("click", () => { if (confirm("Save the config and restart the balancer? In-flight requests will be interrupted.")) saveConfig(true); });
+$("#saveSettingsBtn").addEventListener("click", () => saveSettings(false));
+$("#applySettingsBtn").addEventListener("click", () => { if (confirm("Save settings and restart?")) saveSettings(true); });
+
+$("#nodeRows").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const i = Number(btn.dataset.i);
+  const act = btn.dataset.act;
+  if (act === "edit") return openEditor(i);
+  if (act === "remove") {
+    if (!confirm("Remove node '" + (draft.backends[i] || {}).name + "' from the config? Apply & restart to activate.")) return;
+    draft.backends.splice(i, 1); renderNodes(); renderRaw(); return;
+  }
+  if (act === "drain") {
+    const b = draft.backends[i] || {};
+    const target = backendFromRuntime(b.name);
+    const drain = !(target && target.draining);
+    try {
+      await api("/api/admin/drain", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: b.name, drain }) });
+      toast(b.name + (drain ? " drained" : " accepting work again"));
+      await loadState();
+    } catch (e) { toast(String(e.message || e), true); }
+    return;
+  }
+  if (act === "test") {
+    const b = draft.backends[i] || {};
+    toast("checking " + b.name + "…");
+    try {
+      const r = await api("/api/admin/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: b.name }) });
+      toast(b.name + ": " + (r.ok ? "ok, " + r.latency_ms + " ms, models " + ((r.models || []).join(", ") || "—") : "failed: " + (r.error || "no models")), !r.ok);
+    } catch (e) { toast(String(e.message || e), true); }
+  }
+});
+
+$("#restartBtn").addEventListener("click", async () => {
+  if (!confirm("Restart the balancer process now (without saving config)?")) return;
+  try { await api("/api/admin/restart", { method: "POST" }); waitForRestart(); }
+  catch (e) { showErr(String(e.message || e)); }
+});
+$("#pauseBtn").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/admin/pause", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ paused: !state.paused }) });
+    toast(r.paused ? "admissions paused" : "admissions resumed");
+    await loadState();
+  } catch (e) { toast(String(e.message || e), true); }
+});
+$("#stickyBtn").addEventListener("click", async () => {
+  try { await api("/api/admin/sticky/clear", { method: "POST" }); toast("sticky conversations cleared"); await loadState(); }
+  catch (e) { toast(String(e.message || e), true); }
+});
+$("#backupRows").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-rollback]");
+  if (!btn) return;
+  if (!confirm("Restore " + btn.dataset.rollback + " and restart?")) return;
+  try {
+    await api("/api/admin/rollback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: btn.dataset.rollback }) });
+    waitForRestart();
+  } catch (e) { toast(String(e.message || e), true); }
+});
+
+$("#validateRawBtn").addEventListener("click", async () => {
+  $("#rawErr").style.display = "none";
+  try {
+    const cfg = JSON.parse($("#rawConfig").value);
+    const r = await api("/api/admin/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
+    if (r.ok) showOk("config is valid" + ((r.warnings || []).length ? "\nwarnings: " + r.warnings.join("; ") : ""));
+    else showErr((r.errors || []).join("\n"));
+  } catch (e) { showErr("invalid JSON: " + (e.message || e)); }
+});
+$("#useRawBtn").addEventListener("click", () => {
+  try {
+    const cfg = JSON.parse($("#rawConfig").value);
+    draft = cfg;
+    if (!draft.backends) draft.backends = [];
+    renderNodes(); renderSettings();
+    showOk("raw JSON loaded into the editor");
+  } catch (e) { showErr("invalid JSON: " + (e.message || e)); }
+});
+$("#loadRawBtn").addEventListener("click", () => { draft = JSON.parse(JSON.stringify(state.config || {})); if (!draft.backends) draft.backends = []; renderRaw(); renderNodes(); renderSettings(); showOk("loaded the file on disk"); });
+$("#reloadBtn").addEventListener("click", () => loadState());
+
+loadState().then(() => {
+  const hash = (location.hash || "").replace("#", "");
+  if (["settings", "diagnostics", "help"].includes(hash)) activateTab(hash);
+  if (hash === "add") { activateTab("nodes"); openEditor(null); }
+});
+setInterval(() => { if (state && document.visibilityState === "visible") loadState(); }, 5000);
+</script>
+</body>
+</html>

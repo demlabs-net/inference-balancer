@@ -1,23 +1,24 @@
-//! Least-loaded OpenAI-compatible balancer in front of two Strata engines.
+//! Inference Balancer: least-loaded, model-aware proxy for LLM inference
+//! backends (Strata, Inference Server, vLLM, LM Studio, MLX-VLM, HyperQwen and
+//! any OpenAI-compatible server), reachable over HTTP(S) or a local Unix
+//! socket.
 //!
-//! 9router picks a provider connection by static priority and knows nothing
-//! about the engines' slots/queues, so while one engine is saturated it keeps
-//! sending requests there. This service reads `/v1/status`
-//! (`concurrency.serving` / `requested`) and `/metrics` (`live.queued`) from
-//! every backend and sends each request to an engine with a free slot, or to
-//! the shortest queue when both are busy.
+//! The balancer reads each backend's own telemetry (`/v1/status` and
+//! `/metrics` for Strata-style engines, `/v1/models` and Prometheus `/metrics`
+//! for OpenAI-compatible ones) and sends each request only to an engine with a
+//! free slot: the hard gate never over-admits a backend, so the engine cannot
+//! put surplus requests into its slow inside-the-batch queue. Conversations
+//! stay on their engine while it has capacity (prefix/prompt cache), and a
+//! request is routed only to backends whose context window can hold it and
+//! whose advertised model matches the request.
 //!
-//! Conversations stay on their engine while it has capacity: Strata keeps
-//! prompt checkpoints, and moving a conversation loses that prefix cache. When
-//! the pinned engine fills up and the other has a free slot, the conversation
-//! moves.
-//!
-//! Run: `strata-balancer --config /opt/strata-balancer/config.json`
+//! Run: `inference-balancer --config /opt/inference-balancer/config.json`
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,10 +29,14 @@ use axum::{
     extract::{DefaultBodyLimit, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post, put},
     Router,
 };
-use futures_util::Stream;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client as HyperClient;
+use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -74,6 +79,14 @@ struct BackendCfg {
     /// to the backend's advertised model id.
     #[serde(default)]
     label: Option<String>,
+    /// Sent to this backend as `Authorization: Bearer <key>` on every poll and
+    /// proxied request. Clients of the balancer keep their own credentials.
+    #[serde(default)]
+    api_key: Option<String>,
+    /// Served context window when the engine does not report one (LM Studio,
+    /// MLX-VLM, plain OpenAI servers). Absent = read the engine telemetry.
+    #[serde(default)]
+    max_context: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -210,6 +223,17 @@ impl BackendState {
     }
 }
 
+/// Which wire protocol a backend speaks. `strata` covers both the Strata
+/// engine and our own Inference Server (`/v1/status` + JSON `/metrics`);
+/// everything else is OpenAI-compatible (`/v1/models` + Prometheus metrics
+/// when the server has them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Protocol {
+    Strata,
+    OpenAi,
+}
+
+#[derive(Clone)]
 struct Backend {
     name: String,
     base_url: String,
@@ -217,6 +241,67 @@ struct Backend {
     kind: String,
     hw_url: Option<String>,
     label: Option<String>,
+    api_key: Option<String>,
+    max_context_override: Option<u32>,
+    /// Runtime admin switch: a drained backend keeps being polled (the
+    /// dashboard stays live) but the gate never admits new work to it.
+    draining: Arc<AtomicBool>,
+}
+
+fn backend_from_cfg(b: &BackendCfg) -> Backend {
+    Backend {
+        name: b.name.clone(),
+        base_url: if b.base_url.starts_with("unix:") || b.base_url.starts_with("ipc:") {
+            b.base_url.trim().to_string()
+        } else {
+            b.base_url.trim_end_matches('/').to_string()
+        },
+        // 0 is a legitimate value: the backend is paused (health probes still
+        // run, the gate never admits to it).
+        default_slots: b.default_slots,
+        kind: b.kind.clone(),
+        hw_url: b.hw_url.clone(),
+        label: b.label.clone(),
+        api_key: b.api_key.clone(),
+        max_context_override: b.max_context,
+        draining: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+impl Backend {
+    fn protocol(&self) -> Protocol {
+        match self.kind.as_str() {
+            "strata" | "inference" => Protocol::Strata,
+            _ => Protocol::OpenAi,
+        }
+    }
+    /// `base_url` may be `unix:/run/inference.sock` (or `ipc:/...`): HTTP over
+    /// a local Unix domain socket.
+    fn unix_path(&self) -> Option<&str> {
+        self.base_url
+            .strip_prefix("unix:")
+            .or_else(|| self.base_url.strip_prefix("ipc:"))
+    }
+    fn http_base(&self) -> &str {
+        &self.base_url
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type ByteStream = std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, BoxError>> + Send>>;
+
+/// HTTP/1.1 over a Unix domain socket; used for local IPC backends.
+fn unix_client() -> HyperClient<UnixConnector, Full<Bytes>> {
+    HyperClient::unix()
+}
+
+/// A backend response normalised across the two transports: TCP (reqwest) and
+/// a Unix socket (hyper). The body stays streaming, so SSE reaches the client
+/// chunk by chunk on both.
+struct ProxyResponse {
+    status: u16,
+    headers: HeaderMap,
+    stream: ByteStream,
 }
 
 struct InflightGuard {
@@ -340,10 +425,19 @@ struct Balancer {
     recent: Arc<Mutex<VecDeque<Value>>>,
     client: reqwest::Client,
     started: Instant,
+    /// Where the admin saves config changes (empty in unit tests).
+    config_path: PathBuf,
+    /// Global admin switch: every inference request is refused while paused.
+    paused: AtomicBool,
 }
 
 impl Balancer {
+    #[cfg(test)]
     fn new(cfg: Config) -> anyhow::Result<Arc<Self>> {
+        Self::new_at(cfg, PathBuf::new())
+    }
+
+    fn new_at(cfg: Config, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
         if cfg.backends.is_empty() {
             anyhow::bail!("config has no backends");
         }
@@ -368,20 +462,7 @@ impl Balancer {
             .connect_timeout(Duration::from_secs_f64(cfg.connect_timeout_s))
             .read_timeout(Duration::from_secs_f64(cfg.read_timeout_s))
             .build()?;
-        let backends: Vec<Backend> = cfg
-            .backends
-            .iter()
-            .map(|b| Backend {
-                name: b.name.clone(),
-                base_url: b.base_url.trim_end_matches('/').to_string(),
-                // 0 is a legitimate value: the backend is paused (health
-                // probes still run, the gate never admits to it).
-                default_slots: b.default_slots,
-                kind: b.kind.clone(),
-                hw_url: b.hw_url.clone(),
-                label: b.label.clone(),
-            })
-            .collect();
+        let backends: Vec<Backend> = cfg.backends.iter().map(backend_from_cfg).collect();
         let states = backends
             .iter()
             .map(|b| (b.name.clone(), BackendState::new(b.default_slots)))
@@ -403,6 +484,8 @@ impl Balancer {
             recent: Arc::new(Mutex::new(VecDeque::new())),
             client,
             started: Instant::now(),
+            config_path,
+            paused: AtomicBool::new(false),
         }))
     }
 
@@ -420,6 +503,16 @@ impl Balancer {
             .get(name)
             .map(|counter| counter.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    fn draining(&self, name: &str) -> bool {
+        self.backend(name)
+            .map(|b| b.draining.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
 
@@ -615,6 +708,7 @@ impl Balancer {
                     && Some(name.as_str()) != exclude
                     && fits(&states, name)
                     && serves(&states, name)
+                    && !self.draining(name)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -741,17 +835,14 @@ impl Balancer {
         for backend in &self.backends {
             let balancer = Arc::clone(self);
             let name = backend.name.clone();
-            let base = backend.base_url.clone();
+            let backend = backend.clone();
             let slots = backend.default_slots;
-            let kind = backend.kind.clone();
-            let hw_url = backend.hw_url.clone();
             let interval = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
             tokio::spawn(async move {
                 loop {
-                    let result = if kind == "vllm" {
-                        balancer.poll_vllm(&base, &name, slots, hw_url.as_deref()).await
-                    } else {
-                        balancer.poll_once(&base, slots).await
+                    let result = match backend.protocol() {
+                        Protocol::Strata => balancer.poll_once(&backend, slots).await,
+                        Protocol::OpenAi => balancer.poll_openai(&backend, slots).await,
                     };
                     // Keep the write lock inside this block: holding it across
                     // the sleep below would stall every routing decision.
@@ -802,37 +893,71 @@ impl Balancer {
         }
     }
 
-    async fn poll_once(&self, base: &str, slots: u32) -> anyhow::Result<Polled> {
+    /// One GET over the backend's transport (TCP or Unix socket), with the
+    /// backend's own API key. Used by the pollers and the admin probe; the
+    /// streaming proxy path has its own copy in `forward_inner`.
+    async fn fetch_bytes(
+        &self,
+        backend: &Backend,
+        path: &str,
+        timeout_s: f64,
+    ) -> anyhow::Result<(u16, HeaderMap, Bytes)> {
+        let dur = Duration::from_secs_f64(timeout_s);
+        if let Some(sock) = backend.unix_path() {
+            let client = unix_client();
+            let uri = UnixUri::new(sock, path);
+            let mut builder = hyper::Request::builder()
+                .method(hyper::Method::GET)
+                .uri(uri);
+            if let Some(key) = &backend.api_key {
+                builder = builder.header(
+                    hyper::header::AUTHORIZATION,
+                    format!("Bearer {key}"),
+                );
+            }
+            let request = builder.body(Full::new(Bytes::new()))?;
+            let response = timeout(dur, client.request(request)).await??;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = timeout(dur, response.into_body().collect()).await??.to_bytes();
+            return Ok((status, headers, body));
+        }
+        let mut request = self
+            .client
+            .get(format!("{}{}", backend.http_base(), path))
+            .timeout(dur);
+        if let Some(key) = &backend.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response.bytes().await?;
+        Ok((status, headers, body))
+    }
+
+    async fn poll_once(&self, backend: &Backend, slots: u32) -> anyhow::Result<Polled> {
         // 5 s, not 2: a busy engine can be slow to answer while a huge prompt
         // is being read; a short timeout marks a healthy backend down.
-        let status: Value = self
-            .client
-            .get(format!("{base}/v1/status"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let (status_code, _, body) = self.fetch_bytes(backend, "/v1/status", 5.0).await?;
+        if !(200..300).contains(&status_code) {
+            anyhow::bail!("/v1/status HTTP {status_code}");
+        }
+        let status: Value = serde_json::from_slice(&body)?;
         let concurrency = status.get("concurrency").cloned().unwrap_or(Value::Null);
         if status.get("loaded").and_then(Value::as_bool) == Some(false) {
             // The serve process is up but the model is still loading (a
             // restart): route around it instead of collecting 503s.
             anyhow::bail!("model not loaded");
         }
-        // What this backend serves: a cluster with two models (the 512K/256K
-        // Flash-Next engines and a small model farm) must not receive a
+        // What this backend serves: a cluster with two models must not send a
         // request for a model another backend holds.
         let mut models = Vec::new();
-        if let Ok(resp) = self
-            .client
-            .get(format!("{base}/v1/models"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            if let Ok(value) = resp.json::<Value>().await {
-                models = model_ids(&value);
+        if let Ok((code, _, body)) = self.fetch_bytes(backend, "/v1/models", 3.0).await {
+            if (200..300).contains(&code) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    models = model_ids(&value);
+                }
             }
         }
         // `concurrency.serving` is the number of CONFIGURED slots, not the
@@ -853,35 +978,36 @@ impl Balancer {
         let mut outside = 0u32;
         let mut busy_slots = 0u32;
         let mut detail = None;
-        if let Ok(resp) = self
-            .client
-            .get(format!("{base}/metrics"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
-            if let Ok(metrics) = resp.json::<Value>().await {
-                if let Some(live) = metrics.get("live") {
-                    running = live.get("running").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    queued = live.get("queued").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    waiting = live.get("waiting").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    outside = live
-                        .get("outside_slots")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as u32;
-                    if let Some(slots) = live.get("slots").and_then(Value::as_array) {
-                        busy_slots = slots
-                            .iter()
-                            .filter(|s| {
-                                s.get("state").and_then(Value::as_str) != Some("idle")
-                            })
-                            .count() as u32;
+        if let Ok((code, _, body)) = self.fetch_bytes(backend, "/metrics", 5.0).await {
+            if (200..300).contains(&code) {
+                if let Ok(metrics) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(live) = metrics.get("live") {
+                        running = live.get("running").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        queued = live.get("queued").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        waiting = live.get("waiting").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        outside = live
+                            .get("outside_slots")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        if let Some(slots) = live.get("slots").and_then(Value::as_array) {
+                            busy_slots = slots
+                                .iter()
+                                .filter(|s| {
+                                    s.get("state").and_then(Value::as_str) != Some("idle")
+                                })
+                                .count() as u32;
+                        }
                     }
+                    detail = Some(metrics);
                 }
-                detail = Some(metrics);
             }
         }
         let active = in_flight.max(running);
+        let reported_context = status
+            .get("context")
+            .and_then(|c| c.get("max_positions"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
         Ok(Polled {
             busy: active,
             requested,
@@ -897,36 +1023,26 @@ impl Balancer {
                 .get("engine")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            max_context: status
-                .get("context")
-                .and_then(|c| c.get("max_positions"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32,
+            max_context: backend
+                .max_context_override
+                .filter(|v| *v > 0)
+                .unwrap_or(reported_context),
             models,
             detail,
         })
     }
 
-    /// Poll a vLLM-style OpenAI-compatible backend: `/v1/models` for liveness
-    /// and `/metrics` (Prometheus text) for load. The running/waiting gauges
-    /// and the token counters are mapped onto the Strata `live` shape so the
-    /// selection logic and the dashboard need no per-engine branches.
-    async fn poll_vllm(
-        &self,
-        base: &str,
-        name: &str,
-        slots: u32,
-        hw_url: Option<&str>,
-    ) -> anyhow::Result<Polled> {
-        let models: Value = self
-            .client
-            .get(format!("{base}/v1/models"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+    /// Poll an OpenAI-compatible backend (vLLM, LM Studio, MLX-VLM, HyperQwen,
+    /// any OpenAI server): `/v1/models` for liveness and, when present, the
+    /// Prometheus `/metrics` for load. The running/waiting gauges and token
+    /// counters are mapped onto the Strata `live` shape so selection and the
+    /// dashboard need no per-engine branches.
+    async fn poll_openai(&self, backend: &Backend, slots: u32) -> anyhow::Result<Polled> {
+        let (code, _, body) = self.fetch_bytes(backend, "/v1/models", 5.0).await?;
+        if !(200..300).contains(&code) {
+            anyhow::bail!("/v1/models HTTP {code}");
+        }
+        let models: Value = serde_json::from_slice(&body)?;
         let entries = models
             .get("data")
             .and_then(Value::as_array)
@@ -938,8 +1054,9 @@ impl Balancer {
             .map(str::to_string)
             .collect();
         // vLLM reports its served window per model; the smallest one is the
-        // backend's real limit (all aliases of one model share it).
-        let max_context = entries
+        // backend's real limit (all aliases of one model share it). Other
+        // servers omit it, so the admin's max_context override wins.
+        let reported_context = entries
             .iter()
             .filter_map(|m| m.get("max_model_len").and_then(Value::as_u64))
             .min()
@@ -947,15 +1064,20 @@ impl Balancer {
         if ids.is_empty() {
             anyhow::bail!("model not loaded");
         }
-        let text = self
-            .client
-            .get(format!("{base}/metrics"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
+        // /metrics is optional: LM Studio, MLX-VLM and plain OpenAI servers
+        // often have none, and the gate still works from proxy reservations.
+        let mut text = String::new();
+        let mut metrics_available = false;
+        if let Ok((code, _, body)) = self.fetch_bytes(backend, "/metrics", 5.0).await {
+            if (200..300).contains(&code) {
+                if let Ok(s) = String::from_utf8(body.to_vec()) {
+                    if s.contains("vllm:") || s.contains("lmstudio:") {
+                        text = s;
+                        metrics_available = true;
+                    }
+                }
+            }
+        }
         let running = prom_sum(&text, "vllm:num_requests_running").unwrap_or(0.0);
         let waiting = prom_sum(&text, "vllm:num_requests_waiting").unwrap_or(0.0);
         let gen_now = prom_sum(&text, "vllm:generation_tokens_total").unwrap_or(0.0);
@@ -973,7 +1095,7 @@ impl Balancer {
         let now = Instant::now();
         let (tok_s, prefill_tok_s) = {
             let mut prev = self.vllm_rate.write().await;
-            match prev.insert(name.to_string(), (gen_now, prompt_now, now)) {
+            match prev.insert(backend.name.clone(), (gen_now, prompt_now, now)) {
                 Some((g, p, at)) => {
                     let dt = now.duration_since(at).as_secs_f64();
                     if dt >= 0.5 {
@@ -1009,7 +1131,7 @@ impl Balancer {
             .collect();
         // Optional hardware telemetry (vllm engines expose none themselves).
         let mut hardware = None;
-        if let Some(url) = hw_url {
+        if let Some(url) = backend.hw_url.as_deref() {
             if let Ok(resp) = self
                 .client
                 .get(url)
@@ -1036,6 +1158,7 @@ impl Balancer {
             "totals": { "requests": done, "output_tokens": gen_now },
             "vllm_model_ids": ids.clone(),
             "vllm": {
+                "metrics_available": metrics_available,
                 "kv_cache_usage": kv_usage,
                 "spec_draft_tokens": draft_tokens,
                 "spec_accepted_tokens": accepted,
@@ -1060,8 +1183,11 @@ impl Balancer {
             outside: running_u.saturating_sub(slots),
             busy_slots,
             model: Some(ids[0].clone()),
-            engine: Some("vllm".to_string()),
-            max_context,
+            engine: Some(backend.kind.clone()),
+            max_context: backend
+                .max_context_override
+                .filter(|v| *v > 0)
+                .unwrap_or(reported_context),
             models: ids.clone(),
             detail: Some(detail),
         })
@@ -1494,6 +1620,691 @@ async fn dashboard_api(
         .into_response()
 }
 
+// ── admin: configuration, nodes, runtime controls ───────────────────────
+
+/// Same rules the admin UI shows inline. Kept in one place so a hand-written
+/// JSON config cannot bypass them.
+fn validate_config(cfg: &Config) -> Vec<String> {
+    let mut errors = Vec::new();
+    if cfg.backends.is_empty() {
+        errors.push("at least one node is required".to_string());
+    }
+    if cfg.port == 0 {
+        errors.push("port must be between 1 and 65535".to_string());
+    }
+    for (label, value) in [
+        ("poll_interval_s", cfg.poll_interval_s),
+        ("stick_ttl_s", cfg.stick_ttl_s),
+        ("connect_timeout_s", cfg.connect_timeout_s),
+        ("read_timeout_s", cfg.read_timeout_s),
+        ("down_cooldown_s", cfg.down_cooldown_s),
+        ("queue_timeout_s", cfg.queue_timeout_s),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            errors.push(format!("{label} must be a non-negative number"));
+        }
+    }
+    let mut seen = HashSet::new();
+    for b in &cfg.backends {
+        let name = b.name.trim();
+        if name.is_empty() {
+            errors.push("node name must not be empty".to_string());
+            continue;
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_. ".contains(c))
+        {
+            errors.push(format!(
+                "node '{name}': name may contain only letters, digits, '-', '_', '.' and ' '"
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            errors.push(format!("duplicate node name '{name}'"));
+        }
+        if b.default_slots > 64 {
+            errors.push(format!("node '{name}': slots must be between 0 and 64"));
+        }
+        let base = b.base_url.trim();
+        if let Some(sock) = base
+            .strip_prefix("unix:")
+            .or_else(|| base.strip_prefix("ipc:"))
+        {
+            if !sock.starts_with('/') {
+                errors.push(format!(
+                    "node '{name}': a Unix socket path must be absolute, e.g. unix:/run/inference.sock"
+                ));
+            }
+        } else if !(base.starts_with("http://") || base.starts_with("https://")) {
+            errors.push(format!(
+                "node '{name}': endpoint must be http://…, https://…, unix:/abs/path or ipc:/abs/path"
+            ));
+        }
+        match b.kind.as_str() {
+            "strata" | "inference" | "vllm" | "lmstudio" | "mlx-vlm" | "hyperqwen"
+            | "openai" => {}
+            other => errors.push(format!(
+                "node '{name}': unknown kind '{other}' (strata, inference, vllm, lmstudio, mlx-vlm, hyperqwen, openai)"
+            )),
+        }
+        if let Some(ctx) = b.max_context {
+            if ctx != 0 && ctx < 1024 {
+                errors.push(format!(
+                    "node '{name}': max context override must be 0 (auto) or at least 1024"
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// Node types offered by the admin UI, with their wire protocol and a short
+/// explanation. The UI renders these as choices instead of asking for raw
+/// `kind` strings.
+fn node_types() -> Value {
+    json!([
+        {"id":"strata","title":"Strata engine","protocol":"strata","slots":1,
+         "description":"Native Strata: /v1/status and JSON /metrics give slots, expert-cache hit and queue depth."},
+        {"id":"inference","title":"Inference Server","protocol":"strata","slots":1,
+         "description":"Our own Strata-style server: /v1/status, /metrics, OpenAI /v1/chat/completions."},
+        {"id":"vllm","title":"vLLM","protocol":"openai","slots":4,
+         "description":"OpenAI API plus Prometheus /metrics (running/waiting, KV cache, MTP acceptance)."},
+        {"id":"lmstudio","title":"LM Studio","protocol":"openai","slots":2,
+         "description":"OpenAI API only: no metrics, set the context window manually."},
+        {"id":"mlx-vlm","title":"MLX-VLM","protocol":"openai","slots":2,
+         "description":"Apple-silicon OpenAI server: no metrics, set the context window manually."},
+        {"id":"hyperqwen","title":"HyperQwen","protocol":"openai","slots":2,
+         "description":"OpenAI-compatible HyperQwen server."},
+        {"id":"openai","title":"OpenAI-compatible","protocol":"openai","slots":1,
+         "description":"Any server exposing /v1/models and /v1/chat/completions."}
+    ])
+}
+
+fn read_config_json(path: &PathBuf) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn list_backups(path: &PathBuf) -> Vec<Value> {
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, u64, u64)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("config.json.bak-") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some((name, meta.len(), at))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items
+        .into_iter()
+        .map(|(name, size, at)| json!({"file": name, "bytes": size, "at": at}))
+        .collect()
+}
+
+/// Copy the current config aside before an overwrite; keep the last ten.
+fn backup_config(path: &PathBuf) -> anyhow::Result<Option<String>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let stamp = unix_now() as u64;
+    let name = format!("config.json.bak-{stamp}");
+    let target = path.with_file_name(&name);
+    std::fs::copy(path, &target)?;
+    let backups = list_backups(path);
+    for old in backups.iter().skip(10) {
+        if let Some(file) = old.get("file").and_then(Value::as_str) {
+            let _ = std::fs::remove_file(path.with_file_name(file));
+        }
+    }
+    Ok(Some(name))
+}
+
+fn atomic_write(path: &PathBuf, text: &str) -> anyhow::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config.json".to_string());
+    let tmp = path.with_file_name(format!("{file_name}.tmp"));
+    std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Let the HTTP response flush, then exit: the unit runs with Restart=always,
+/// so systemd comes back with the new config in a few seconds.
+fn schedule_restart() {
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        std::process::exit(0);
+    });
+}
+
+fn admin_allowed(balancer: &Balancer, headers: &HeaderMap) -> bool {
+    dashboard_allowed(balancer, headers)
+}
+
+async fn admin_page(
+    State(balancer): State<Arc<Balancer>>,
+    Query(auth): Query<DashboardAuthQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // Same token/cookie flow as the dashboard.
+    if let Some(expected) = balancer
+        .cfg
+        .dashboard_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    {
+        if let Some(token) = auth.token.as_deref() {
+            if token_matches(expected, token) {
+                let cookie = format!(
+                    "strata_dashboard={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"
+                );
+                return Response::builder()
+                    .status(StatusCode::SEE_OTHER)
+                    .header(header::LOCATION, "/admin")
+                    .header(header::SET_COOKIE, cookie)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+        if !admin_allowed(&balancer, &headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "admin: add ?token=<dashboard_token> to the URL\n",
+            )
+                .into_response();
+        }
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(include_str!("admin.html")),
+    )
+        .into_response()
+}
+
+async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let states = balancer.states.read().await;
+    let mut backends = Vec::new();
+    for b in &balancer.backends {
+        let s = states.get(&b.name).cloned().unwrap_or_default();
+        let down_for = {
+            let down = balancer.down_until.read().await;
+            down.get(&b.name)
+                .and_then(|until| until.checked_duration_since(Instant::now()))
+                .map(|d| d.as_secs_f64())
+        };
+        backends.push(json!({
+            "name": b.name,
+            "kind": b.kind,
+            "protocol": match b.protocol() { Protocol::Strata => "strata", Protocol::OpenAi => "openai" },
+            "endpoint": b.base_url,
+            "transport": if b.unix_path().is_some() { "unix" } else { "http" },
+            "slots": b.default_slots,
+            "label": b.label,
+            "api_key_set": b.api_key.is_some(),
+            "max_context_override": b.max_context_override,
+            "hw_url": b.hw_url,
+            "up": s.up,
+            "draining": balancer.draining(&b.name),
+            "models": s.models,
+            "model": s.model,
+            "engine": s.engine,
+            "max_context": s.max_context,
+            "inflight": balancer.inflight(&b.name),
+            "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
+            "down_for_s": down_for,
+            "error": s.error,
+        }));
+    }
+    let token_required = balancer
+        .cfg
+        .dashboard_token
+        .as_deref()
+        .is_some_and(|t| !t.is_empty());
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "config_path": balancer.config_path.display().to_string(),
+            "config": read_config_json(&balancer.config_path),
+            "backends": backends,
+            "paused": balancer.paused(),
+            "queue_waiting": balancer.queued_here.load(Ordering::Relaxed),
+            "uptime_s": balancer.started.elapsed().as_secs(),
+            "auth": {
+                "token_required": token_required,
+                "warning": if token_required { Value::Null } else { json!("no dashboard_token configured: admin is open to anyone who can reach this port") },
+            },
+            "backups": list_backups(&balancer.config_path),
+            "node_types": node_types(),
+        })),
+    )
+        .into_response()
+}
+
+async fn admin_validate(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let cfg: Config = match serde_json::from_value(body) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "errors": [format!("config does not parse: {err}")]})),
+            )
+                .into_response()
+        }
+    };
+    let errors = validate_config(&cfg);
+    let warnings = if cfg
+        .dashboard_token
+        .as_deref()
+        .is_none_or(|t| t.is_empty())
+    {
+        vec!["no dashboard_token: the dashboard and admin API are open to the network".to_string()]
+    } else {
+        Vec::new()
+    };
+    axum::Json(json!({"ok": errors.is_empty(), "errors": errors, "warnings": warnings})).into_response()
+}
+
+#[derive(Deserialize)]
+struct TestBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    node: Option<BackendCfg>,
+}
+
+async fn admin_test(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<TestBody>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let backend = if let Some(name) = body.name {
+        match balancer.backend(&name) {
+            Some(b) => b.clone(),
+            None => {
+                return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": format!("unknown node '{name}'")}))).into_response()
+            }
+        }
+    } else if let Some(node) = body.node {
+        backend_from_cfg(&node)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "pass node or name"})),
+        )
+            .into_response();
+    };
+    let started = Instant::now();
+    let mut out = json!({
+        "ok": false,
+        "node": backend.name,
+        "protocol": match backend.protocol() { Protocol::Strata => "strata", Protocol::OpenAi => "openai" },
+        "transport": if backend.unix_path().is_some() { "unix" } else { "http" },
+    });
+    let mut models_max_context = 0u32;
+    match balancer.fetch_bytes(&backend, "/v1/models", 5.0).await {
+        Ok((code, _, body)) => {
+            out["http_status"] = json!(code);
+            if (200..300).contains(&code) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    let ids = model_ids(&value);
+                    out["models"] = json!(ids);
+                    out["ok"] = json!(!ids.is_empty());
+                    models_max_context = value
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(|m| {
+                                    m.get("max_model_len").and_then(Value::as_u64)
+                                })
+                                .min()
+                                .unwrap_or(0) as u32
+                        })
+                        .unwrap_or(0);
+                }
+            } else {
+                out["error"] = json!(format!("/v1/models HTTP {code}"));
+            }
+        }
+        Err(err) => out["error"] = json!(format!("{err:#}")),
+    }
+    if backend.protocol() == Protocol::Strata {
+        match balancer.fetch_bytes(&backend, "/v1/status", 5.0).await {
+            Ok((code, _, body)) => {
+                if (200..300).contains(&code) {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        out["engine"] = value.get("engine").cloned().unwrap_or(Value::Null);
+                        out["model"] = value.get("model").cloned().unwrap_or(Value::Null);
+                        out["max_context"] = value
+                            .get("context")
+                            .and_then(|c| c.get("max_positions"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        out["loaded"] = value.get("loaded").cloned().unwrap_or(Value::Null);
+                    }
+                }
+            }
+            Err(err) => out["status_error"] = json!(format!("{err:#}")),
+        }
+    } else {
+        out["max_context"] = backend
+            .max_context_override
+            .filter(|v| *v > 0)
+            .or(if models_max_context > 0 {
+                Some(models_max_context)
+            } else {
+                None
+            })
+            .map_or(Value::Null, |v| json!(v));
+        if let Ok((code, _, body)) = balancer.fetch_bytes(&backend, "/metrics", 5.0).await {
+            if (200..300).contains(&code) {
+                let text = String::from_utf8_lossy(&body);
+                out["metrics"] = json!(text.contains("vllm:") || text.contains("lmstudio:"));
+            }
+        }
+    }
+    out["latency_ms"] = json!(started.elapsed().as_millis() as u64);
+    axum::Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct PutConfigBody {
+    config: Value,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn admin_put_config(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<PutConfigBody>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let cfg: Config = match serde_json::from_value(body.config.clone()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "errors": [format!("config does not parse: {err}")]})),
+            )
+                .into_response()
+        }
+    };
+    let errors = validate_config(&cfg);
+    if !errors.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "errors": errors})),
+        )
+            .into_response();
+    }
+    if balancer.config_path.as_os_str().is_empty() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": "no config path (started without --config)"})),
+        )
+            .into_response();
+    }
+    let backup = match backup_config(&balancer.config_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"ok": false, "error": format!("backup failed: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let text = match serde_json::to_string_pretty(&body.config) {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"ok": false, "error": format!("serialize failed: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(err) = atomic_write(&balancer.config_path, &text) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("write failed: {err}")})),
+        )
+            .into_response();
+    }
+    if body.apply {
+        schedule_restart();
+    }
+    axum::Json(json!({
+        "ok": true,
+        "saved": true,
+        "restarting": body.apply,
+        "backup": backup,
+        "message": if body.apply {
+            "config saved; restarting the balancer"
+        } else {
+            "config saved; restart the balancer to apply it"
+        }
+    }))
+    .into_response()
+}
+
+async fn admin_restart(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    schedule_restart();
+    axum::Json(json!({"ok": true, "restarting": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct DrainBody {
+    name: String,
+    #[serde(default)]
+    drain: bool,
+}
+
+async fn admin_drain(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<DrainBody>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(backend) = balancer.backend(&body.name) else {
+        return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": "unknown node"}))).into_response();
+    };
+    backend.draining.store(body.drain, Ordering::Relaxed);
+    axum::Json(json!({"ok": true, "name": body.name, "draining": body.drain})).into_response()
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    #[serde(default)]
+    paused: bool,
+}
+
+async fn admin_pause(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<PauseBody>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    balancer.paused.store(body.paused, Ordering::Relaxed);
+    axum::Json(json!({"ok": true, "paused": body.paused})).into_response()
+}
+
+async fn admin_clear_sticky(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    balancer.sticky.write().await.clear();
+    axum::Json(json!({"ok": true, "message": "sticky conversations cleared"})).into_response()
+}
+
+async fn admin_backups(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    axum::Json(json!({"ok": true, "backups": list_backups(&balancer.config_path)})).into_response()
+}
+
+#[derive(Deserialize)]
+struct RollbackBody {
+    file: String,
+}
+
+async fn admin_rollback(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<RollbackBody>,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let name = std::path::Path::new(&body.file)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !name.starts_with("config.json.bak-") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "not a config backup"})),
+        )
+            .into_response();
+    }
+    let path = balancer.config_path.with_file_name(&name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({"ok": false, "error": format!("read failed: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let cfg: Config = match serde_json::from_str(&text) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": format!("backup does not parse: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let errors = validate_config(&cfg);
+    if !errors.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "errors": errors})),
+        )
+            .into_response();
+    }
+    let _ = backup_config(&balancer.config_path);
+    if let Err(err) = atomic_write(&balancer.config_path, &text) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("write failed: {err}")})),
+        )
+            .into_response();
+    }
+    schedule_restart();
+    axum::Json(json!({"ok": true, "restarting": true, "restored": name})).into_response()
+}
+
+async fn admin_diagnostics(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let states = balancer.states.read().await;
+    let mut backends = Vec::new();
+    for b in &balancer.backends {
+        let s = states.get(&b.name).cloned().unwrap_or_default();
+        backends.push(json!({
+            "name": b.name,
+            "up": s.up,
+            "draining": balancer.draining(&b.name),
+            "inflight": balancer.inflight(&b.name),
+            "serving": s.serving,
+            "models": s.models,
+            "max_context": s.max_context,
+            "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
+            "error": s.error,
+        }));
+    }
+    axum::Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_s": balancer.started.elapsed().as_secs(),
+        "queue_waiting": balancer.queued_here.load(Ordering::Relaxed),
+        "sticky_conversations": balancer.sticky.read().await.len(),
+        "paused": balancer.paused(),
+        "config_path": balancer.config_path.display().to_string(),
+        "config_exists": balancer.config_path.exists(),
+        "backups": list_backups(&balancer.config_path).len(),
+        "backends": backends,
+    }))
+    .into_response()
+}
+
 /// True when a vLLM backend's KV pool is at or above the admission threshold.
 fn kv_full(s: &BackendState) -> bool {
     s.detail
@@ -1762,6 +2573,26 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 .into_response();
         }
     }
+    if balancer.paused() {
+        push_recent(
+            &balancer.recent,
+            "admin",
+            &path,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            started.elapsed().as_millis() as u64,
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            axum::Json(json!({
+                "error": {
+                    "type": "balancer_paused",
+                    "message": "the balancer is paused by an administrator"
+                }
+            })),
+        )
+            .into_response();
+    }
     let est_tokens = est_prompt_tokens(&body);
     if balancer.no_backend_fits(est_tokens).await {
         push_recent(
@@ -1960,24 +2791,31 @@ async fn forward_reserved(
 ) -> ForwardResult {
     match forward_inner(balancer, name, parts, body, path).await {
         Ok(response) => {
-            let status = response.status().as_u16();
-            if response.status().is_server_error() {
+            let status = response.status;
+            if status >= 500 {
                 return ForwardResult::ServerError { status, guard };
             }
             // A JSON 400/413 is small and worth reading: vLLM reports a
             // context overflow this way, and routing it to another engine
             // beats surfacing it to the client while a 512K backend exists.
-            let is_json_error = matches!(
-                response.status(),
-                StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
-            ) && response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.contains("json"));
+            let is_json_error = matches!(status, 400 | 413)
+                && response
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("json"));
             if is_json_error {
-                let bytes = match response.bytes().await {
-                    Ok(bytes) => bytes,
+                // Drain the (bounded) error body so it can be inspected and,
+                // if needed, re-sent to another backend.
+                let bytes = match response
+                    .stream
+                    .try_fold(Vec::new(), |mut acc, chunk| async move {
+                        acc.extend_from_slice(&chunk);
+                        Ok::<_, BoxError>(acc)
+                    })
+                    .await
+                {
+                    Ok(bytes) => Bytes::from(bytes),
                     Err(err) => {
                         return ForwardResult::Sent {
                             response: (
@@ -1989,31 +2827,28 @@ async fn forward_reserved(
                         };
                     }
                 };
-                {
-                    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                    let overflow = ["context length", "context_length", "too long", "exceeds"]
-                        .iter()
-                        .any(|needle| text.contains(needle));
-                    if overflow {
-                        return ForwardResult::ContextOverflow {
-                            status,
-                            body: bytes.to_vec(),
-                            guard,
-                        };
-                    }
-                    // Not a length problem: hand the buffered error through.
-                    let rebuilt = Response::builder()
-                        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(bytes))
-                        .unwrap_or_else(|_| {
-                            (StatusCode::BAD_REQUEST, "response build failed").into_response()
-                        });
-                    return ForwardResult::Sent {
-                        response: rebuilt,
+                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                let overflow = ["context length", "context_length", "too long", "exceeds"]
+                    .iter()
+                    .any(|needle| text.contains(needle));
+                if overflow {
+                    return ForwardResult::ContextOverflow {
                         status,
+                        body: bytes.to_vec(),
+                        guard,
                     };
                 }
+                let rebuilt = Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| {
+                        (StatusCode::BAD_REQUEST, "response build failed").into_response()
+                    });
+                return ForwardResult::Sent {
+                    response: rebuilt,
+                    status,
+                };
             }
             let relayed = relay(response, name, path, started, Some(guard), Arc::clone(&balancer.recent));
             ForwardResult::Sent { response: relayed, status }
@@ -2032,26 +2867,15 @@ async fn forward(
     started: Instant,
 ) -> anyhow::Result<(Response, u16)> {
     let response = forward_inner(balancer, name, parts, body, path).await?;
-    let status = response.status().as_u16();
+    let status = response.status;
     let relayed = relay(response, name, path, started, None, Arc::clone(&balancer.recent));
     Ok((relayed, status))
 }
 
-async fn forward_inner(
-    balancer: &Arc<Balancer>,
-    name: &str,
-    parts: &axum::http::request::Parts,
-    body: &[u8],
-    path: &str,
-) -> anyhow::Result<reqwest::Response> {
-    let Some(backend) = balancer.backend(name) else {
-        anyhow::bail!("unknown backend {name}");
-    };
-    let url = format!("{}{}", backend.base_url, path);
-    let mut request = balancer
-        .client
-        .request(parts.method.clone(), &url)
-        .body(body.to_vec());
+/// Client headers worth forwarding; hop-by-hop headers and the body length are
+/// recomputed by the outbound client.
+fn forwarded_headers(parts: &axum::http::request::Parts) -> HeaderMap {
+    let mut headers = HeaderMap::new();
     for (header_name, header_value) in parts.headers.iter() {
         let lower = header_name.as_str().to_ascii_lowercase();
         if matches!(
@@ -2065,51 +2889,107 @@ async fn forward_inner(
         ) {
             continue;
         }
+        headers.insert(header_name.clone(), header_value.clone());
+    }
+    headers
+}
+
+async fn forward_inner(
+    balancer: &Arc<Balancer>,
+    name: &str,
+    parts: &axum::http::request::Parts,
+    body: &[u8],
+    path: &str,
+) -> anyhow::Result<ProxyResponse> {
+    let Some(backend) = balancer.backend(name) else {
+        anyhow::bail!("unknown backend {name}");
+    };
+    if let Some(sock) = backend.unix_path() {
+        // Local IPC: HTTP/1.1 over a Unix domain socket. The URI's authority
+        // is a placeholder; hyperlocal's connector owns the socket.
+        let client = unix_client();
+        let uri = UnixUri::new(sock, path);
+        let mut request = hyper::Request::builder()
+            .method(parts.method.clone())
+            .uri(uri)
+            .body(Full::new(Bytes::copy_from_slice(body)))?;
+        *request.headers_mut() = forwarded_headers(parts);
+        if let Some(key) = &backend.api_key {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                hyper::header::HeaderValue::from_str(&format!("Bearer {key}"))?,
+            );
+        }
+        let response = client.request(request).await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let stream = response
+            .into_body()
+            .into_data_stream()
+            .map(|chunk| chunk.map_err(|e| Box::new(e) as BoxError))
+            .boxed();
+        return Ok(ProxyResponse { status, headers, stream });
+    }
+    let url = format!("{}{}", backend.http_base(), path);
+    let mut request = balancer
+        .client
+        .request(parts.method.clone(), &url)
+        .body(body.to_vec());
+    for (header_name, header_value) in forwarded_headers(parts).iter() {
         request = request.header(header_name, header_value);
     }
-    Ok(request.send().await?)
+    if let Some(key) = &backend.api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let stream = response
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(|e| Box::new(e) as BoxError))
+        .boxed();
+    Ok(ProxyResponse { status, headers, stream })
 }
 
 fn relay(
-    response: reqwest::Response,
+    response: ProxyResponse,
     name: &str,
     path: &str,
     started: Instant,
     guard: Option<InflightGuard>,
     recent: Arc<Mutex<VecDeque<Value>>>,
 ) -> Response {
-    let status = response.status();
+    let status = response.status;
     let content_type = response
-        .headers()
+        .headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
     let cache_control = response
-        .headers()
+        .headers
         .get(header::CACHE_CONTROL)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let request_id = response
-        .headers()
+        .headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let stream = response.bytes_stream();
     let body = Body::from_stream(GuardedStream {
-        inner: stream,
+        inner: response.stream,
         _inflight: guard,
         _log: LogGuard {
             name: name.to_string(),
             path: path.to_string(),
-            status: status.as_u16(),
+            status,
             started,
             recent,
         },
     });
     let mut builder = Response::builder()
-        .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY))
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
         .header(header::CONTENT_TYPE, content_type.clone());
     if let Some(value) = cache_control {
         builder = builder.header(header::CACHE_CONTROL, value);
@@ -2130,11 +3010,11 @@ async fn main() -> anyhow::Result<()> {
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1))
         .cloned()
-        .unwrap_or_else(|| "/opt/strata-balancer/config.json".into());
+        .unwrap_or_else(|| "/opt/inference-balancer/config.json".into());
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
     let listen = cfg.listen.clone();
     let port = cfg.port;
-    let balancer = Balancer::new(cfg)?;
+    let balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
     balancer.spawn_pollers();
 
     let app = Router::new()
@@ -2143,6 +3023,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/dashboard", get(dashboard_page))
         .route("/api/dashboard", get(dashboard_api))
+        .route("/admin", get(admin_page))
+        .route("/api/admin/state", get(admin_state))
+        .route("/api/admin/validate", post(admin_validate))
+        .route("/api/admin/test", post(admin_test))
+        .route("/api/admin/config", put(admin_put_config))
+        .route("/api/admin/restart", post(admin_restart))
+        .route("/api/admin/drain", post(admin_drain))
+        .route("/api/admin/pause", post(admin_pause))
+        .route("/api/admin/sticky/clear", post(admin_clear_sticky))
+        .route("/api/admin/backups", get(admin_backups))
+        .route("/api/admin/rollback", post(admin_rollback))
+        .route("/api/admin/diagnostics", get(admin_diagnostics))
         .route("/*path", any(proxy_handler))
         .fallback(any(proxy_handler))
         .layer(DefaultBodyLimit::disable())
@@ -2351,6 +3243,62 @@ mod tests {
             states.get_mut("zeus").unwrap().up = false;
         }
         assert!(!balancer.no_backend_fits(300_000).await);
+    }
+
+    #[test]
+    fn config_validation_rejects_unknown_kinds_and_bad_endpoints() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"a","base_url":"http://x.test","default_slots":1,"kind":"strata"},
+                {"name":"a","base_url":"ftp://x","default_slots":99,"kind":"nope"},
+                {"name":"u","base_url":"unix:run/x.sock","default_slots":1,"kind":"vllm"}
+            ]}"#,
+        )
+        .unwrap();
+        let joined = validate_config(&cfg).join("\n");
+        assert!(joined.contains("duplicate"), "{joined}");
+        assert!(joined.contains("unknown kind"), "{joined}");
+        assert!(joined.contains("endpoint must be"), "{joined}");
+        assert!(joined.contains("absolute"), "{joined}");
+        assert!(joined.contains("slots must be"), "{joined}");
+    }
+
+    #[test]
+    fn unix_endpoints_are_ipc_and_map_to_the_right_protocol() {
+        let cfg: BackendCfg = serde_json::from_str(
+            r#"{"name":"lm","base_url":"unix:/run/lmstudio.sock","default_slots":2,"kind":"lmstudio"}"#,
+        )
+        .unwrap();
+        let backend = backend_from_cfg(&cfg);
+        assert_eq!(backend.unix_path(), Some("/run/lmstudio.sock"));
+        assert_eq!(backend.protocol(), Protocol::OpenAi);
+        let cfg: BackendCfg = serde_json::from_str(
+            r#"{"name":"inf","base_url":"http://127.0.0.1:8000","default_slots":1,"kind":"inference"}"#,
+        )
+        .unwrap();
+        let backend = backend_from_cfg(&cfg);
+        assert_eq!(backend.protocol(), Protocol::Strata);
+        assert_eq!(backend.max_context_override, None);
+    }
+
+    #[tokio::test]
+    async fn a_drained_backend_is_not_selected() {
+        let balancer = test_balancer();
+        set(&balancer, "atlant", 3, 0).await;
+        set(&balancer, "zeus", 4, 0).await;
+        balancer
+            .backend("atlant")
+            .unwrap()
+            .draining
+            .store(true, Ordering::Relaxed);
+        assert_eq!(pick(&balancer, None).await, Some("zeus".into()));
+        balancer
+            .backend("atlant")
+            .unwrap()
+            .draining
+            .store(false, Ordering::Relaxed);
+        set(&balancer, "zeus", 0, 0).await;
+        assert_eq!(pick(&balancer, None).await, Some("atlant".into()));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata Balancer — live</title>
+<title>Inference Balancer — live</title>
 <link rel="icon" href="data:,">
 <style>
   :root{
@@ -127,7 +127,7 @@
 </head>
 <body>
 <header>
-  <h1>Strata <span>Balancer</span></h1>
+  <h1>Inference <span>Balancer</span></h1>
   <div class="live"><span class="dot"></span><span id="liveText">connecting…</span></div>
   <div class="spacer"></div>
   <div class="chip" title="requests parked in the balancer's own queue (hard gate)">queue <b id="proxyQueue">—</b></div>
@@ -137,6 +137,7 @@
   <div class="chip">up <b id="uptime">—</b></div>
   <div class="chip">updated <b id="updated">—</b></div>
   <button id="pause" class="ctl" title="freeze live updates">pause</button>
+  <a class="chip" href="/admin" title="manage nodes, routing and settings">admin</a>
   <a class="chip" href="/api/dashboard?full=1" target="_blank" rel="noreferrer" title="full JSON payload">api</a>
 </header>
 <div id="err"></div>
