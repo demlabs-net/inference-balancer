@@ -10,164 +10,119 @@
     --bg:#070a10; --panel:#0e1420; --panel2:#121a28; --line:#1e2a3d;
     --text:#dbe6f5; --muted:#7d8ea8; --cyan:#38d9f5; --violet:#8b7bff;
     --green:#3ee08f; --blue:#4aa8ff; --amber:#ffc857; --red:#ff5b6e;
-    --glow:0 0 24px rgba(56,217,245,.35);
   }
   *{box-sizing:border-box}
-  html,body{margin:0;background:var(--bg);color:var(--text);
+  html,body{margin:0;background:var(--bg);color:var(--text);height:100%;
     font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
-    font-size:13px;line-height:1.45;min-height:100%}
+    font-size:12px;line-height:1.35;overflow:hidden}
   body{background:
-    radial-gradient(1200px 600px at 10% -10%,rgba(139,123,255,.13),transparent 60%),
-    radial-gradient(900px 500px at 100% 0%,rgba(56,217,245,.10),transparent 55%),var(--bg)}
-  a{color:var(--cyan)}
-  header{display:flex;align-items:center;gap:18px;flex-wrap:wrap;
-    padding:18px 26px;border-bottom:1px solid var(--line);
-    background:linear-gradient(180deg,rgba(18,26,40,.92),rgba(10,15,24,.92));
-    position:sticky;top:0;z-index:5;backdrop-filter:blur(8px)}
-  h1{margin:0;font-size:19px;letter-spacing:.08em;text-transform:uppercase}
-  h1 span{color:var(--cyan);text-shadow:var(--glow)}
-  .live{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px}
-  .dot{width:9px;height:9px;border-radius:50%;background:var(--green);
-    box-shadow:0 0 12px var(--green);animation:pulse 1.8s ease-in-out infinite}
+    radial-gradient(900px 420px at 8% -10%,rgba(139,123,255,.12),transparent 60%),
+    radial-gradient(700px 380px at 100% 0%,rgba(56,217,245,.09),transparent 55%),var(--bg)}
+  header{display:flex;align-items:center;gap:10px;flex-wrap:nowrap;
+    padding:8px 16px;border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg,rgba(18,26,40,.92),rgba(10,15,24,.92))}
+  h1{margin:0;font-size:15px;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+  h1 span{color:var(--cyan)}
+  .live{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:11px;white-space:nowrap}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green);
+    animation:pulse 1.8s ease-in-out infinite}
   .spacer{flex:1}
-  .chip{border:1px solid var(--line);border-radius:999px;padding:4px 10px;color:var(--muted);font-size:11px;
-    text-decoration:none}
+  .chip{border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--muted);font-size:10px;
+    white-space:nowrap;text-decoration:none}
   .chip b{color:var(--text);font-weight:600}
-  #err{display:none;margin:12px 26px;padding:10px 14px;border:1px solid rgba(255,91,110,.4);
-    background:rgba(255,91,110,.08);border-radius:10px;color:#ffb3bd}
-  .wrap{padding:18px 26px 40px;display:flex;flex-direction:column;gap:18px}
-  .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
-  .tile{background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);
-    border-radius:16px;padding:14px 16px;position:relative;overflow:hidden}
-  .tile:after{content:"";position:absolute;inset:-40% -20% auto auto;width:140px;height:140px;
-    background:radial-gradient(circle,rgba(56,217,245,.18),transparent 65%);pointer-events:none}
-  .tile .k{color:var(--muted);font-size:10px;letter-spacing:.14em;text-transform:uppercase}
-  .tile .v{font-size:28px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
-  .tile .s{color:var(--muted);font-size:11px;margin-top:2px}
-  .engines{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:18px}
-  .card{background:linear-gradient(170deg,rgba(18,26,40,.95),rgba(11,16,26,.95));
-    border:1px solid var(--line);border-radius:18px;padding:18px;position:relative;overflow:hidden}
-  .card:before{content:"";position:absolute;inset:0 0 auto 0;height:2px;
-    background:linear-gradient(90deg,transparent,var(--cyan),var(--violet),transparent);
-    background-size:400px 100%;background-repeat:no-repeat;opacity:.8;
-    animation:shimmer 4.5s linear infinite}
-  .card-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:14px}
-  .card-head>div:first-child{min-width:0}
-  .card-title{font-size:16px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
-  .card-sub{color:var(--muted);font-size:11px;margin-top:2px;overflow-wrap:anywhere}
-  .engine-state{margin-left:auto;text-align:right;flex:0 0 auto}
-  .engine-state .card-sub{white-space:nowrap;font-size:10px}
-  .badge{display:inline-block;border:1px solid var(--line);border-radius:999px;
-    padding:4px 10px;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
-  .badge.decoding{color:var(--green);border-color:rgba(62,224,143,.45);box-shadow:0 0 14px rgba(62,224,143,.2)}
-  .badge.reading{color:var(--blue);border-color:rgba(74,168,255,.45);box-shadow:0 0 14px rgba(74,168,255,.18)}
-  .badge.idle{color:var(--muted)}
-  .slots{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:8px 0 16px}
-  .slot{border:1px solid var(--line);border-radius:12px;padding:10px;background:#0a101a;
-    min-height:104px;position:relative;overflow:hidden;transition:border-color .4s,box-shadow .4s;cursor:pointer}
-  .slot:hover{border-color:rgba(56,217,245,.6);box-shadow:0 0 20px rgba(56,217,245,.12)}
-  .slot .n{font-size:10px;color:var(--muted);letter-spacing:.12em}
-  .slot .st{font-size:10px;text-transform:uppercase;letter-spacing:.08em;margin-top:2px}
-  .slot .tps{font-size:22px;font-weight:700;margin-top:6px;font-variant-numeric:tabular-nums}
-  .slot .sub{font-size:10px;color:var(--muted);margin-top:2px}
-  .slot .bar{height:4px;border-radius:4px;background:#141e2e;margin-top:8px;overflow:hidden}
-  .slot .bar i{display:block;height:100%;width:0;border-radius:4px;
-    background:linear-gradient(90deg,var(--blue),var(--green));transition:width .6s ease}
-  .slot.decoding{border-color:rgba(62,224,143,.55);box-shadow:0 0 22px rgba(62,224,143,.12);
-    animation:slotPulse 2.4s ease-in-out infinite}
-  .slot.decoding .st{color:var(--green)}
-  .slot.reading{border-color:rgba(74,168,255,.5);box-shadow:0 0 18px rgba(74,168,255,.1)}
-  .slot.reading .st{color:var(--blue)}
-  .slot.reading .bar i{width:100%!important;background:repeating-linear-gradient(45deg,var(--blue) 0 8px,#1b4f86 8px 16px);
-    animation:stripes 1s linear infinite}
-  .slot.idle .st{color:var(--muted)}
-  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
-  .m{background:#0a101a;border:1px solid var(--line);border-radius:10px;padding:8px 10px}
-  .m .k{font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase}
-  .m .v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
-  .m .v small{font-size:10px;color:var(--muted);font-weight:400}
-  .hw{display:flex;flex-direction:column;gap:8px;margin-top:10px}
-  .hwrow{display:grid;grid-template-columns:66px 1fr 76px;align-items:center;gap:10px;font-size:11px;color:var(--muted)}
-  .hwbar{height:7px;border-radius:7px;background:#131d2c;overflow:hidden;position:relative}
-  .hwbar i{display:block;height:100%;width:0;border-radius:7px;transition:width .7s ease;
-    background:linear-gradient(90deg,var(--cyan),var(--violet))}
-  .hwbar.vram i{background:linear-gradient(90deg,var(--violet),var(--amber))}
-  .hwrow b{color:var(--text);font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
-  .charts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
-  .chart{background:#0a101a;border:1px solid var(--line);border-radius:12px;padding:8px 10px}
-  .chart .k{font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:4px}
-  .chart canvas{width:100%;height:54px;display:block}
-  .panels{display:grid;grid-template-columns:1.6fr 1fr;gap:18px}
-  @media (max-width:1100px){.panels{grid-template-columns:1fr}}
-  .panel{background:linear-gradient(170deg,rgba(18,26,40,.92),rgba(11,16,26,.92));
-    border:1px solid var(--line);border-radius:16px;padding:14px 16px;overflow:hidden}
-  .panel.livepanel{grid-column:1 / -1}
-  .panel h2{margin:0 0 10px;font-size:11px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase}
   .ctl{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:999px;
-    padding:4px 11px;font:inherit;font-size:11px;cursor:pointer}
+    padding:2px 9px;font:inherit;font-size:10px;cursor:pointer;white-space:nowrap}
   .ctl:hover{color:var(--text);border-color:var(--cyan)}
   .ctl.active{color:var(--amber);border-color:rgba(255,200,87,.5)}
-  .card.down{opacity:.72;border-color:rgba(255,91,110,.45)}
-  .card.down .slot{animation:none}
-  .card.down .slot.reading .bar i{animation:none}
-  .badge.down{color:var(--red);border-color:rgba(255,91,110,.45);box-shadow:0 0 14px rgba(255,91,110,.18)}
-  .badge.cooldown{color:var(--amber);border-color:rgba(255,200,87,.45);box-shadow:0 0 14px rgba(255,200,87,.16)}
-  .err{color:var(--red);font-size:10px}
-  .eng.none{color:var(--red);border:1px solid rgba(255,91,110,.4)}
-  .live-ok{color:var(--green)} .live-read{color:var(--blue)} .live-wait{color:var(--amber)}
-  .live-stale{color:var(--red)}
-  .timeline-panel{padding:12px 16px}
-  .timeline-head{display:flex;align-items:center;gap:10px}
-  .timeline-head h2{margin:0}
-  .timeline-head .chip{margin-left:auto}
-  .timeline-panel input[type=range]{width:100%;accent-color:var(--cyan);margin-top:8px}
-  .timeline-meta{display:flex;justify-content:space-between;color:var(--muted);font-size:10px;margin-top:2px}
-  .queues-panel{margin:0}
-  .queues{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-  .queue-col h3{margin:0 0 6px;font-size:10px;letter-spacing:.1em;text-transform:uppercase;
-    color:var(--muted);font-weight:500}
-  .queue-col h3 span{color:var(--text)}
-  .queue-list{max-height:190px;overflow:auto;display:flex;flex-direction:column;gap:3px}
-  .queue-item{display:grid;grid-template-columns:70px 1fr 58px 58px;gap:6px;align-items:center;
-    font-size:10px;color:var(--muted);padding:4px 0;border-bottom:1px solid rgba(30,42,61,.45)}
-  .queue-item b{color:var(--text);font-weight:600}
-  .queue-empty{color:var(--muted);font-size:10px;padding:4px 0}
-  .modal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
-    background:rgba(3,6,12,.72);backdrop-filter:blur(5px);z-index:50;padding:24px}
-  .modal.open{display:flex}
-  .modal-card{width:min(1000px,96vw);max-height:90vh;overflow:auto;
-    background:linear-gradient(170deg,#121a28,#0b101a);border:1px solid var(--line);
-    border-radius:18px;padding:18px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
-  .modal-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:12px}
-  .modal-title{font-size:18px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
-  .modal-sub{color:var(--muted);font-size:11px;margin-top:2px}
-  .modal-current{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:14px}
-  .modal .log{max-height:240px}
-  .slot-chart{background:#0a101a;border:1px solid var(--line);border-radius:12px;padding:8px 10px;margin-bottom:14px}
-  .slot-chart .k{font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:4px}
-  .slot-chart canvas{width:100%;height:120px;display:block}
-  @media (max-width:900px){.queues{grid-template-columns:1fr}}
+  #err{display:none;margin:6px 16px 0;padding:6px 10px;border:1px solid rgba(255,91,110,.4);
+    background:rgba(255,91,110,.08);border-radius:8px;color:#ffb3bd;font-size:11px}
+  .wrap{height:calc(100vh - 42px);display:grid;grid-template-rows:auto minmax(0,auto) minmax(0,1fr);
+    gap:8px;padding:8px 16px 10px;overflow:hidden}
+  .panel{background:linear-gradient(170deg,rgba(18,26,40,.9),rgba(11,16,26,.9));
+    border:1px solid var(--line);border-radius:12px;padding:8px 10px;overflow:hidden;min-height:0}
+  .panel h2{margin:0 0 5px;font-size:9px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase}
   table{width:100%;border-collapse:collapse;font-size:11px}
-  th{color:var(--muted);text-align:left;font-weight:500;letter-spacing:.06em;padding:6px 8px;border-bottom:1px solid var(--line)}
-  td{padding:6px 8px;border-bottom:1px solid rgba(30,42,61,.55);white-space:nowrap;font-variant-numeric:tabular-nums}
+  th{color:var(--muted);text-align:left;font-weight:500;letter-spacing:.04em;padding:3px 6px;
+    border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:3px 6px;border-bottom:1px solid rgba(30,42,61,.5);white-space:nowrap;
+    font-variant-numeric:tabular-nums;vertical-align:middle}
   tr:last-child td{border-bottom:none}
-  .eng{display:inline-block;padding:1px 7px;border-radius:999px;font-size:9px;letter-spacing:.08em;text-transform:uppercase}
+  .modeltable td.big{font-size:16px;font-weight:700;color:var(--cyan)}
+  .modeltable td .kind{font-size:8px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);
+    border:1px solid var(--line);border-radius:999px;padding:1px 6px;margin-left:6px}
+  .modeltable td small{color:var(--muted);font-size:9px}
+  .modeltable canvas{width:110px;height:22px;display:block}
+  .engines{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-height:0}
+  .card{background:linear-gradient(170deg,rgba(18,26,40,.95),rgba(11,16,26,.95));
+    border:1px solid var(--line);border-radius:12px;padding:8px 10px;overflow:hidden;min-width:0}
+  .card-head{display:flex;align-items:center;gap:8px;min-width:0}
+  .card-title{font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+  .card-sub{color:var(--muted);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 7px;
+    font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);white-space:nowrap}
+  .badge.decoding{color:var(--green);border-color:rgba(62,224,143,.45)}
+  .badge.reading{color:var(--blue);border-color:rgba(74,168,255,.45)}
+  .badge.down{color:var(--red);border-color:rgba(255,91,110,.45)}
+  .badge.cooldown,.badge.kvfull{color:var(--amber);border-color:rgba(255,200,87,.45)}
+  .slotchips{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0 6px;min-height:20px}
+  .slotchip{font-size:10px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;
+    background:#0a101a;color:var(--muted);cursor:pointer;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .slotchip:hover{border-color:rgba(56,217,245,.6)}
+  .slotchip.decoding{color:var(--green);border-color:rgba(62,224,143,.5)}
+  .slotchip.reading{color:var(--blue);border-color:rgba(74,168,255,.5)}
+  .slotchip.idle{color:var(--muted)}
+  .metricline{display:flex;flex-wrap:wrap;gap:2px 10px;font-size:10px;color:var(--muted);margin-bottom:3px}
+  .metricline b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+  .hwline{font-size:9px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .errline{color:var(--red);font-size:9px;min-height:0}
+  .card.down{opacity:.7;border-color:rgba(255,91,110,.45)}
+  .bottom{display:grid;grid-template-columns:250px minmax(0,1.35fr) minmax(0,1fr);gap:8px;min-height:0;overflow:hidden}
+  .bottom .panel{display:flex;flex-direction:column;min-height:0}
+  .bottom .log{flex:1;min-height:0;overflow:auto;max-height:none}
+  .bottom #tab-requests,.bottom #tab-balancer{flex:1;min-height:0;display:flex;flex-direction:column}
+  .bottom .qlist{flex:1;min-height:0;max-height:none;overflow:auto}
+  .queues{display:flex;flex-direction:column;gap:2px;font-size:10px;color:var(--muted)}
+  .qrow{display:flex;justify-content:space-between;gap:8px}
+  .qrow b{color:var(--text);font-size:13px;font-variant-numeric:tabular-nums}
+  .qlist{max-height:110px;overflow:auto;font-size:9px;color:var(--muted);margin-top:2px}
+  .qitem{display:flex;gap:6px;border-bottom:1px solid rgba(30,42,61,.4);padding:1px 0}
+  .qitem .eng,.qitem .mod{color:var(--text)}
+  .qempty{color:var(--muted)}
+  .log{max-height:calc(100vh - 430px);overflow:auto}
+  .log::-webkit-scrollbar{width:7px}.log::-webkit-scrollbar-thumb{background:#1c2940;border-radius:7px}
+  .eng{display:inline-block;padding:0 5px;border-radius:999px;font-size:8px;letter-spacing:.06em;text-transform:uppercase}
   .eng.atlant{color:var(--violet);border:1px solid rgba(139,123,255,.4)}
   .eng.zeus{color:var(--cyan);border:1px solid rgba(56,217,245,.4)}
+  .eng.spark{color:var(--green);border:1px solid rgba(62,224,143,.4)}
   .finish.stop{color:var(--green)} .finish.length{color:var(--amber)}
-  .finish.cancel{color:var(--red)} .finish.error{color:var(--red)}
-  .finish.disconnect{color:var(--red)} .finish.timeout{color:var(--amber)}
-  .log{max-height:300px;overflow:auto}
-  .log::-webkit-scrollbar{width:8px}.log::-webkit-scrollbar-thumb{background:#1c2940;border-radius:8px}
-  .proxyline{display:grid;grid-template-columns:62px 70px 1fr 52px 64px;gap:8px;font-size:11px;
-    padding:5px 6px;border-bottom:1px solid rgba(30,42,61,.45);color:var(--muted)}
-  .proxyline b{color:var(--text);font-weight:600}
+  .finish.cancel,.finish.error,.finish.disconnect{color:var(--red)}
+  .finish.timeout{color:var(--amber)}
+  .live-ok{color:var(--green)} .live-read{color:var(--blue)} .live-wait{color:var(--amber)}
+  .live-stale{color:var(--red)}
+  .logtabs{display:flex;gap:4px;margin-bottom:4px}
+  .proxyline{display:grid;grid-template-columns:56px 58px 1fr 40px 52px;gap:6px;font-size:10px;
+    padding:2px 2px;border-bottom:1px solid rgba(30,42,61,.4);color:var(--muted)}
   .proxyline .ok{color:var(--green)} .proxyline .bad{color:var(--red)}
-  @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
-  @keyframes slotPulse{0%,100%{box-shadow:0 0 18px rgba(62,224,143,.10)}50%{box-shadow:0 0 30px rgba(62,224,143,.30)}}
-  @keyframes shimmer{0%{background-position:-400px 0}100%{background-position:400px 0}}
-  @keyframes stripes{0%{background-position:0 0}100%{background-position:32px 0}}
-  @media (max-width:700px){.engines{grid-template-columns:1fr}.wrap{padding:12px}.charts{grid-template-columns:1fr}}
+  .modal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+    background:rgba(3,6,12,.72);z-index:50;padding:24px}
+  .modal.open{display:flex}
+  .modal-card{width:min(900px,96vw);max-height:86vh;overflow:auto;
+    background:linear-gradient(170deg,#121a28,#0b101a);border:1px solid var(--line);
+    border-radius:14px;padding:14px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+  .modal-head{display:flex;align-items:flex-start;gap:10px;margin-bottom:10px}
+  .modal-title{font-size:16px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+  .modal-sub{color:var(--muted);font-size:10px;margin-top:2px}
+  .modal-current{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin-bottom:10px}
+  .m{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+  .m .k{font-size:8px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
+  .m .v{font-size:14px;font-weight:700;margin-top:1px}
+  .slot-chart{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin-bottom:10px}
+  .slot-chart .k{font-size:8px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;margin-bottom:2px}
+  .slot-chart canvas{width:100%;height:90px;display:block}
+  .notice{color:var(--muted);font-size:11px;padding:10px 2px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+  @media (max-width:1200px){.bottom{grid-template-columns:220px 1fr} .bottom .logpanel{grid-column:1/-1}}
+  @media (max-width:900px){.engines{grid-template-columns:1fr 1fr} .bottom{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -175,66 +130,62 @@
   <h1>Strata <span>Balancer</span></h1>
   <div class="live"><span class="dot"></span><span id="liveText">connecting…</span></div>
   <div class="spacer"></div>
-  <div class="chip">uptime <b id="uptime">—</b></div>
-  <div class="chip" title="completed requests since the engines started">done <b id="requests">—</b></div>
+  <div class="chip" title="requests parked in the balancer's own queue (hard gate)">queue <b id="proxyQueue">—</b></div>
+  <div class="chip" title="slots in use / slots the gate admits, over all models">slots <b id="clusterSlots">—</b></div>
+  <div class="chip" title="completed requests since the engines started (all models)">done <b id="requests">—</b></div>
   <div class="chip">sticky <b id="sticky">—</b></div>
+  <div class="chip">up <b id="uptime">—</b></div>
   <div class="chip">updated <b id="updated">—</b></div>
   <button id="pause" class="ctl" title="freeze live updates">pause</button>
   <a class="chip" href="/api/dashboard?full=1" target="_blank" rel="noreferrer" title="full JSON payload">api</a>
 </header>
 <div id="err"></div>
 <div class="wrap">
-  <section class="summary">
-    <div class="tile"><div class="k">Total TPS · 2s</div><div class="v" id="sumTps">—</div><div class="s">live window, all requests</div></div>
-    <div class="tile"><div class="k">Prefill</div><div class="v" id="sumPrefill">—</div><div class="s">tokens/s across engines</div></div>
-    <div class="tile"><div class="k">Active slots</div><div class="v" id="sumSlots">—</div><div class="s" id="sumSlotsSub">busy / capacity</div></div>
-    <div class="tile"><div class="k">Admission wait</div><div class="v" id="sumQueue">—</div><div class="s" id="sumQueueSub">outside slots</div></div>
-    <div class="tile"><div class="k">Slot wait</div><div class="v" id="sumSlotWait">—</div><div class="s">holds the admission lane</div></div>
-    <div class="tile"><div class="k">Mean hit rate</div><div class="v" id="sumHit">—</div><div class="s">recent requests, expert cache</div></div>
-  </section>
-
-  <section class="panel timeline-panel">
-    <div class="timeline-head">
-      <h2>Load history</h2>
-      <span class="chip" id="histLabel">live</span>
-      <button id="histLive" class="ctl" title="back to live">go live</button>
-    </div>
-    <input id="histRange" type="range" min="0" max="0" value="0" title="scrub the recorded load history">
-    <div class="timeline-meta"><span id="histStart">—</span><span id="histEnd">—</span></div>
+  <section class="panel">
+    <h2>Models — TPS per model, never summed across models</h2>
+    <table class="modeltable">
+      <thead><tr><th>model</th><th>engines</th><th>TPS · 2s</th><th>prefill</th><th>slots</th>
+        <th>engine queue</th><th>hit</th><th>KV pool</th><th>done</th><th>TPS history</th></tr></thead>
+      <tbody id="modelRows"></tbody>
+    </table>
   </section>
 
   <section class="engines" id="engines"></section>
 
-  <section class="panel queues-panel">
-    <h2>Queues</h2>
-    <div class="queues">
-      <div class="queue-col"><h3>Waiting for inference <span id="qAdmissionCount">0</span></h3>
-        <div class="queue-list" id="qAdmission"></div></div>
-      <div class="queue-col"><h3>Waiting for a slot <span id="qSlotCount">0</span></h3>
-        <div class="queue-list" id="qSlot"></div></div>
-      <div class="queue-col"><h3>Solo / outside slots <span id="qSoloCount">0</span></h3>
-        <div class="queue-list" id="qSolo"></div></div>
+  <section class="bottom">
+    <div class="panel">
+      <h2>Queues</h2>
+      <div class="queues">
+        <div class="qrow"><span>Proxy (hard gate)</span><b id="qProxy">0</b></div>
+        <div class="qrow"><span>Engine admission</span><b id="qAdmissionCount">0</b></div>
+        <div class="qrow"><span>Engine slot wait</span><b id="qSlotCount">0</b></div>
+        <div class="qrow"><span>Outside slots</span><b id="qSoloCount">0</b></div>
+      </div>
+      <div class="qlist" id="qAdmission"></div>
     </div>
-  </section>
 
-  <section class="panels">
-    <div class="panel livepanel">
-      <h2>Live requests — all engines <span id="liveCount" style="color:var(--text)"></span></h2>
+    <div class="panel">
+      <h2>Live requests <span id="liveCount" style="color:var(--text)"></span></h2>
       <div class="log"><table>
-        <thead><tr><th>engine</th><th>where</th><th>state</th><th>phase</th><th>prompt</th><th>gen</th><th>tok/s</th><th>elapsed</th></tr></thead>
+        <thead><tr><th>model</th><th>engine</th><th>where</th><th>state</th><th>prompt</th><th>gen</th><th>tok/s</th><th>elapsed</th></tr></thead>
         <tbody id="livereqs"></tbody>
       </table></div>
     </div>
-    <div class="panel">
-      <h2>Request log — engines</h2>
-      <div class="log"><table>
-        <thead><tr><th>time</th><th>engine</th><th>prompt</th><th>out</th><th title="decode-phase wall rate from the request's own first token">tok/s</th><th title="prompt-read expert cache hit rate">hit</th><th>dur</th><th>finish</th></tr></thead>
-        <tbody id="reqlog"></tbody>
-      </table></div>
-    </div>
-    <div class="panel">
-      <h2>Balancer log</h2>
-      <div class="log" id="proxylog"></div>
+
+    <div class="panel logpanel">
+      <div class="logtabs">
+        <button class="ctl active" data-logtab="requests">Requests</button>
+        <button class="ctl" data-logtab="balancer">Balancer</button>
+      </div>
+      <div id="tab-requests">
+        <div class="log"><table>
+          <thead><tr><th>time</th><th>model</th><th>engine</th><th>prompt</th><th>out</th><th>tok/s</th><th>hit</th><th>finish</th></tr></thead>
+          <tbody id="reqlog"></tbody>
+        </table></div>
+      </div>
+      <div id="tab-balancer" style="display:none">
+        <div class="log" id="proxylog"></div>
+      </div>
     </div>
   </section>
 </div>
@@ -246,42 +197,40 @@
       <button id="slotClose" class="ctl" style="margin-left:auto">close</button>
     </div>
     <div class="modal-current" id="slotCurrent"></div>
-    <div class="slot-chart"><div class="k">KV / context tokens over time</div>
-      <canvas id="slotKv" width="640" height="120"></canvas></div>
-    <h2 style="margin:0 0 8px;font-size:11px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase">Request history</h2>
-    <div class="log"><table>
-      <thead><tr><th>time</th><th>prompt</th><th>gen</th><th>tok/s</th><th title="prompt-read expert cache hit rate">hit</th><th>finish</th><th>kv</th><th>held</th></tr></thead>
-      <tbody id="slotHistory"></tbody>
-    </table></div>
+    <div id="slotBody">
+      <div class="slot-chart"><div class="k">KV / context tokens over time</div>
+        <canvas id="slotKv" width="640" height="90"></canvas></div>
+      <h2 style="margin:0 0 6px;font-size:9px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase">Request history</h2>
+      <div class="log"><table>
+        <thead><tr><th>time</th><th>prompt</th><th>gen</th><th>tok/s</th><th>hit</th><th>finish</th><th>kv</th><th>held</th></tr></thead>
+        <tbody id="slotHistory"></tbody>
+      </table></div>
+    </div>
+    <div id="slotNotice" class="notice" style="display:none"></div>
   </div>
 </div>
 
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
-const hist = {};
+const modelHist = {};
 const prevSlots = {};
 const reqSlots = {};
-let cards = {};
+const cards = {};
 let paused = false;
 let fetching = false;
 let lastData = null;
-let snapshots = [];
-let replayIndex = -1;
-let replaying = false;
 let openSlot = null;
-const HISTORY_MAX = 900;
 
 const fmt = (n, d = 0) => (typeof n === "number" && isFinite(n) ? n.toFixed(d) : "—");
 const compact = (n) => (typeof n !== "number" ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
-  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n));
+  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n)));
 const pct = (n) => (typeof n === "number" && isFinite(n) ? (n * 100).toFixed(1) + "%" : "—");
 const gb = (n) => (typeof n === "number" ? (n / 1073741824).toFixed(1) : "—");
+const ctxLabel = (n) => (typeof n === "number" && n > 0 ? compact(n) : "—");
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 
 function engineTps(e) {
-  // live.tok_s is the engine's 2 s window over every live request (including the solo path, which never
-  // appears in slots[]).  Only the old server (before the tpsfix) leaves it null during a mixed batch.
   const live = e.metrics && e.metrics.live;
   if (live && typeof live.tok_s === "number") return live.tok_s;
   const slots = (live && live.slots) || [];
@@ -290,20 +239,17 @@ function engineTps(e) {
 function engineHit(e) {
   const rs = (e.metrics && e.metrics.requests) || [];
   const hs = rs.map((r) => r.hit_rate).filter((x) => typeof x === "number").slice(0, 12);
-  if (hs.length) return { value: hs.reduce((a, b) => a + b, 0) / hs.length, n: hs.length };
-  // vLLM backends: prefix-cache hit ratio is the nearest analogue.
+  if (hs.length) return { value: hs.reduce((a, b) => a + b, 0) / hs.length, n: hs.length, kind: "expert" };
   const v = e.metrics && e.metrics.vllm;
   if (v && v.prefix_cache_queries > 0) {
-    return { value: v.prefix_cache_hits / v.prefix_cache_queries, n: 1 };
+    return { value: v.prefix_cache_hits / v.prefix_cache_queries, n: 1, kind: "prefix" };
   }
-  return { value: null, n: 0 };
+  return { value: null, n: 0, kind: null };
 }
 function enginePcie(e) {
   const rs = (e.metrics && e.metrics.requests) || [];
   const ps = rs.map((r) => r.pcie_share).filter((x) => typeof x === "number").slice(0, 12);
   if (ps.length) return ps.reduce((a, b) => a + b, 0) / ps.length;
-  // vLLM backends: show MTP acceptance instead — the rate this engine is
-  // trading draft compute for generated tokens.
   const v = e.metrics && e.metrics.vllm;
   if (v && v.spec_draft_tokens > 0) return v.spec_accepted_tokens / v.spec_draft_tokens;
   return null;
@@ -314,232 +260,113 @@ function hwOf(e) {
   if (typeof hw.gpu_mem_total === "number") return [{ index: 0, util: hw.gpu_util, mem_used: hw.gpu_mem_used, mem_total: hw.gpu_mem_total, temp: hw.gpu_temp, power: hw.gpu_power }];
   return [];
 }
-
-function ensureCard(name, e, hb) {
-  if (cards[name]) return cards[name];
-  const el = document.createElement("div");
-  el.className = "card";
-  el.innerHTML = `
-    <div class="card-head">
-      <div><div class="card-title">${esc(name)}</div>
-        <div class="card-sub" id="sub-${name}"></div>
-        <div class="card-sub err" id="err-${name}"></div></div>
-      <div class="engine-state"><span class="badge idle" id="state-${name}">idle</span>
-        <div class="card-sub" id="cap-${name}"></div>
-        <div class="card-sub" id="poll-${name}"></div></div>
-    </div>
-    <div class="slots" id="slots-${name}"></div>
-    <div class="metrics">
-      <div class="m"><div class="k">TPS now · 2s</div><div class="v" id="tps-${name}">—</div></div>
-      <div class="m"><div class="k">Slots now</div><div class="v" id="slotnow-${name}">—</div></div>
-      <div class="m"><div class="k">Outside TPS</div><div class="v" id="solo-${name}">—</div></div>
-      <div class="m"><div class="k">Prefill</div><div class="v" id="pref-${name}">—</div></div>
-      <div class="m"><div class="k" title="expert-cache hit rate of the prompt read; decode experts are not included">Hit rate · prompt</div><div class="v" id="hit-${name}">—</div></div>
-      <div class="m"><div class="k" title="share of the prompt-read routed experts read over PCIe or another GPU">PCIe · prompt</div><div class="v" id="pcie-${name}">—</div></div>
-    </div>
-    <div class="hw">
-      <div class="hwrow"><span>GPU</span><span class="hwbar"><i id="gpu-${name}"></i></span><b id="gpuT-${name}">—</b></div>
-      <div class="hwrow"><span>VRAM</span><span class="hwbar vram"><i id="vram-${name}"></i></span><b id="vramT-${name}">—</b></div>
-      <div class="hwrow"><span>CPU</span><span class="hwbar"><i id="cpu-${name}"></i></span><b id="cpuT-${name}">—</b></div>
-      <div class="hwrow"><span>RAM</span><span class="hwbar"><i id="ram-${name}"></i></span><b id="ramT-${name}">—</b></div>
-      <div class="hwrow"><span>Power</span><span class="hwbar vram"><i id="power-${name}"></i></span><b id="powerT-${name}">—</b></div>
-      <div class="hwrow"><span>Temp</span><span class="hwbar vram"><i id="temp-${name}"></i></span><b id="tempT-${name}">—</b></div>
-    </div>
-    <div class="charts">
-      <div class="chart"><div class="k">TPS history</div><canvas id="ctps-${name}" width="320" height="54"></canvas></div>
-      <div class="chart"><div class="k">Hit rate history</div><canvas id="chit-${name}" width="320" height="54"></canvas></div>
-      <div class="chart"><div class="k">Waiting history</div><canvas id="cwait-${name}" width="320" height="54"></canvas></div>
-    </div>`;
-  $("#engines").append(el);
-  cards[name] = el;
-  hist[name] = { tps: [], hit: [], wait: [] };
-  return el;
-}
-
-function drawSpark(canvas, values, color, maxOverride) {
+function drawSpark(canvas, values, color) {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
-  if (canvas.width !== Math.floor(canvas.clientWidth * dpr)) {
-    canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-    canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-  }
+  const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
+  canvas.width = Math.floor(cw * dpr); canvas.height = Math.floor(ch * dpr);
   const ctx = canvas.getContext("2d");
   const w = canvas.width, h = canvas.height;
   ctx.clearRect(0, 0, w, h);
   ctx.strokeStyle = "rgba(30,42,61,.7)"; ctx.lineWidth = 1;
-  for (let i = 1; i < 3; i++) { const y = (h * i) / 3; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  const mid = h / 2; ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
   if (values.length < 2) return;
-  const max = maxOverride || Math.max(1, ...values) * 1.15;
-  const step = w / Math.max(1, values.length - 1);
-  const grad = ctx.createLinearGradient(0, 0, w, 0);
-  grad.addColorStop(0, color); grad.addColorStop(1, "#8b7bff");
-  ctx.strokeStyle = grad; ctx.lineWidth = 2 * dpr; ctx.lineJoin = "round";
+  const max = Math.max(1, ...values) * 1.15;
+  const step = w / (values.length - 1);
+  ctx.strokeStyle = color; ctx.lineWidth = 1.6 * dpr; ctx.lineJoin = "round";
   ctx.beginPath();
   values.forEach((v, i) => {
     const x = i * step, y = h - Math.min(1, v / max) * (h - 4) - 2;
     i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
   });
   ctx.stroke();
-  const lastX = (values.length - 1) * step;
-  const lastY = h - Math.min(1, values[values.length - 1] / max) * (h - 4) - 2;
-  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.6 * dpr, 0, Math.PI * 2); ctx.fill();
 }
 
-function drawLineChart(canvas, points, color) {
-  if (!canvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
-  if (canvas.width !== Math.floor(cw * dpr) || canvas.height !== Math.floor(ch * dpr)) {
-    canvas.width = Math.floor(cw * dpr);
-    canvas.height = Math.floor(ch * dpr);
-  }
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width, h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
-  if (!points.length) {
-    ctx.fillStyle = "rgba(125,142,168,.8)";
-    ctx.font = `${11 * dpr}px ui-monospace, monospace`;
-    ctx.fillText("no samples yet", 8 * dpr, 18 * dpr);
-    return;
-  }
-  const padL = 44 * dpr, padR = 8 * dpr, padT = 8 * dpr, padB = 16 * dpr;
-  const max = Math.max(1, ...points.map((p) => p.v || 0)) * 1.1;
-  const x = (i) => padL + (w - padL - padR) * (points.length === 1 ? 0.5 : i / (points.length - 1));
-  const y = (v) => padT + (h - padT - padB) * (1 - Math.min(1, (v || 0) / max));
-  ctx.strokeStyle = "rgba(30,42,61,.7)";
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 3; i++) {
-    const yy = padT + (h - padT - padB) * i / 3;
-    ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
-  }
-  if (points.length > 1) {
-    const grad = ctx.createLinearGradient(0, padT, 0, h - padB);
-    grad.addColorStop(0, "rgba(56,217,245,.35)");
-    grad.addColorStop(1, "rgba(56,217,245,0)");
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(x(0), y(points[0].v));
-    points.forEach((p, i) => ctx.lineTo(x(i), y(p.v)));
-    ctx.lineTo(x(points.length - 1), h - padB);
-    ctx.lineTo(x(0), h - padB);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2 * dpr;
-    ctx.lineJoin = "round";
-    ctx.beginPath();
-    points.forEach((p, i) => i ? ctx.lineTo(x(i), y(p.v)) : ctx.moveTo(x(i), y(p.v)));
-    ctx.stroke();
-  }
-  const last = points[points.length - 1];
-  ctx.fillStyle = color;
-  ctx.beginPath(); ctx.arc(x(points.length - 1), y(last.v), 2.8 * dpr, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = "rgba(125,142,168,.9)";
-  ctx.font = `${9 * dpr}px ui-monospace, monospace`;
-  ctx.fillText(compact(max), 4 * dpr, padT + 8 * dpr);
-  ctx.fillText(new Date(points[0].at * 1000).toLocaleTimeString(), padL, h - 4 * dpr);
-  const endLabel = new Date(last.at * 1000).toLocaleTimeString();
-  ctx.fillText(endLabel, w - padR - ctx.measureText(endLabel).width, h - 4 * dpr);
+function ensureCard(name, e) {
+  if (cards[name]) return cards[name];
+  const el = document.createElement("div");
+  el.className = "card";
+  el.innerHTML = `
+    <div class="card-head">
+      <div class="card-title">${esc(name)}</div>
+      <span class="badge idle" id="state-${name}">idle</span>
+      <div class="card-sub" id="sub-${name}" style="margin-left:auto"></div>
+    </div>
+    <div class="slotchips" id="chips-${name}"></div>
+    <div class="metricline" id="ml-${name}"></div>
+    <div class="hwline" id="hw-${name}"></div>
+    <div class="errline" id="err-${name}"></div>`;
+  $("#engines").append(el);
+  cards[name] = el;
+  return el;
 }
 
-function updateCard(name, e, hb, nowSec, record = true) {
-  ensureCard(name, e, hb);
+function updateCard(name, e, hb, nowSec) {
+  ensureCard(name, e);
   const m = e.metrics || {};
   const live = m.live || {};
   const state = live.state || "idle";
   const up = e.up !== false;
+  const kind = e.kind || hb.kind || "strata";
   const tps = engineTps(e);
   const hitStat = engineHit(e);
   const hit = hitStat.value;
   const pcie = enginePcie(e);
   const prefill = live.prefill_tok_s_mean || (m.hardware && m.hardware.prefill_tok_s_mean) || 0;
-  const requested = hb.requested || live.parallel || 0;
-  const slotsData = Array.isArray(live.slots) ? live.slots : [];
-  const busySlots = slotsData.length
+  const capacity = hb.gate_slots ?? hb.requested ?? live.parallel ?? 0;
+  // Strata exposes live.slots only when the engine runs with --batch > 1.
+  // With one slot the whole engine state is the single request: synthesize
+  // that slot from the top-level live fields instead of showing "free"
+  // while the engine is generating.
+  let slotsData = Array.isArray(live.slots) ? live.slots : [];
+  const liveBusy = state === "generating" || state === "reading";
+  if (!slotsData.length && liveBusy && kind !== "vllm") {
+    slotsData = [{
+      slot: 0,
+      state: state === "generating" ? "decoding" : "reading",
+      tok_s: live.tok_s,
+      generated: live.generated,
+      prompt_tokens: live.prompt_tokens,
+      elapsed_s: live.elapsed_s,
+    }];
+  }
+  const engineBusy = slotsData.length
     ? slotsData.filter((s) => (s.state || "idle") !== "idle").length
     : (typeof hb.busy_slots === "number" ? hb.busy_slots : 0);
+  const inflight = typeof hb.inflight === "number" ? hb.inflight : 0;
+  const busy = Math.min(capacity, Math.max(engineBusy, inflight));
   const outside = live.outside_slots ?? hb.outside_slots ?? 0;
   const waiting = live.waiting ?? hb.waiting ?? 0;
-  const slotWait = (Array.isArray(live.requests) ? live.requests : [])
-    .filter((r) => r.slot_waiting === true).length;
   const served = (m.totals && m.totals.requests) || 0;
-  const outTokens = (m.totals && m.totals.output_tokens) || 0;
+  const kv = m.vllm && m.vllm.kv_cache_usage;
 
   cards[name].classList.toggle("down", !up);
-  $("#sub-" + name).innerHTML = `${esc(e.model || hb.model || "—")}<br>engine ${esc(e.engine || hb.engine || "—")}`;
-  $("#err-" + name).textContent = up ? "" : (e.error || hb.error || "backend unreachable");
-  const age = typeof hb.checked_ago_s === "number" ? hb.checked_ago_s : null;
-  $("#poll-" + name).textContent = age == null ? "poll —" : `${up ? "poll" : "stale"} ${age.toFixed(1)}s ago`;
-  const st = $("#state-" + name);
   const cooling = up && hb.usable === false;
-  st.textContent = !up ? "down" : cooling ? "cooldown" : state;
-  st.className = "badge " + (!up ? "down" : cooling ? "cooldown"
+  const kvFull = up && hb.kv_full === true;
+  const badge = $("#state-" + name);
+  badge.textContent = !up ? "down" : cooling ? "cooldown" : kvFull ? "kv full" : state;
+  badge.className = "badge " + (!up ? "down" : cooling ? "cooldown" : kvFull ? "kvfull"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
-  const kv = e.metrics && e.metrics.vllm && e.metrics.vllm.kv_cache_usage;
-  $("#cap-" + name).innerHTML = `${busySlots}/${requested} busy · free ${Math.max(0, requested - busySlots)}<br>outside ${outside} · adm ${waiting} · slot ${slotWait}<br>done ${served} · ${compact(outTokens)} tok${typeof kv === "number" ? ` · <span title="vLLM KV pool usage">KV ${pct(kv)}</span>` : ""}`;
-  $("#tps-" + name).textContent = fmt(tps, 1);
-  $("#pref-" + name).textContent = fmt(prefill, 0);
-  $("#hit-" + name).textContent = pct(hit);
-  $("#pcie-" + name).textContent = pct(pcie);
-  if (e.kind === "vllm") {
-    // The same tiles carry vLLM-side analogues: prefix-cache reuse and MTP
-    // acceptance (see engineHit/enginePcie).
-    const hitK = $("#hit-" + name).previousElementSibling;
-    const pcieK = $("#pcie-" + name).previousElementSibling;
-    if (hitK) hitK.textContent = "Prefix cache";
-    if (pcieK) pcieK.textContent = "MTP accept";
-  }
+  $("#sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;
+  $("#err-" + name).textContent = up ? "" : (e.error || hb.error || "backend unreachable");
 
-  // slots
-  const slotsBox = $("#slots-" + name);
-  while (slotsBox.children.length < requested) {
-    const box = document.createElement("div");
-    box.className = "slot idle";
-    box.dataset.engine = name;
-    box.dataset.slot = slotsBox.children.length;
-    box.innerHTML = `<div class="n">SLOT ${slotsBox.children.length}</div>
-      <div class="st">idle</div><div class="tps">—</div><div class="sub">—</div>
-      <div class="bar"><i></i></div>`;
-    slotsBox.append(box);
-  }
-  while (slotsBox.children.length > requested) slotsBox.lastChild.remove();
-  const prev = prevSlots[name] || {};
-  const cur = {};
+  // Slots as compact chips: one line for 8 vLLM slots instead of eight cards.
   const reqs = Array.isArray(live.requests) ? live.requests.slice() : [];
-  const hasRequests = Array.isArray(live.requests);
   const usedReqs = new Set();
   const slotOf = new Map();
+  const chips = [];
   let slotNow = 0, ratesKnown = true;
-  for (let i = 0; i < slotsBox.children.length; i++) {
-    const box = slotsBox.children[i];
+  for (let i = 0; i < capacity; i++) {
     const s = slotsData.find((x) => x.slot === i) || { state: "idle" };
     const ss = s.state || "idle";
-    const gen = typeof s.generated === "number" ? s.generated : 0;
-    // Pair the slot with its live request and reuse that request's own 2 s rate: total and
-    // slots then share one window, and whatever is left over is genuinely outside slots.
     let curTps = null;
     let matched = false;
     if (ss !== "idle") {
       let pick = null;
-      // The engine stamps the same request_id on the slot and on live.requests[]; this is exact.
       if (s.request_id) {
         const idx = reqs.findIndex((r, j) => !usedReqs.has(j) && r.request_id === s.request_id);
         if (idx >= 0) pick = { r: reqs[idx], j: idx };
-      }
-      if (!pick) {
-        // Older servers: approximate by prompt size (can differ by ~20 tokens) and generated count.
-        const candidates = [];
-        reqs.forEach((r, j) => {
-          if (!usedReqs.has(j) && Math.abs((r.prompt_tokens || 0) - (s.prompt_tokens || 0)) <= 256 &&
-              (ss === "decoding" ? r.state === "generating" : r.state === "reading")) {
-            candidates.push({ r, j });
-          }
-        });
-        candidates.sort((a, b) => Math.abs((a.r.generated || 0) - gen) - Math.abs((b.r.generated || 0) - gen)
-          || Math.abs((a.r.prompt_tokens || 0) - (s.prompt_tokens || 0)) - Math.abs((b.r.prompt_tokens || 0) - (s.prompt_tokens || 0)));
-        const best = candidates[0];
-        if (best && (candidates.length === 1 || Math.abs((best.r.generated || 0) - gen) <= 64)) pick = best;
       }
       if (pick) {
         usedReqs.add(pick.j);
@@ -548,55 +375,27 @@ function updateCard(name, e, hb, nowSec, record = true) {
         curTps = ss === "decoding" ? (typeof pick.r.tok_s === "number" ? pick.r.tok_s : 0) : 0;
       }
     }
-    const samples = (prev[i] || []).filter((x) => nowSec - x.at <= 2.5);
-    if (ss === "decoding" && curTps == null) {
-      // Fallback when the request list is unavailable (an old server): Δgenerated over the available span.
-      const ref = samples.find((x) => nowSec - x.at >= 1.6) || samples[0];
-      if (ref && gen >= ref.gen && nowSec - ref.at >= 0.8) curTps = (gen - ref.gen) / (nowSec - ref.at);
-    }
-    // An unmatched decoding slot may own one of the generating requests; treating it as "outside"
-    // would count it twice. Mark the aggregate unknown for this cycle instead.
-    if (ss === "decoding" && !matched) ratesKnown = false;
+    // Without a paired request (batch 1, or an old server) the slot's own
+    // tok_s is the engine's rate; it is a mean for batch slots, the 2 s
+    // window for the synthesized single slot.
+    if (ss === "decoding" && curTps == null && typeof s.tok_s === "number") curTps = s.tok_s;
+    if (ss === "decoding" && curTps == null) ratesKnown = false;
     if (curTps != null) slotNow += curTps;
-    const next = samples.concat([{ gen, at: nowSec }]);
-    while (next.length > 6) next.shift();
-    cur[i] = next;
-    box.className = "slot " + ss;
-    box.querySelector(".st").textContent = ss;
-    // Big number: the same 2 s rate the engine uses for live.tok_s; the engine's per-slot
-    // tok_s is a whole-request mean since the first token and is shown as "avg" below.
-    box.querySelector(".tps").textContent = ss === "decoding"
-      ? (curTps != null ? fmt(curTps, 1) : "—") : "—";
-    // vLLM slots carry no per-slot counters (synthetic state): say "in use"
-    // instead of the meaningless "held 0 tok" / all-zero stats line.
-    box.querySelector(".sub").textContent = e.kind === "vllm"
-      ? (ss === "idle" ? "free" : "in use")
-      : (ss === "idle" ? "held " + (s.held_tokens || 0) + " tok"
-        : `avg ${fmt(s.tok_s, 1)} · ${gen} gen · ${s.prompt_tokens || 0} prompt · ${fmt(s.elapsed_s, 1)}s`);
-    const bar = box.querySelector(".bar i");
-    // 60 tok/s is the nominal single-slot ceiling on this hardware; the bar
-    // shows how far the slot is from it (a raw % of 100 would hide 3–10 tok/s).
-    if (ss === "decoding") {
-      const rate = curTps != null ? curTps : (s.tok_s || 0);
-      bar.style.width = Math.min(100, (rate / 60) * 100) + "%";
-    } else if (ss === "reading") { /* CSS stripes */ }
-    else bar.style.width = "0%";
+    const shown = ss === "idle" ? "free" : (curTps != null ? fmt(curTps, 1) : ss);
+    chips.push(`<span class="slotchip ${ss}" data-engine="${esc(name)}" data-slot="${i}" title="slot ${i}: ${esc(ss)}">S${i} ${shown}</span>`);
   }
+  $("#chips-" + name).innerHTML = chips.join("");
   reqSlots[name] = slotOf;
-  if (record) prevSlots[name] = cur;
-  // Outside TPS: the 2 s rates of generating requests that no slot claimed (the solo path), not
-  // total − slots (that difference was window noise at 0.1 tok/s).
-  let soloTps = null;
-  if (ratesKnown) {
-    soloTps = hasRequests
-      ? reqs.reduce((sum, r, j) => (!usedReqs.has(j) && r.state === "generating")
-          ? sum + (typeof r.tok_s === "number" ? r.tok_s : 0) : sum, 0)
-      : Math.max(0, tps - slotNow);
-  }
-  $("#slotnow-" + name).textContent = ratesKnown ? fmt(slotNow, 1) : "—";
-  $("#solo-" + name).textContent = soloTps != null ? fmt(soloTps, 1) : "—";
+  if (kind === "vllm") { slotNow = tps; ratesKnown = true; }
 
-  // hardware
+  const hitLabel = kind === "vllm" ? "prefix" : "expert";
+  const extraLabel = kind === "vllm" ? "MTP" : "PCIe";
+  $("#ml-" + name).innerHTML =
+    `TPS <b>${fmt(tps, 1)}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
+    ` · q <b>${waiting}+${outside}</b> · hit <b>${pct(hit)}</b> ${hitLabel}` +
+    ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
+    (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "");
+
   const gpus = hwOf(e);
   const hw = m.hardware || {};
   const gpuUtil = gpus.length ? gpus.reduce((a, g) => a + (g.util || 0), 0) / gpus.length : (hw.gpu_util || 0);
@@ -606,79 +405,108 @@ function updateCard(name, e, hb, nowSec, record = true) {
   const ramUsed = hw.ram_used || 0, ramTotal = hw.ram_total || 0;
   const cpu = hw.cpu || 0;
   const power = gpus.length ? gpus.reduce((a, g) => a + (g.power || 0), 0) : (hw.gpu_power || 0);
-  const powerLimit = hw.gpu_power_limit || 0;
-  $("#gpu-" + name).style.width = Math.min(100, gpuUtil) + "%";
-  $("#gpuT-" + name).textContent = fmt(gpuUtil, 0) + "%";
-  $("#vram-" + name).style.width = (vramTotal ? (vramUsed / vramTotal) * 100 : 0) + "%";
-  $("#vramT-" + name).textContent = gb(vramUsed) + "/" + gb(vramTotal) + " GB";
-  $("#cpu-" + name).style.width = Math.min(100, cpu) + "%";
-  $("#cpuT-" + name).textContent = fmt(cpu, 0) + "%";
-  $("#ram-" + name).style.width = (ramTotal ? (ramUsed / ramTotal) * 100 : 0) + "%";
-  $("#ramT-" + name).textContent = gb(ramUsed) + "/" + gb(ramTotal) + " GB";
-  $("#power-" + name).style.width = (powerLimit ? (power / powerLimit) * 100 : 0) + "%";
-  $("#powerT-" + name).textContent = fmt(power, 0) + (powerLimit ? "/" + fmt(powerLimit, 0) : "") + " W";
-  $("#temp-" + name).style.width = Math.min(100, (temp / 100) * 100) + "%";
-  $("#tempT-" + name).textContent = fmt(temp, 0) + "°C";
-
-  // history
-  if (record) {
-    hist[name].tps.push(tps); if (hist[name].tps.length > 60) hist[name].tps.shift();
-    if (hit != null) { hist[name].hit.push(hit); if (hist[name].hit.length > 60) hist[name].hit.shift(); }
-    hist[name].wait.push(waiting); if (hist[name].wait.length > 60) hist[name].wait.shift();
-    drawSpark($("#ctps-" + name), hist[name].tps, "#38d9f5");
-    drawSpark($("#chit-" + name), hist[name].hit, "#3ee08f", 1);
-    drawSpark($("#cwait-" + name), hist[name].wait, "#ffc857");
-  }
-  return { tps, hit, hitN: hitStat.n, prefill, busySlots, requested, outside, waiting, slotWait,
-           slotNow, soloTps, served, outTokens };
+  const unified = vramTotal && ramTotal && Math.abs(vramTotal - ramTotal) < 2e9;
+  $("#hw-" + name).textContent =
+    `GPU ${fmt(gpuUtil, 0)}% · ${unified ? "MEM" : "VRAM"} ${gb(vramUsed)}/${gb(vramTotal)} GB` +
+    ` · CPU ${fmt(cpu, 0)}% · RAM ${gb(ramUsed)}/${gb(ramTotal)} GB` +
+    ` · ${fmt(power, 0)} W · ${fmt(temp, 0)}°C`;
+  return { tps, prefill, busy, capacity, waiting, outside, served };
 }
 
-function updateLogs(data) {
+function updateModelRows(models, record) {
   const rows = [];
-  for (const [name, e] of Object.entries(data.engines || {})) {
-    const rs = (e.metrics && e.metrics.requests) || [];
-    for (const r of rs) rows.push({ name, r });
+  for (const m of models) {
+    const key = "m-" + m.label.replace(/[^a-zA-Z0-9_-]/g, "_");
+    let hist = modelHist[m.label];
+    if (!hist) { hist = modelHist[m.label] = []; }
+    if (record) { hist.push(typeof m.tps === "number" ? m.tps : 0); if (hist.length > 120) hist.shift(); }
+    const hit = m.hit;
+    const hitKind = hit ? (hit.kind === "prefix" ? "prefix" : hit.kind === "expert" ? "expert" : "mixed") : "";
+    rows.push(`<tr>
+      <td><b>${esc(m.label)}</b><span class="kind">${esc(m.kind)}</span></td>
+      <td>${m.up}/${m.total} <small>${esc((m.backends || []).join(", "))}</small></td>
+      <td class="big">${fmt(m.tps, 1)}</td>
+      <td>${fmt(m.prefill, 0)}</td>
+      <td>${m.busy} / ${m.capacity}</td>
+      <td>${m.waiting} <small>+${m.outside} outside</small></td>
+      <td>${hit ? pct(hit.value) : "—"} <small>${esc(hitKind)}</small></td>
+      <td>${typeof m.kv === "number" ? pct(m.kv) : "—"}</td>
+      <td>${compact(m.served)}</td>
+      <td><canvas id="${key}"></canvas></td>
+    </tr>`);
   }
-  rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
-  $("#reqlog").innerHTML = rows.slice(0, 18).map(({ name, r }) => `
-    <tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
-      <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
-      <td>${r.prompt_tokens ?? "—"}</td><td>${r.output_tokens ?? "—"}</td>
-      <td>${fmt(r.decode_tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
-      <td>${fmt(r.duration_s, 1)}s</td>
-      <td class="finish ${esc(r.finish || "")}">${esc(r.finish || "—")}</td></tr>`).join("")
-    || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
-  $("#proxylog").innerHTML = (data.recent || []).slice(0, 30).map((r) =>
-    `<div class="proxyline"><span>${new Date(r.at * 1000).toLocaleTimeString()}</span>
-      <span><span class="eng ${esc(r.backend)}">${esc(r.backend)}</span></span>
-      <span title="${esc(r.path)}">${esc((r.path || "").replace("/v1/", ""))}</span>
-      <span class="${r.status >= 500 ? "bad" : "ok"}">${r.status}</span>
-      <span>${r.ms} ms</span></div>`).join("")
-    || `<div style="color:var(--muted);padding:6px">пока пусто</div>`;
+  $("#modelRows").innerHTML = rows.join("") ||
+    `<tr><td colspan="10" style="color:var(--muted)">no models reported by the backends</td></tr>`;
+  for (const m of models) {
+    const key = "m-" + m.label.replace(/[^a-zA-Z0-9_-]/g, "_");
+    drawSpark(document.getElementById(key), modelHist[m.label] || [], "#8b7bff");
+  }
 }
 
-function updateLiveRequests(entries) {
+function updateLive(entries, engineModel) {
   const order = new Map(entries.map(([name], i) => [name, i]));
   const rows = [];
-  const admission = [], slotWait = [], solo = [];
   let missing = 0;
+  const qItems = [];
+  let admission = 0, slotWait = 0, solo = 0;
   for (const [name, e] of entries) {
+    const model = engineModel[name] || "—";
     const live = (e.metrics && e.metrics.live) || {};
-    const reqs = Array.isArray(live.requests) ? live.requests : null;
-    if (!reqs) { missing++; continue; }
+    const kind = e.kind || "";
+    let reqs = Array.isArray(live.requests) ? live.requests : null;
+    let fromLive = false;
+    // An empty array is as good as no per-request telemetry (vLLM always
+    // sends []); check the length, not just null.
+    const noRows = !reqs || reqs.length === 0;
+    const liveBusy = live.state === "generating" || live.state === "reading";
+    // 0.1.53 sends live.requests only with --batch > 1; with one slot the
+    // top-level live fields are that single request.
+    if (noRows && liveBusy && typeof live.prompt_tokens === "number") {
+      fromLive = true;
+      reqs = [{
+        state: live.state, phase: live.phase,
+        prompt_tokens: live.prompt_tokens, generated: live.generated,
+        tok_s: live.tok_s, elapsed_s: live.elapsed_s,
+      }];
+    } else if (noRows && liveBusy && kind === "vllm") {
+      // vLLM reports no per-request data at all: still show one aggregate row
+      // instead of claiming there is no live request while it generates.
+      fromLive = true;
+      reqs = [{ state: live.state, phase: "aggregate",
+        prompt_tokens: null, generated: null, tok_s: live.tok_s, elapsed_s: null }];
+    }
+    // Old Strata servers had neither live.requests nor live.state; 0.1.53
+    // omits the array when idle, which is not a missing telemetry channel.
+    if (!reqs && live.state === undefined) missing++;
     const slots = reqSlots[name] || new Map();
     const up = e.up !== false;
-    reqs.forEach((r, j) => {
+    let admRows = 0, waitRows = 0, soloRows = 0;
+    (reqs || []).forEach((r, j) => {
       const slot = slots.get(j);
       const waiting = r.waiting === true || r.slot_waiting === true;
-      const where = r.waiting === true ? "admission wait" : r.slot_waiting === true ? "slot wait"
+      const where = fromLive ? (kind === "vllm" ? "aggregate" : "slot 0")
+        : r.waiting === true ? "admission" : r.slot_waiting === true ? "slot wait"
         : slot != null ? "slot " + slot : (r.state === "generating" ? "solo" : "outside");
-      const row = { name, r, where, stale: !up, waiting };
-      rows.push(row);
-      if (r.waiting === true) admission.push(row);
-      else if (r.slot_waiting === true) slotWait.push(row);
-      else if (r.state === "generating" && slot == null) solo.push(row);
+      rows.push({ name, model, r, where, stale: !up, waiting });
+      if (r.waiting === true) { admRows++; admission++; qItems.push({ name, model, r });
+        return; }
+      if (r.slot_waiting === true) { waitRows++; slotWait++; qItems.push({ name, model, r }); return; }
+      if (!fromLive && r.state === "generating" && slot == null) { soloRows++; solo++; }
     });
+    const aggWait = (typeof live.waiting === "number" ? live.waiting : 0) - admRows;
+    for (let i = 0; i < Math.max(0, aggWait); i++) {
+      const row = { name, model, synthetic: true,
+        r: { state: "waiting", prompt_tokens: null, generated: null, elapsed_s: null, tok_s: null },
+        where: "engine queue", stale: !up, waiting: true };
+      rows.push(row); qItems.push(row); admission++;
+    }
+    const aggOutside = (typeof live.outside_slots === "number" ? live.outside_slots : 0) - soloRows;
+    for (let i = 0; i < Math.max(0, aggOutside); i++) {
+      const row = { name, model, synthetic: true,
+        r: { state: "generating", prompt_tokens: null, generated: null, elapsed_s: null, tok_s: null },
+        where: "outside", stale: !up, waiting: false };
+      rows.push(row); solo++;
+    }
   }
   const rank = (row) => (row.r.state === "generating" ? 0 : row.waiting ? 1 : row.r.state === "reading" ? 2 : 3);
   rows.sort((a, b) => rank(a) - rank(b)
@@ -686,35 +514,52 @@ function updateLiveRequests(entries) {
     || (b.r.prompt_tokens || 0) - (a.r.prompt_tokens || 0));
   $("#liveCount").textContent = rows.length ? "(" + rows.length + ")"
     : (missing ? "(no per-request data)" : "(0)");
-  $("#livereqs").innerHTML = rows.slice(0, 30).map(({ name, r, where, stale, waiting }) => `
+  $("#livereqs").innerHTML = rows.slice(0, 20).map(({ name, model, r, where, stale, waiting, synthetic }) => `
     <tr>
+      <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
-      <td>${esc(where)}${stale ? " · stale" : ""}</td>
+      <td>${esc(where)}${stale ? " · stale" : ""}${synthetic ? " · agg" : ""}</td>
       <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
-      <td>${esc(r.phase || "—")}</td>
       <td>${r.prompt_tokens ?? "—"}</td>
       <td>${r.generated ?? "—"}</td>
       <td>${fmt(r.tok_s, 1)}</td>
-      <td>${fmt(r.elapsed_s, 1)}s</td>
+      <td>${r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s"}</td>
     </tr>`).join("")
-    || `<tr><td colspan="8" style="color:var(--muted)">${missing ? "per-request data unavailable (old server)" : "no live requests"}</td></tr>`;
+    || `<tr><td colspan="8" style="color:var(--muted)">${missing ? "per-request data unavailable (old Strata server)" : "no live requests"}</td></tr>`;
+  $("#qProxy").textContent = (lastData && lastData.health && lastData.health.queue_waiting) ?? 0;
+  $("#qAdmissionCount").textContent = admission;
+  $("#qSlotCount").textContent = slotWait;
+  $("#qSoloCount").textContent = solo;
+  $("#qAdmission").innerHTML = qItems.slice(0, 12).map(({ name, model, r }) =>
+    `<div class="qitem"><span class="eng ${esc(name)}">${esc(name)}</span><span>${esc(model)}</span>
+      <span>${r.prompt_tokens == null ? "agg" : r.prompt_tokens + " tok"}</span>
+      <span>${r.elapsed_s == null ? "" : fmt(r.elapsed_s, 0) + "s"}</span></div>`).join("")
+    || `<div class="qempty">none</div>`;
+}
 
-  const byAge = (a, b) => (b.r.elapsed_s || 0) - (a.r.elapsed_s || 0);
-  const renderQueue = (selector, items) => {
-    $(selector).innerHTML = items.slice(0, 40).map(({ name, r }) => `
-      <div class="queue-item"><span><span class="eng ${esc(name)}">${esc(name)}</span></span>
-        <span title="${esc(r.phase || "")}">${r.prompt_tokens ?? "—"} tok</span>
-        <span>${fmt(r.elapsed_s, 0)}s</span>
-        <span>${fmt(r.tok_s, 1)}</span></div>`).join("")
-      || `<div class="queue-empty">none</div>`;
-  };
-  admission.sort(byAge); slotWait.sort(byAge); solo.sort(byAge);
-  renderQueue("#qAdmission", admission);
-  renderQueue("#qSlot", slotWait);
-  renderQueue("#qSolo", solo);
-  $("#qAdmissionCount").textContent = admission.length;
-  $("#qSlotCount").textContent = slotWait.length;
-  $("#qSoloCount").textContent = solo.length;
+function updateLogs(data, engineModel) {
+  const rows = [];
+  for (const [name, e] of Object.entries(data.engines || {})) {
+    for (const r of ((e.metrics && e.metrics.requests) || [])) {
+      rows.push({ name, model: engineModel[name] || "—", r });
+    }
+  }
+  rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
+  $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r }) => `
+    <tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
+      <td>${esc(model)}</td>
+      <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
+      <td>${r.prompt_tokens ?? "—"}</td><td>${r.output_tokens ?? "—"}</td>
+      <td>${fmt(r.decode_tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
+      <td class="finish ${esc(r.finish || "")}">${esc(r.finish || "—")}</td></tr>`).join("")
+    || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
+  $("#proxylog").innerHTML = (data.recent || []).slice(0, 20).map((r) =>
+    `<div class="proxyline"><span>${new Date(r.at * 1000).toLocaleTimeString()}</span>
+      <span><span class="eng ${esc(r.backend)}">${esc(r.backend)}</span></span>
+      <span title="${esc(r.path)}">${esc((r.path || "").replace("/v1/", ""))}</span>
+      <span class="${r.status >= 500 ? "bad" : "ok"}">${r.status}</span>
+      <span>${r.ms} ms</span></div>`).join("")
+    || `<div style="color:var(--muted);padding:4px">пока пусто</div>`;
 }
 
 function closeSlotModal() {
@@ -731,11 +576,22 @@ function updateSlotModal(data) {
   const live = (e.metrics && e.metrics.live) || {};
   const s = (live.slots || []).find((x) => x.slot === slot);
   const history = (live.slot_history || {})[String(slot)] || [];
-  const state = s ? s.state : "idle";
   $("#slotTitle").textContent = `${name} · slot ${slot}`;
   $("#slotSub").textContent = `${e.model || "—"}${e.engine ? " · engine " + e.engine : ""} · ${e.up === false ? "down" : "up"}`;
+  const isVllm = (e.kind || "") === "vllm";
+  $("#slotBody").style.display = isVllm ? "none" : "";
+  $("#slotNotice").style.display = isVllm ? "" : "none";
+  if (isVllm) {
+    const kv = e.metrics && e.metrics.vllm && e.metrics.vllm.kv_cache_usage;
+    $("#slotNotice").textContent =
+      `vLLM отдаёт только агрегаты: слот ${slot} синтетический (running под гейтом). ` +
+      `KV-пул ${typeof kv === "number" ? pct(kv) : "—"}, TPS и очередь — на карточке движка.`;
+    $("#slotCurrent").innerHTML = "";
+    $("#slotHistory").innerHTML = "";
+    return;
+  }
   const current = [
-    ["state", state],
+    ["state", s ? (s.state || "idle") : "idle"],
     ["prompt", s ? (s.prompt_tokens ?? "—") : "—"],
     ["generated", s ? (s.generated ?? "—") : "—"],
     ["avg tok/s", s ? fmt(s.tok_s, 1) : "—"],
@@ -749,107 +605,86 @@ function updateSlotModal(data) {
     <tr><td>${new Date((r.at || 0) * 1000).toLocaleTimeString()}</td>
       <td>${r.prompt_tokens ?? "—"}</td><td>${r.generated ?? "—"}</td>
       <td>${fmt(r.tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
-      <td class="finish ${esc(r.finish || "")}">${esc((r.finish || "—") + (r.partial ? " · partial" : ""))}</td>
+      <td class="finish ${esc(r.finish || "")}">${esc(r.finish || "—")}</td>
       <td>${r.kv_tokens ?? "—"}</td><td>${r.held_tokens ?? "—"}</td></tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">no completed requests logged yet</td></tr>`;
-  const upto = typeof data.now === "number" ? data.now : Date.now() / 1000;
   const serverKv = (live.slot_kv_history || {})[String(slot)] || [];
-  let points;
-  if (serverKv.length) {
-    points = serverKv.filter((p) => p.at <= upto + 0.5).map((p) => ({ at: p.at, v: p.kv || 0 }));
-  } else {
-    points = [];
-    for (const snap of snapshots) {
-      if (snap.at > upto + 0.5) break;
-      const se = snap.data.engines[name];
-      const ss = se && ((se.metrics && se.metrics.live && se.metrics.live.slots) || []).find((x) => x.slot === slot);
-      if (!ss) continue;
-      const kv = typeof ss.kv_tokens === "number" ? ss.kv_tokens : (ss.held_tokens || 0);
-      points.push({ at: snap.at, v: kv });
-    }
-  }
+  const points = serverKv.map((p) => ({ at: p.at, v: p.kv || 0 }));
   if (s) {
     const kv = typeof s.kv_tokens === "number" ? s.kv_tokens : (s.held_tokens || 0);
-    points.push({ at: upto, v: kv });
+    points.push({ at: data.now || Date.now() / 1000, v: kv });
   }
-  const series = points.length ? points : history.map((r) => ({ at: r.at, v: r.kv_tokens || 0 }));
-  drawLineChart($("#slotKv"), series, "#38d9f5");
+  drawLine($("#slotKv"), points.length ? points : history.map((r) => ({ at: r.at, v: r.kv_tokens || 0 })));
 }
 
-function makeSnapshot(data) {
-  const engines = {};
-  for (const [name, e] of Object.entries(data.engines || {})) {
-    const m = e.metrics || {};
-    engines[name] = {
-      up: e.up, error: e.error, model: e.model, engine: e.engine,
-      free: e.free, queued: e.queued, waiting: e.waiting,
-      outside_slots: e.outside_slots, busy_slots: e.busy_slots, idle_slots: e.idle_slots,
-      serving: e.serving, requested: e.requested,
-      metrics: {
-        live: m.live || null,
-        hardware: m.hardware || null,
-        totals: m.totals || null,
-        requests: (m.requests || []).slice(0, 12),
-      },
-    };
+function drawLine(canvas, points) {
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
+  canvas.width = Math.floor(cw * dpr); canvas.height = Math.floor(ch * dpr);
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "rgba(30,42,61,.7)"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = 8 + (h - 20) * i / 3;
+    ctx.beginPath(); ctx.moveTo(40, y); ctx.lineTo(w - 6, y); ctx.stroke();
   }
-  const at = typeof data.now === "number" ? data.now : Date.now() / 1000;
-  return { at, data: { health: data.health, engines, now: at, recent: (data.recent || []).slice(0, 30) } };
+  if (points.length < 2) {
+    ctx.fillStyle = "rgba(125,142,168,.8)";
+    ctx.font = `${10 * dpr}px ui-monospace, monospace`;
+    ctx.fillText("no samples yet", 44 * dpr, 20 * dpr);
+    return;
+  }
+  const max = Math.max(1, ...points.map((p) => p.v || 0)) * 1.1;
+  const x = (i) => 40 * dpr + (w - 46 * dpr) * i / (points.length - 1);
+  const y = (v) => 8 * dpr + (h - 20 * dpr) * (1 - Math.min(1, (v || 0) / max));
+  ctx.strokeStyle = "#38d9f5"; ctx.lineWidth = 1.6 * dpr;
+  ctx.beginPath();
+  points.forEach((p, i) => i ? ctx.lineTo(x(i), y(p.v)) : ctx.moveTo(x(i), y(p.v)));
+  ctx.stroke();
+  ctx.fillStyle = "rgba(125,142,168,.9)";
+  ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+  ctx.fillText(compact(max), 4 * dpr, 12 * dpr);
 }
 
-function updateHistControls() {
-  const range = $("#histRange");
-  range.max = Math.max(0, snapshots.length - 1);
-  if (!replaying) range.value = range.max;
-  if (snapshots.length) {
-    $("#histStart").textContent = new Date(snapshots[0].at * 1000).toLocaleTimeString();
-    $("#histEnd").textContent = new Date(snapshots[snapshots.length - 1].at * 1000).toLocaleTimeString();
-  } else {
-    $("#histStart").textContent = "—";
-    $("#histEnd").textContent = "—";
-  }
-  $("#histLabel").textContent = replaying ? "replay" : "live";
-  $("#histLive").classList.toggle("active", !replaying);
-}
-
-function renderData(data, record) {
+function renderData(data) {
   lastData = data;
-  const nowSec = typeof data.now === "number" ? data.now : Date.now() / 1000;
-  const backends = (data.health && data.health.backends) || [];
-  const order = new Map(backends.map((b, i) => [b.name, i]));
-  const entries = Object.entries(data.engines || {})
-    .sort((a, b) => (order.get(a[0]) ?? 99) - (order.get(b[0]) ?? 99));
-  let sumTps = 0, sumPrefill = 0, busy = 0, capacity = 0, queue = 0, waiting = 0, slotWait = 0, served = 0;
-  let hitSum = 0, hitWeight = 0;
-  for (const [name, e] of entries) {
-    const hb = backends.find((b) => b.name === name) || {};
-    const r = updateCard(name, e, hb, nowSec, record);
-    sumTps += r.tps || 0; sumPrefill += r.prefill || 0; busy += r.busySlots || 0;
-    capacity += r.requested || 0; queue += r.outside || 0; waiting += r.waiting || 0;
-    slotWait += r.slotWait || 0; served += r.served || 0;
-    if (r.hit != null) { const weight = r.hitN || 1; hitSum += r.hit * weight; hitWeight += weight; }
+  const entries = Object.entries(data.engines || {});
+  const models = data.models || [];
+  const engineModel = {};
+  for (const m of models) for (const name of (m.backends || [])) engineModel[name] = m.label;
+  for (const [name, e] of entries) if (!engineModel[name]) engineModel[name] = e.label || e.model || "—";
+
+  // Cards are created once and then ordered by model group (atlant+zeus
+  // together, the 27B engine next), not by the alphabetical JSON object.
+  for (const [name, e] of entries) updateCard(name, e, (data.health.backends || []).find((b) => b.name === name) || {}, data.now || Date.now() / 1000);
+  for (const m of models) {
+    for (const name of (m.backends || [])) {
+      if (cards[name]) $("#engines").append(cards[name]);
+    }
   }
-  $("#sumTps").textContent = fmt(sumTps, 1);
-  $("#sumPrefill").textContent = fmt(sumPrefill, 0) + " tok/s";
-  $("#sumSlots").textContent = busy + " / " + capacity;
-  $("#sumSlotsSub").textContent = "busy / capacity";
-  $("#sumQueue").textContent = waiting;
-  $("#sumQueueSub").textContent = queue + " outside slots";
-  $("#sumSlotWait").textContent = slotWait;
-  $("#sumHit").textContent = hitWeight ? pct(hitSum / hitWeight) : "—";
-  $("#uptime").textContent = (data.health && data.health.uptime_s != null) ? Math.floor(data.health.uptime_s / 60) + "m" : "—";
-  $("#requests").textContent = served;
+  for (const [name] of entries) {
+    if (!models.some((m) => (m.backends || []).includes(name)) && cards[name]) $("#engines").append(cards[name]);
+  }
+  updateModelRows(models, true);
+  updateLive(entries, engineModel);
+  updateLogs(data, engineModel);
+
+  let busy = 0, capacity = 0, served = 0;
+  for (const m of models) { busy += m.busy || 0; capacity += m.capacity || 0; served += m.served || 0; }
+  $("#clusterSlots").textContent = busy + " / " + capacity;
+  $("#requests").textContent = compact(served);
+  $("#proxyQueue").textContent = (data.health && data.health.queue_waiting) ?? "—";
+  $("#uptime").textContent = data.health && data.health.uptime_s != null ? Math.floor(data.health.uptime_s / 60) + "m" : "—";
   $("#sticky").textContent = (data.health && data.health.sticky_conversations) ?? "—";
   $("#updated").textContent = new Date((data.now || Date.now() / 1000) * 1000).toLocaleTimeString();
   $("#err").style.display = "none";
-  updateLiveRequests(entries);
-  updateLogs(data);
   if (openSlot) updateSlotModal(data);
-  return entries;
 }
 
 async function refresh() {
-  if (paused || replaying || fetching) return;
+  if (paused || fetching) return;
   fetching = true;
   const controller = new AbortController();
   const abort = setTimeout(() => controller.abort(), 5000);
@@ -857,13 +692,8 @@ async function refresh() {
     const res = await fetch("/api/dashboard", { cache: "no-store", signal: controller.signal });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
-    if (paused || replaying) return;
-    const snap = makeSnapshot(data);
-    snapshots.push(snap);
-    while (snapshots.length > HISTORY_MAX) snapshots.shift();
-    replayIndex = snapshots.length - 1;
-    updateHistControls();
-    renderData(data, true);
+    if (paused) return;
+    renderData(data);
     $("#liveText").textContent = "live · 1s";
   } catch (err) {
     $("#liveText").textContent = "reconnecting…";
@@ -875,61 +705,27 @@ async function refresh() {
   }
 }
 
-$("#histRange").addEventListener("input", (ev) => {
-  const idx = Number(ev.target.value);
-  const snap = snapshots[idx];
-  if (!snap) return;
-  replaying = true;
-  replayIndex = idx;
-  paused = false;
-  const pb = $("#pause");
-  pb.textContent = "pause";
-  pb.classList.remove("active");
-  renderData(snap.data, false);
-  const label = new Date(snap.at * 1000).toLocaleTimeString();
-  $("#histLabel").textContent = label;
-  $("#liveText").textContent = "replay · " + label;
-  $("#histLive").classList.remove("active");
-});
-
-$("#histLive").addEventListener("click", () => {
-  replaying = false;
-  replayIndex = -1;
-  paused = false;
-  const pb = $("#pause");
-  pb.textContent = "pause";
-  pb.classList.remove("active");
-  const last = snapshots[snapshots.length - 1];
-  if (last) renderData(last.data, false);
-  updateHistControls();
-  $("#liveText").textContent = "live · 1s";
-  refresh();
-});
-
 $("#pause").addEventListener("click", () => {
-  if (replaying) {
-    replaying = false;
-    replayIndex = -1;
-    paused = false;
-    const button = $("#pause");
-    button.textContent = "pause";
-    button.classList.remove("active");
-    $("#liveText").textContent = "live · 1s";
-    refresh();
-    return;
-  }
   paused = !paused;
-  const button = $("#pause");
-  button.textContent = paused ? "resume" : "pause";
-  button.classList.toggle("active", paused);
+  const b = $("#pause");
+  b.textContent = paused ? "resume" : "pause";
+  b.classList.toggle("active", paused);
   $("#liveText").textContent = paused ? "paused" : "live · 1s";
   if (!paused) refresh();
 });
 
+document.querySelectorAll("[data-logtab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-logtab]").forEach((b) => b.classList.toggle("active", b === btn));
+    $("#tab-requests").style.display = btn.dataset.logtab === "requests" ? "" : "none";
+    $("#tab-balancer").style.display = btn.dataset.logtab === "balancer" ? "" : "none";
+  });
+});
+
 $("#engines").addEventListener("click", (ev) => {
-  const box = ev.target.closest(".slot");
-  if (!box || !box.dataset.engine) return;
-  openSlot = { name: box.dataset.engine, slot: Number(box.dataset.slot) };
+  const chip = ev.target.closest(".slotchip");
+  if (!chip || !chip.dataset.engine) return;
+  openSlot = { name: chip.dataset.engine, slot: Number(chip.dataset.slot) };
   $("#slotModal").classList.add("open");
   $("#slotModal").setAttribute("aria-hidden", "false");
   updateSlotModal(lastData);
@@ -942,7 +738,6 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") closeSlotModal();
 });
 
-updateHistControls();
 refresh();
 setInterval(refresh, 1000);
 </script>

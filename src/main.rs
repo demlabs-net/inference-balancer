@@ -43,6 +43,9 @@ use tokio::{
 
 const MAX_STICKY: usize = 4096;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// A vLLM backend is treated as full for admission once its KV pool reaches
+/// this share: the scheduler would otherwise preempt running requests.
+const KV_FULL_USAGE: f64 = 0.90;
 // A per-run id must not key stickiness: it changes every turn and would send
 // each turn to a different engine. Only conversation-scoped headers qualify.
 const STICKY_HEADERS: [&str; 3] = ["x-conversation-id", "x-session-id", "x-thread-id"];
@@ -66,6 +69,11 @@ struct BackendCfg {
     /// temperature/utilisation bars work for engines that expose no such data.
     #[serde(default)]
     hw_url: Option<String>,
+    /// Dashboard model label. Backends with the same label form one per-model
+    /// block (e.g. atlant and zeus both serve `qwen3.8-flash-next`). Defaults
+    /// to the backend's advertised model id.
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn one() -> u32 {
@@ -208,6 +216,7 @@ struct Backend {
     default_slots: u32,
     kind: String,
     hw_url: Option<String>,
+    label: Option<String>,
 }
 
 struct InflightGuard {
@@ -268,6 +277,23 @@ fn push_recent(
     status: u16,
     ms: u64,
 ) {
+    // Health probes and discovery polls are not traffic worth a dashboard row;
+    // they used to fill the balancer log with the same /metrics line every 2 s.
+    let clean = path.split('?').next().unwrap_or(path);
+    if matches!(
+        clean,
+        "/metrics"
+            | "/v1/metrics"
+            | "/v1/status"
+            | "/v1/models"
+            | "/health"
+            | "/healthz"
+            | "/api/dashboard"
+            | "/dashboard"
+            | "/favicon.ico"
+    ) {
+        return;
+    }
     let Ok(mut queue) = recent.lock() else { return };
     queue.push_front(json!({
         "at": unix_now(),
@@ -348,9 +374,12 @@ impl Balancer {
             .map(|b| Backend {
                 name: b.name.clone(),
                 base_url: b.base_url.trim_end_matches('/').to_string(),
-                default_slots: b.default_slots.max(1),
+                // 0 is a legitimate value: the backend is paused (health
+                // probes still run, the gate never admits to it).
+                default_slots: b.default_slots,
                 kind: b.kind.clone(),
                 hw_url: b.hw_url.clone(),
+                label: b.label.clone(),
             })
             .collect();
         let states = backends
@@ -403,6 +432,7 @@ impl Balancer {
     /// "outside slots" (which slowed every conversation 3-4x on atlant,
     /// measured 26.10). Queuing happens here, where a waiting request costs
     /// nothing, instead of inside the batch where it slows everyone down.
+    #[cfg(test)]
     async fn reserve(
         &self,
         key: Option<&str>,
@@ -540,6 +570,7 @@ impl Balancer {
     /// atlant/zeus 512K — a long dialogue sent to spark would occupy a slot
     /// only to be rejected with 400). `exclude` skips one backend for this
     /// attempt after the engine itself reported a context overflow.
+    #[cfg(test)]
     async fn try_reserve(
         &self,
         key: Option<&str>,
@@ -619,7 +650,7 @@ impl Balancer {
                 .and_then(|s| s.detail.get("vllm"))
                 .and_then(|v| v.get("kv_cache_usage"))
                 .and_then(Value::as_f64)
-                .is_some_and(|usage| usage >= 0.90)
+                .is_some_and(|usage| usage >= KV_FULL_USAGE)
         };
         let has_room = |states: &HashMap<String, BackendState>, name: &str| -> bool {
             occupied(states, name) < capacity(name) && !kv_full(states, name)
@@ -1053,6 +1084,175 @@ impl Balancer {
 
 
 
+    /// Per-model aggregates for the dashboard. Backends sharing a label form
+    /// one block; only live (up) engines contribute TPS, slots, queue and the
+    /// cache metric, so a stale down engine cannot pollute the numbers.
+    fn model_groups(&self, snapshots: &[(String, BackendState)]) -> Vec<Value> {
+        #[derive(Default)]
+        struct Acc {
+            label: String,
+            backends: Vec<String>,
+            kinds: Vec<String>,
+            up: u32,
+            total: u32,
+            tps: f64,
+            prefill: f64,
+            busy: u32,
+            capacity: u32,
+            waiting: u32,
+            outside: u32,
+            served: f64,
+            output_tokens: f64,
+            kv: Option<f64>,
+            hit_sum: f64,
+            hit_weight: f64,
+            hit_kind: Option<String>,
+            max_context: u32,
+            models: Vec<String>,
+        }
+        fn backend_tps(s: &BackendState) -> f64 {
+            let live = s.detail.get("live");
+            if let Some(v) = live.and_then(|l| l.get("tok_s")).and_then(Value::as_f64) {
+                return v;
+            }
+            live.and_then(|l| l.get("slots"))
+                .and_then(Value::as_array)
+                .map(|slots| {
+                    slots
+                        .iter()
+                        .filter_map(|x| x.get("tok_s").and_then(Value::as_f64))
+                        .sum()
+                })
+                .unwrap_or(0.0)
+        }
+        fn backend_hit(s: &BackendState) -> Option<(f64, f64, &'static str)> {
+            if let Some(rs) = s.detail.get("requests").and_then(Value::as_array) {
+                let hs: Vec<f64> = rs
+                    .iter()
+                    .filter_map(|r| r.get("hit_rate").and_then(Value::as_f64))
+                    .take(12)
+                    .collect();
+                if !hs.is_empty() {
+                    return Some((hs.iter().sum::<f64>() / hs.len() as f64, hs.len() as f64, "expert"));
+                }
+            }
+            if let Some(v) = s.detail.get("vllm") {
+                let q = v.get("prefix_cache_queries").and_then(Value::as_f64).unwrap_or(0.0);
+                let h = v.get("prefix_cache_hits").and_then(Value::as_f64).unwrap_or(0.0);
+                if q > 0.0 {
+                    return Some((h / q, 1.0, "prefix"));
+                }
+            }
+            None
+        }
+        let mut accs: Vec<Acc> = Vec::new();
+        for (name, state) in snapshots {
+            let Some(cfg) = self.backend(name) else { continue };
+            let label = cfg
+                .label
+                .clone()
+                .or_else(|| state.model.clone())
+                .unwrap_or_else(|| name.clone());
+            let idx = match accs.iter().position(|a| a.label == label) {
+                Some(idx) => idx,
+                None => {
+                    accs.push(Acc { label: label.clone(), ..Acc::default() });
+                    accs.len() - 1
+                }
+            };
+            let acc = &mut accs[idx];
+            acc.total += 1;
+            if !acc.backends.contains(name) {
+                acc.backends.push(name.clone());
+            }
+            if !acc.kinds.contains(&cfg.kind) {
+                acc.kinds.push(cfg.kind.clone());
+            }
+            for model in &state.models {
+                if !acc.models.contains(model) {
+                    acc.models.push(model.clone());
+                }
+            }
+            acc.max_context = acc.max_context.max(state.max_context);
+            // Capacity is a static gate, not a live signal: a down engine
+            // still counts towards the model's advertised slots.
+            acc.capacity += cfg.default_slots;
+            if !state.up {
+                continue;
+            }
+            acc.up += 1;
+            acc.tps += backend_tps(state);
+            acc.prefill += state
+                .detail
+                .get("live")
+                .and_then(|l| l.get("prefill_tok_s_mean"))
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    state
+                        .detail
+                        .get("hardware")
+                        .and_then(|h| h.get("prefill_tok_s_mean"))
+                        .and_then(Value::as_f64)
+                })
+                .unwrap_or(0.0);
+            acc.busy += state.busy_slots.max(self.inflight(name));
+            acc.waiting += state.waiting;
+            acc.outside += state.outside;
+            if let Some(totals) = state.detail.get("totals") {
+                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
+                acc.output_tokens += totals.get("output_tokens").and_then(Value::as_f64).unwrap_or(0.0);
+            }
+            if let Some(kv) = state
+                .detail
+                .get("vllm")
+                .and_then(|v| v.get("kv_cache_usage"))
+                .and_then(Value::as_f64)
+            {
+                acc.kv = Some(acc.kv.map_or(kv, |cur| cur.max(kv)));
+            }
+            if let Some((value, weight, kind)) = backend_hit(state) {
+                acc.hit_sum += value * weight;
+                acc.hit_weight += weight;
+                match acc.hit_kind.as_deref() {
+                    None => acc.hit_kind = Some(kind.to_string()),
+                    Some(existing) if existing == kind => {}
+                    Some(_) => acc.hit_kind = Some("mixed".to_string()),
+                }
+            }
+        }
+        accs.into_iter()
+            .map(|a| {
+                json!({
+                    "label": a.label,
+                    "backends": a.backends,
+                    "kind": if a.kinds.len() == 1 { a.kinds[0].clone() } else { "mixed".to_string() },
+                    "kinds": a.kinds,
+                    "up": a.up,
+                    "total": a.total,
+                    "tps": a.tps,
+                    "prefill": a.prefill,
+                    "busy": a.busy,
+                    "capacity": a.capacity,
+                    "waiting": a.waiting,
+                    "outside": a.outside,
+                    "served": a.served,
+                    "output_tokens": a.output_tokens,
+                    "kv": a.kv,
+                    "hit": match a.hit_kind.as_deref() {
+                        Some(kind) if a.hit_weight > 0.0 => json!({
+                            "kind": kind,
+                            "value": a.hit_sum / a.hit_weight,
+                            "samples": a.hit_weight.round() as u64,
+                        }),
+                        _ => Value::Null,
+                    },
+                    "max_context": a.max_context,
+                    "models": a.models,
+                })
+            })
+            .collect()
+    }
+
     async fn health(&self) -> Value {
         let states = self.states.read().await;
         let sticky = self.sticky.read().await.len();
@@ -1061,20 +1261,31 @@ impl Balancer {
         for b in &self.backends {
             let s = states.get(&b.name).cloned().unwrap_or_default();
             let inflight = self.inflight(&b.name);
-            let load = s.serving.max(inflight);
+            // Occupancy has one definition: the larger of what the engine
+            // reports running and what this proxy has reserved. Capacity is
+            // the balancer's own gate (config), never the engine's configured
+            // slot count - they differ whenever the engine runs more slots
+            // than the gate admits.
+            let busy = s.busy_slots.max(inflight);
+            let capacity = b.default_slots;
+            let free = capacity.saturating_sub(busy.min(capacity));
             let is_usable = self.usable(&states, &b.name).await;
             any_usable |= is_usable;
             backends.push(json!({
                 "name": b.name,
                 "kind": b.kind,
+                "label": b.label,
                 "up": s.up,
                 "usable": is_usable,
-                "free": s.requested.saturating_sub(load),
+                "gate_slots": capacity,
+                "engine_slots": s.requested,
+                "busy": busy,
+                "free": free,
                 "queued": s.queued,
                 "waiting": s.waiting,
                 "outside_slots": s.outside,
                 "busy_slots": s.busy_slots,
-                "idle_slots": s.requested.saturating_sub(s.busy_slots),
+                "idle_slots": free,
                 "serving": s.serving,
                 "inflight": inflight,
                 "requested": s.requested,
@@ -1082,6 +1293,7 @@ impl Balancer {
                 "engine": s.engine,
                 "models": s.models,
                 "max_context": s.max_context,
+                "kv_full": kv_full(&s),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
             }));
@@ -1206,16 +1418,26 @@ async fn dashboard_api(
     let health = balancer.health().await;
     // Snapshot the cheap handles under the read lock, then build the (large) JSON after releasing
     // it: a 1 s dashboard poll must not hold up a poller that wants to write fresh metrics.
+    // Config order, not HashMap order: model blocks and cards must not jump
+    // around between two one-second polls.
     let snapshots: Vec<(String, BackendState)> = {
         let states = balancer.states.read().await;
-        states
+        balancer
+            .backends
             .iter()
-            .map(|(name, state)| (name.clone(), state.clone()))
+            .filter_map(|b| states.get(&b.name).map(|s| (b.name.clone(), s.clone())))
             .collect()
     };
+    let models = balancer.model_groups(&snapshots);
     let mut engines = serde_json::Map::with_capacity(snapshots.len());
     for (name, state) in snapshots {
-        let kind = balancer.backend(&name).map(|b| b.kind.clone()).unwrap_or_default();
+        let backend = balancer.backend(&name);
+        let kind = backend.map(|b| b.kind.clone()).unwrap_or_default();
+        let label = backend.and_then(|b| b.label.clone()).or_else(|| state.model.clone());
+        let gate_slots = backend.map(|b| b.default_slots).unwrap_or(1);
+        let inflight = balancer.inflight(&name);
+        let busy = state.busy_slots.max(inflight);
+        let free = gate_slots.saturating_sub(busy.min(gate_slots));
         let mut metrics = state.detail.as_ref().clone();
         if query.full.unwrap_or(0) == 0 {
             if let Some(object) = metrics.as_object_mut() {
@@ -1229,16 +1451,25 @@ async fn dashboard_api(
             name,
             json!({
                 "kind": kind,
+                "label": label,
                 "up": state.up,
-                "free": state.free,
+                "gate_slots": gate_slots,
+                "engine_slots": state.requested,
+                "engine_busy_slots": state.busy_slots,
+                "free": free,
                 "queued": state.queued,
                 "waiting": state.waiting,
                 "outside_slots": state.outside,
                 "busy_slots": state.busy_slots,
-                "idle_slots": state.requested.saturating_sub(state.busy_slots),
+                "busy": busy,
+                "idle_slots": free,
                 "serving": state.serving,
+                "inflight": inflight,
                 "requested": state.requested,
                 "model": state.model,
+                "models": state.models,
+                "max_context": state.max_context,
+                "kv_full": kv_full(&state),
                 "engine": state.engine,
                 "error": state.error,
                 "metrics": metrics,
@@ -1255,11 +1486,21 @@ async fn dashboard_api(
         axum::Json(json!({
             "health": health,
             "engines": engines,
+            "models": models,
             "recent": recent,
             "now": unix_now(),
         })),
     )
         .into_response()
+}
+
+/// True when a vLLM backend's KV pool is at or above the admission threshold.
+fn kv_full(s: &BackendState) -> bool {
+    s.detail
+        .get("vllm")
+        .and_then(|v| v.get("kv_cache_usage"))
+        .and_then(Value::as_f64)
+        .is_some_and(|usage| usage >= KV_FULL_USAGE)
 }
 
 /// Sum all samples of one Prometheus metric family from the `/metrics` text.
@@ -2110,6 +2351,60 @@ mod tests {
             states.get_mut("zeus").unwrap().up = false;
         }
         assert!(!balancer.no_backend_fits(300_000).await);
+    }
+
+    #[tokio::test]
+    async fn model_groups_split_tps_by_model() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"a","base_url":"http://a.test","default_slots":1,"label":"flash"},
+                {"name":"b","base_url":"http://b.test","default_slots":1,"label":"flash"},
+                {"name":"c","base_url":"http://c.test","default_slots":8,"kind":"vllm","label":"small"}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        {
+            let mut states = balancer.states.write().await;
+            let a = states.get_mut("a").unwrap();
+            a.up = true;
+            a.busy_slots = 1;
+            a.detail = Arc::new(json!({
+                "live": {"tok_s": 100.0, "prefill_tok_s_mean": 1000.0},
+                "requests": [{"hit_rate": 0.9}, {"hit_rate": 0.8}],
+                "totals": {"requests": 10.0, "output_tokens": 1000.0}
+            }));
+            let b = states.get_mut("b").unwrap();
+            b.up = false;
+            b.model = Some("flash".into());
+            // A down engine keeps its last metrics: they must not count.
+            b.detail = Arc::new(json!({"live": {"tok_s": 999.0}}));
+            let c = states.get_mut("c").unwrap();
+            c.up = true;
+            c.busy_slots = 3;
+            c.detail = Arc::new(json!({
+                "live": {"tok_s": 50.0, "prefill_tok_s_mean": 500.0},
+                "vllm": {"kv_cache_usage": 0.5, "prefix_cache_queries": 100.0, "prefix_cache_hits": 30.0},
+                "totals": {"requests": 4.0, "output_tokens": 400.0}
+            }));
+        }
+        let snaps: Vec<(String, BackendState)> = {
+            let states = balancer.states.read().await;
+            states.iter().map(|(n, s)| (n.clone(), s.clone())).collect()
+        };
+        let groups = balancer.model_groups(&snaps);
+        let flash = groups.iter().find(|g| g["label"] == "flash").unwrap();
+        assert_eq!(flash["up"], 1);
+        assert_eq!(flash["total"], 2);
+        assert_eq!(flash["tps"], 100.0);
+        assert_eq!(flash["busy"], 1);
+        assert_eq!(flash["capacity"], 2);
+        assert_eq!(flash["hit"]["kind"], "expert");
+        assert!((flash["hit"]["value"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+        let small = groups.iter().find(|g| g["label"] == "small").unwrap();
+        assert_eq!(small["tps"], 50.0);
+        assert_eq!(small["capacity"], 8);
+        assert_eq!(small["hit"]["kind"], "prefix");
+        assert!((small["kv"].as_f64().unwrap() - 0.5).abs() < 1e-9);
     }
 
     #[tokio::test]
