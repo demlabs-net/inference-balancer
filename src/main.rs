@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -51,6 +51,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// A vLLM backend is treated as full for admission once its KV pool reaches
 /// this share: the scheduler would otherwise preempt running requests.
 const KV_FULL_USAGE: f64 = 0.90;
+/// Admin login session lifetime.
+const ADMIN_SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 // A per-run id must not key stickiness: it changes every turn and would send
 // each turn to a different engine. Only conversation-scoped headers qualify.
 const STICKY_HEADERS: [&str; 3] = ["x-conversation-id", "x-session-id", "x-thread-id"];
@@ -87,6 +90,10 @@ struct BackendCfg {
     /// MLX-VLM, plain OpenAI servers). Absent = read the engine telemetry.
     #[serde(default)]
     max_context: Option<u32>,
+    /// Higher priority wins for new conversations when several nodes have a
+    /// free slot. Stickiness still keeps a conversation where it already is.
+    #[serde(default)]
+    priority: u32,
 }
 
 fn one() -> u32 {
@@ -123,6 +130,10 @@ struct Config {
     /// Optional dashboard/API token. Empty or absent keeps the page open (the previous behaviour).
     #[serde(default)]
     dashboard_token: Option<String>,
+    /// Password for the admin page (password-only login, no username). Empty
+    /// or absent keeps the admin open, protected by dashboard_token only.
+    #[serde(default)]
+    admin_password: Option<String>,
     backends: Vec<BackendCfg>,
 }
 
@@ -243,6 +254,7 @@ struct Backend {
     label: Option<String>,
     api_key: Option<String>,
     max_context_override: Option<u32>,
+    priority: u32,
     /// Runtime admin switch: a drained backend keeps being polled (the
     /// dashboard stays live) but the gate never admits new work to it.
     draining: Arc<AtomicBool>,
@@ -264,6 +276,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         label: b.label.clone(),
         api_key: b.api_key.clone(),
         max_context_override: b.max_context,
+        priority: b.priority,
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -431,6 +444,10 @@ struct Balancer {
     paused: AtomicBool,
     /// One hyper client per Unix socket path (connection pooling per node).
     unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
+    /// Admin login sessions: cookie id -> creation time (in-memory, 8h TTL).
+    admin_sessions: RwLock<HashMap<String, Instant>>,
+    /// Recent administrative actions (newest first, bounded).
+    admin_log: Mutex<VecDeque<Value>>,
 }
 
 impl Balancer {
@@ -475,6 +492,8 @@ impl Balancer {
             config_path,
             paused: AtomicBool::new(false),
             unix_clients: Mutex::new(HashMap::new()),
+            admin_sessions: RwLock::new(HashMap::new()),
+            admin_log: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -502,6 +521,38 @@ impl Balancer {
 
     fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    fn audit(&self, action: &str, details: Value) {
+        let Ok(mut log) = self.admin_log.lock() else {
+            return;
+        };
+        log.push_front(json!({"at": unix_now(), "action": action, "details": details}));
+        while log.len() > 200 {
+            log.pop_back();
+        }
+    }
+
+    /// Admin access = dashboard token/cookie, or a live password session.
+    /// With no admin_password configured the admin stays open (as before).
+    async fn admin_authorized(&self, headers: &HeaderMap) -> bool {
+        // With a password configured the admin is password-only: a dashboard
+        // token (or no token at all) must not bypass it.
+        if self
+            .cfg
+            .admin_password
+            .as_deref()
+            .is_none_or(|password| password.is_empty())
+        {
+            return dashboard_allowed(self, headers);
+        }
+        let Some(sid) = cookie_value(headers, "inference_admin") else {
+            return false;
+        };
+        let sessions = self.admin_sessions.read().await;
+        sessions
+            .get(&sid)
+            .is_some_and(|at| at.elapsed() <= ADMIN_SESSION_TTL)
     }
 
     fn unix_client_for(&self, sock: &str) -> HyperClient<UnixConnector, Full<Bytes>> {
@@ -770,10 +821,18 @@ impl Balancer {
             drop(sticky);
         }
         if candidate.is_none() {
-            // Least occupied relative to its own capacity, queue count second.
-            candidate = usable
+            // Priority tiers first (higher wins), then least occupied relative
+            // to its own capacity, queue count second.
+            let priority = |name: &str| self.backend(name).map(|b| b.priority).unwrap_or(0);
+            let top = usable
                 .iter()
                 .filter(|name| has_room(&states, name))
+                .map(|name| priority(name))
+                .max()
+                .unwrap_or(0);
+            candidate = usable
+                .iter()
+                .filter(|name| has_room(&states, name) && priority(name) == top)
                 .min_by(|a, b| {
                     let sa = (
                         occupied(&states, a) as f64 / capacity(a) as f64,
@@ -1451,16 +1510,35 @@ fn token_matches(expected: &str, provided: &str) -> bool {
     Sha256::digest(expected.as_bytes()) == Sha256::digest(provided.as_bytes())
 }
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+fn cookie_value(headers: &HeaderMap, wanted: &str) -> Option<String> {
     headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
         .and_then(|cookies| {
             cookies.split(';').find_map(|part| {
                 let (name, value) = part.trim().split_once('=')?;
-                (name == "strata_dashboard").then(|| value.to_string())
+                (name == wanted).then(|| value.to_string())
             })
         })
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, "strata_dashboard")
+}
+
+/// Unpredictable-enough session id without a new dependency: SHA-256 over the
+/// clock, a process counter and the configured password.
+fn new_session_id(password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(password.as_bytes());
+    hasher.update(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_le_bytes())
+            .unwrap_or([0u8; 16]),
+    );
+    hasher.update(SESSION_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hex(&hasher.finalize())
 }
 
 /// The dashboard and its API are open unless `dashboard_token` is configured. A browser gets the
@@ -1743,6 +1821,11 @@ fn validate_config(cfg: &Config) -> Vec<String> {
             );
         }
     }
+    if let Some(password) = cfg.admin_password.as_deref() {
+        if !password.is_empty() && !(4..=200).contains(&password.chars().count()) {
+            errors.push("admin_password must be empty (off) or 4..200 characters".to_string());
+        }
+    }
     for (label, value) in [
         ("poll_interval_s", cfg.poll_interval_s),
         ("stick_ttl_s", cfg.stick_ttl_s),
@@ -1805,6 +1888,9 @@ fn validate_config(cfg: &Config) -> Vec<String> {
                 ));
             }
         }
+        if b.priority > 1000 {
+            errors.push(format!("node '{name}': priority must be between 0 and 1000"));
+        }
     }
     errors
 }
@@ -1850,12 +1936,14 @@ fn redact_config(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
-    if object
-        .get("dashboard_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.is_empty())
-    {
-        object.insert("dashboard_token".to_string(), json!("***"));
+    for key in ["dashboard_token", "admin_password"] {
+        if object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|secret| !secret.is_empty())
+        {
+            object.insert(key.to_string(), json!("***"));
+        }
     }
     if let Some(backends) = object.get_mut("backends").and_then(Value::as_array_mut) {
         for backend in backends {
@@ -1878,23 +1966,25 @@ fn restore_secrets(incoming: &mut Value, current: &Value) {
     let (Some(inc), Some(cur)) = (incoming.as_object_mut(), current.as_object()) else {
         return;
     };
-    let current_token = cur
-        .get("dashboard_token")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty());
-    match inc.get("dashboard_token").and_then(Value::as_str) {
-        Some("***") => match current_token {
-            Some(token) => {
-                inc.insert("dashboard_token".to_string(), json!(token));
+    for key in ["dashboard_token", "admin_password"] {
+        let current = cur
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|secret| !secret.is_empty());
+        match inc.get(key).and_then(Value::as_str) {
+            Some("***") => match current {
+                Some(secret) => {
+                    inc.insert(key.to_string(), json!(secret));
+                }
+                None => {
+                    inc.remove(key);
+                }
+            },
+            Some("") => {
+                inc.remove(key);
             }
-            None => {
-                inc.remove("dashboard_token");
-            }
-        },
-        Some("") => {
-            inc.remove("dashboard_token");
+            _ => {}
         }
-        _ => {}
     }
     let current_keys: HashMap<String, String> = cur
         .get("backends")
@@ -2015,10 +2105,6 @@ fn schedule_restart() {
     });
 }
 
-fn admin_allowed(balancer: &Balancer, headers: &HeaderMap) -> bool {
-    dashboard_allowed(balancer, headers)
-}
-
 async fn admin_page(
     State(balancer): State<Arc<Balancer>>,
     Query(auth): Query<DashboardAuthQuery>,
@@ -2045,13 +2131,13 @@ async fn admin_page(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         }
-        if !admin_allowed(&balancer, &headers) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "admin: add ?token=<dashboard_token> to the URL\n",
-            )
-                .into_response();
-        }
+    }
+    if !balancer.admin_authorized(&headers).await {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            Html(include_str!("login.html")),
+        )
+            .into_response();
     }
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -2060,8 +2146,76 @@ async fn admin_page(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+/// Password-only admin login: no username, a strict HttpOnly session cookie.
+async fn admin_login(
+    State(balancer): State<Arc<Balancer>>,
+    axum::Json(body): axum::Json<LoginBody>,
+) -> Response {
+    let Some(expected) = balancer
+        .cfg
+        .admin_password
+        .as_deref()
+        .filter(|password| !password.is_empty())
+    else {
+        return axum::Json(json!({"ok": true, "message": "no admin password configured"}))
+            .into_response();
+    };
+    if !token_matches(expected, &body.password) {
+        balancer.audit("login_failed", json!({"reason": "wrong password"}));
+        // Blunt brute-force brake; the endpoint is not rate-limited otherwise.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"ok": false, "error": "wrong password"})),
+        )
+            .into_response();
+    }
+    let sid = new_session_id(expected);
+    {
+        let mut sessions = balancer.admin_sessions.write().await;
+        let now = Instant::now();
+        sessions.retain(|_, at| now.duration_since(*at) <= ADMIN_SESSION_TTL);
+        sessions.insert(sid.clone(), now);
+    }
+    balancer.audit("login", json!({"ok": true}));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::SET_COOKIE,
+            format!("inference_admin={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"ok":true}"#))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn admin_logout(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sid) = cookie_value(&headers, "inference_admin") {
+        balancer.admin_sessions.write().await.remove(&sid);
+    }
+    balancer.audit("logout", json!({}));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::SET_COOKIE,
+            "inference_admin=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let states = balancer.states.read().await;
@@ -2115,9 +2269,21 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "paused": balancer.paused(),
             "queue_waiting": balancer.queued_here.load(Ordering::Relaxed),
             "uptime_s": balancer.started.elapsed().as_secs(),
+            "admin_password_set": balancer
+                .cfg
+                .admin_password
+                .as_deref()
+                .is_some_and(|password| !password.is_empty()),
+            "admin_log": balancer.admin_log.lock().map(|q| q.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
             "auth": {
                 "token_required": token_required,
-                "warning": if token_required { Value::Null } else { json!("no dashboard_token configured: admin is open to anyone who can reach this port") },
+                "warning": if token_required
+                    || balancer.cfg.admin_password.as_deref().is_some_and(|p| !p.is_empty())
+                {
+                    Value::Null
+                } else {
+                    json!("no dashboard_token or admin_password configured: dashboard and admin are open to anyone who can reach this port")
+                },
             },
             "backups": list_backups(&balancer.config_path),
             "node_types": node_types(),
@@ -2131,7 +2297,7 @@ async fn admin_validate(
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let cfg: Config = match serde_json::from_value(body) {
@@ -2170,7 +2336,7 @@ async fn admin_test(
     headers: HeaderMap,
     axum::Json(body): axum::Json<TestBody>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let backend = if let Some(name) = body.name {
@@ -2279,7 +2445,7 @@ async fn admin_put_config(
     headers: HeaderMap,
     axum::Json(body): axum::Json<PutConfigBody>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     // The browser only ever sees masked secrets; put the real values back
@@ -2339,6 +2505,7 @@ async fn admin_put_config(
         )
             .into_response();
     }
+    balancer.audit("config_saved", json!({"apply": body.apply, "backup": backup}));
     if body.apply {
         schedule_restart();
     }
@@ -2360,9 +2527,10 @@ async fn admin_restart(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
+    balancer.audit("restart", json!({}));
     schedule_restart();
     axum::Json(json!({"ok": true, "restarting": true})).into_response()
 }
@@ -2379,13 +2547,14 @@ async fn admin_drain(
     headers: HeaderMap,
     axum::Json(body): axum::Json<DrainBody>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(backend) = balancer.backend(&body.name) else {
         return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": "unknown node"}))).into_response();
     };
     backend.draining.store(body.drain, Ordering::Relaxed);
+    balancer.audit("drain", json!({"name": body.name, "drain": body.drain}));
     axum::Json(json!({"ok": true, "name": body.name, "draining": body.drain})).into_response()
 }
 
@@ -2400,10 +2569,11 @@ async fn admin_pause(
     headers: HeaderMap,
     axum::Json(body): axum::Json<PauseBody>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     balancer.paused.store(body.paused, Ordering::Relaxed);
+    balancer.audit("pause", json!({"paused": body.paused}));
     axum::Json(json!({"ok": true, "paused": body.paused})).into_response()
 }
 
@@ -2411,10 +2581,11 @@ async fn admin_clear_sticky(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     balancer.sticky.write().await.clear();
+    balancer.audit("sticky_clear", json!({}));
     axum::Json(json!({"ok": true, "message": "sticky conversations cleared"})).into_response()
 }
 
@@ -2422,7 +2593,7 @@ async fn admin_backups(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     axum::Json(json!({"ok": true, "backups": list_backups(&balancer.config_path)})).into_response()
@@ -2438,7 +2609,7 @@ async fn admin_rollback(
     headers: HeaderMap,
     axum::Json(body): axum::Json<RollbackBody>,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let name = std::path::Path::new(&body.file)
@@ -2489,6 +2660,7 @@ async fn admin_rollback(
         )
             .into_response();
     }
+    balancer.audit("rollback", json!({"file": name}));
     schedule_restart();
     axum::Json(json!({"ok": true, "restarting": true, "restored": name})).into_response()
 }
@@ -2497,7 +2669,7 @@ async fn admin_diagnostics(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !admin_allowed(&balancer, &headers) {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let states = balancer.states.read().await;
@@ -2526,6 +2698,12 @@ async fn admin_diagnostics(
         "config_path": balancer.config_path.display().to_string(),
         "config_exists": balancer.config_path.exists(),
         "backups": list_backups(&balancer.config_path).len(),
+        "admin_password_set": balancer
+            .cfg
+            .admin_password
+            .as_deref()
+            .is_some_and(|password| !password.is_empty()),
+        "admin_log": balancer.admin_log.lock().map(|q| q.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "backends": backends,
     }))
     .into_response()
@@ -3255,6 +3433,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/dashboard", get(dashboard_api))
         .route("/balancer/metrics", get(prometheus_metrics))
         .route("/admin", get(admin_page))
+        .route("/admin/login", post(admin_login))
+        .route("/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/validate", post(admin_validate))
         .route("/api/admin/test", post(admin_test))
@@ -3558,6 +3738,47 @@ mod tests {
         let mut fresh = json!({"backends": [{"name": "c", "api_key": "***"}]});
         restore_secrets(&mut fresh, &original);
         assert!(fresh["backends"][0].get("api_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn higher_priority_is_chosen_first() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"low","base_url":"http://a.test","default_slots":4,"priority":0},
+                {"name":"high","base_url":"http://b.test","default_slots":1,"priority":10}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "low", 4, 0).await;
+        set(&balancer, "high", 1, 0).await;
+        assert_eq!(pick(&balancer, None).await, Some("high".into()));
+        let (name, guard) = balancer.try_reserve(None, 0, None).await.unwrap();
+        assert_eq!(name, "high");
+        assert_eq!(pick(&balancer, None).await, Some("low".into()));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn admin_password_session_authorizes() {
+        use axum::http::HeaderValue;
+        let cfg: Config = serde_json::from_str(
+            r#"{"admin_password":"secret","backends":[
+                {"name":"a","base_url":"http://a.test","default_slots":1}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(!balancer.admin_authorized(&headers).await);
+        balancer
+            .admin_sessions
+            .write()
+            .await
+            .insert("sid".into(), Instant::now());
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("inference_admin=sid"),
+        );
+        assert!(balancer.admin_authorized(&headers).await);
     }
 
     #[tokio::test]

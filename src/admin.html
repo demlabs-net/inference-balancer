@@ -89,6 +89,7 @@
   <span class="pill" id="authPill">auth</span>
   <a class="pill" href="/dashboard" style="text-decoration:none">dashboard</a>
   <button id="reloadBtn" title="Re-read config and runtime state from the balancer">reload</button>
+  <button id="logoutBtn" title="End the admin session">logout</button>
 </header>
 <div class="tabs">
   <button class="tab active" data-tab="nodes">Nodes</button>
@@ -114,7 +115,7 @@
         Edits are local until <b>apply &amp; restart</b>.
       </div>
       <table>
-        <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots</th><th>status</th><th>models</th><th>actions</th></tr></thead>
+        <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots</th><th>prio</th><th>status</th><th>models</th><th>actions</th></tr></thead>
         <tbody id="nodeRows"></tbody>
       </table>
     </div>
@@ -132,6 +133,8 @@
           <input id="fEndpoint" placeholder="http://127.0.0.1:8000"></div>
         <div class="field"><label>Slots <span class="hint" data-tip="How many concurrent requests the balancer may admit to this node. Must match the engine's real capacity; 0 pauses the node. For vLLM this is the gate, not --max-num-seqs.">?</span></label>
           <input id="fSlots" type="number" min="0" max="64" value="1"></div>
+        <div class="field"><label>Priority <span class="hint" data-tip="Higher priority wins for new conversations when several nodes have a free slot. Stickiness still keeps an existing conversation where it is. 0 = normal.">?</span></label>
+          <input id="fPriority" type="number" min="0" max="1000" value="0"></div>
         <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
           <input id="fLabel" placeholder="qwen3.8-flash-next"></div>
         <div class="field"><label>Max context override <span class="hint" data-tip="Only for engines that do not report a context window (LM Studio, MLX-VLM, plain OpenAI). 0 = read from telemetry. Requests longer than this are never routed here.">?</span></label>
@@ -175,7 +178,8 @@
         <div class="field"><label>Down cooldown, s <span class="hint" data-tip="After a failed request the node is skipped this long while health probes decide whether it recovered.">?</span></label><input id="sCooldown" type="number" min="0"></div>
         <div class="field"><label>Connect timeout, s <span class="hint" data-tip="TCP/socket connect timeout to a node.">?</span></label><input id="sConnect" type="number" min="0"></div>
         <div class="field"><label>Read timeout, s <span class="hint" data-tip="How long a streaming response may stay idle before it is considered failed.">?</span></label><input id="sRead" type="number" min="0"></div>
-        <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /admin (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="*** = keep current, empty = open"></div>
+        <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /api/dashboard with a token (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="*** = keep current, empty = open"></div>
+        <div class="field"><label>Admin password <span class="hint" data-tip="Password-only login for /admin (no username). Empty = admin open (dashboard token still applies). Changing it requires restart; sessions end on restart.">?</span></label><input id="sAdminPw" type="password" placeholder="*** = keep current, empty = no password"></div>
       </div>
       <div class="row" style="margin-top:8px">
         <button id="saveSettingsBtn" class="primary">save settings</button>
@@ -206,6 +210,11 @@
       <h2>Nodes</h2>
       <table><thead><tr><th>node</th><th>up</th><th>draining</th><th>inflight</th><th>serving</th><th>context</th><th>poll</th><th>error</th></tr></thead>
         <tbody id="diagRows"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Admin audit log</h2>
+      <div class="muted">Passwords and keys are never written here.</div>
+      <table><thead><tr><th>time</th><th>action</th><th>details</th></tr></thead><tbody id="auditRows"></tbody></table>
     </div>
     <div class="panel">
       <h2>Config backups</h2>
@@ -275,6 +284,7 @@ async function api(path, opts) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = { error: text }; }
+  if (res.status === 401) { location.replace("/admin"); throw new Error("session expired"); }
   if (!res.ok) throw new Error((data && (data.error || (data.errors || []).join("; "))) || ("HTTP " + res.status));
   return data;
 }
@@ -291,8 +301,9 @@ function renderWarn() {
   if (state.config_error) notes.push(state.config_error);
   if (notes.length) { $("#warn").textContent = "⚠ " + notes.join(" · "); $("#warn").style.display = "block"; }
   else $("#warn").style.display = "none";
-  $("#authPill").textContent = auth.token_required ? "token on" : "token off";
-  $("#authPill").className = "pill " + (auth.token_required ? "up" : "warnc");
+  const protectedAdmin = state.admin_password_set === true;
+  $("#authPill").textContent = protectedAdmin ? "password on" : auth.token_required ? "token on" : "open";
+  $("#authPill").className = "pill " + (protectedAdmin || auth.token_required ? "up" : "warnc");
 }
 
 function renderNodes() {
@@ -308,6 +319,7 @@ function renderNodes() {
       <td>${b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "IPC" : "network"}</td>
       <td class="mono">${esc(b.base_url || "")}</td>
       <td class="mono">${slotsOf(b)}</td>
+      <td class="mono">${b.priority || 0}</td>
       <td><span class="pill ${drain ? "drain" : up ? "up" : "down"}">${drain ? "drained" : up ? "up" : "down"}</span>
         ${rt.checked_ago_s != null ? `<span class="muted"> ${rt.checked_ago_s.toFixed(1)}s</span>` : ""}</td>
       <td class="muted">${esc(models)}${(rt.models || []).length > 3 ? " …" : ""}</td>
@@ -318,7 +330,7 @@ function renderNodes() {
         <button class="danger" data-act="remove" data-i="${i}">remove</button>
       </td></tr>`;
   });
-  $("#nodeRows").innerHTML = rows.join("") || `<tr><td colspan="8" class="muted">no nodes configured</td></tr>`;
+  $("#nodeRows").innerHTML = rows.join("") || `<tr><td colspan="9" class="muted">no nodes configured</td></tr>`;
   $("#runtimeNote").textContent = `${(draft.backends || []).length} nodes · paused=${state.paused ? "yes" : "no"} · queue=${state.queue_waiting ?? 0}`;
   $("#pauseBtn").textContent = state.paused ? "resume admissions" : "pause admissions";
   $("#pauseBtn").className = state.paused ? "warn" : "";
@@ -340,6 +352,7 @@ function openEditor(index) {
   $("#fTransport").value = transport;
   $("#fEndpoint").value = endpointOf(b);
   $("#fSlots").value = slotsOf(b);
+  $("#fPriority").value = b.priority || 0;
   $("#fLabel").value = b.label || "";
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
@@ -368,6 +381,7 @@ function collectNode() {
     kind: $("#fKind").value,
     base_url: ep,
     default_slots: Number($("#fSlots").value || 0),
+    priority: Number($("#fPriority").value || 0),
     label: $("#fLabel").value.trim() || undefined,
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
     hw_url: $("#fHw").value.trim() || undefined,
@@ -456,6 +470,7 @@ function renderSettings() {
   $("#sConnect").value = c.connect_timeout_s ?? 5;
   $("#sRead").value = c.read_timeout_s ?? 1800;
   $("#sToken").value = c.dashboard_token || "";
+  $("#sAdminPw").value = c.admin_password || "";
 }
 
 function saveSettings(apply) {
@@ -469,6 +484,8 @@ function saveSettings(apply) {
   draft.read_timeout_s = Number($("#sRead").value || 0);
   const token = $("#sToken").value.trim();
   if (token) draft.dashboard_token = token; else delete draft.dashboard_token;
+  const adminPw = $("#sAdminPw").value.trim();
+  if (adminPw) draft.admin_password = adminPw; else delete draft.admin_password;
   dirty = true;
   renderRaw();
   saveConfig(apply);
@@ -498,6 +515,11 @@ function renderDiagnostics() {
       <td>${b.checked_ago_s != null ? b.checked_ago_s.toFixed(1) + "s" : "—"}</td>
       <td class="bad">${esc(b.error || "")}</td></tr>`).join("")
     || `<tr><td colspan="8" class="muted">no nodes</td></tr>`;
+  $("#auditRows").innerHTML = (state.admin_log || []).map((e) => `
+    <tr><td>${new Date((e.at || 0) * 1000).toLocaleString()}</td>
+      <td class="${e.action === "login_failed" ? "bad" : "muted"}">${esc(e.action)}</td>
+      <td class="muted">${esc(JSON.stringify(e.details || {}))}</td></tr>`).join("")
+    || `<tr><td colspan="3" class="muted">no admin actions yet</td></tr>`;
   $("#backupRows").innerHTML = (state.backups || []).map((b) => `
     <tr><td>${esc(b.file)}</td><td>${b.bytes}</td>
       <td>${new Date((b.at || 0) * 1000).toLocaleString()}</td>
@@ -627,6 +649,10 @@ $("#useRawBtn").addEventListener("click", () => {
 });
 $("#loadRawBtn").addEventListener("click", () => { draft = JSON.parse(JSON.stringify(state.config || {})); if (!draft.backends) draft.backends = []; dirty = true; renderRaw(); renderNodes(); renderSettings(); showOk("loaded the file on disk"); });
 $("#reloadBtn").addEventListener("click", () => { dirty = false; loadState(); });
+$("#logoutBtn").addEventListener("click", async () => {
+  try { await api("/admin/logout", { method: "POST" }); } catch (e) { /* cookie may already be gone */ }
+  location.replace("/admin");
+});
 document.querySelectorAll("#tab-settings input, #tab-settings textarea, #editorPanel input, #editorPanel select").forEach((el) => {
   el.addEventListener("input", () => { dirty = true; });
   el.addEventListener("change", () => { dirty = true; });
