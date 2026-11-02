@@ -10,7 +10,7 @@
     {
       "name": "atlant",
       "base_url": "http://127.0.0.1:48081",
-      "default_slots": 1,
+      "default_slots": 2,
       "kind": "strata",
       "label": "qwen3.8-flash-next"
     },
