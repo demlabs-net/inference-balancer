@@ -41,15 +41,14 @@ The unit runs as the `inference` user with `Restart=always`; applying config
 from the admin writes the file and exits, and systemd brings the process back
 in a few seconds.
 
-Stopping is graceful for streaming clients. On SIGTERM the balancer keeps
-accepting and serving requests, waits until every request that was already in
-flight has completed (`shutdown_drain_s`, default 300 s), then resolves its
-graceful shutdown and lets axum finish the requests that arrived meanwhile. A
-restart therefore does not cut SSE streams and does not take the port dark —
-only the handover is delayed, and `TimeoutStopSec` in the unit must stay above
-`shutdown_drain_s` plus the longest response. Before this, a stop hard-exited
-after 25 s, which surfaced in agents as `upstream connection lost` and made
-them re-run whole turns.
+Stopping is graceful for streaming clients. On SIGTERM the balancer stops
+admitting new inference (`503 balancer_draining` with `Retry-After`), lets the
+requests already in flight finish, and then hands off to axum's graceful
+shutdown. `shutdown_drain_s` (default 300 s) bounds the drain; systemd's
+`TimeoutStopSec` (900 s in the unit) is the final backstop. This keeps SSE
+streams alive across a restart while preventing new work from extending the
+drain indefinitely. Before this, a stop hard-exited after 25 s, which surfaced
+in agents as `upstream connection lost` and made them re-run whole turns.
 
 ## Dashboard and admin
 
@@ -77,6 +76,7 @@ Changing the password or restarting the balancer ends all sessions. If
   "priority": 0,
   "hw_url": "http://10.0.0.5:8097/hw",
   "requests_url": "http://10.0.0.5:8097/requests",
+  "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
   "api_key": "optional-bearer"
 }
 ```
@@ -88,6 +88,8 @@ IPC. `default_slots` is the gate, not the engine's internal queue size.
 `requests_url` optionally points at a JSON array of completed requests from an
 engine-log sidecar; it fills per-request cached tokens, engine TTFT/decode and
 the real finish reason when the OpenAI API does not expose them.
+`telemetry_token` is an optional bearer token for `hw_url` and `requests_url`;
+use an env placeholder such as `${SPARK_TELEMETRY_TOKEN}`.
 `priority` (0..1000) prefers a tier for new conversations; stickiness still
 keeps an existing conversation where it is.
 

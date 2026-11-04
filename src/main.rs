@@ -82,6 +82,10 @@ struct BackendCfg {
     /// (TensorFold cached tokens, engine-side TTFT and finish reason).
     #[serde(default)]
     requests_url: Option<String>,
+    /// Optional bearer token for `hw_url` and `requests_url`, resolved from the
+    /// balancer environment like api_key. Keeps the sidecar endpoints closed.
+    #[serde(default)]
+    telemetry_token: Option<String>,
     /// Dashboard model label. Backends with the same label form one per-model
     /// block (e.g. atlant and zeus both serve `qwen3.8-flash-next`). Defaults
     /// to the backend's advertised model id.
@@ -280,6 +284,7 @@ struct Backend {
     kind: String,
     hw_url: Option<String>,
     requests_url: Option<String>,
+    telemetry_token: Option<String>,
     label: Option<String>,
     api_key: Option<String>,
     max_context_override: Option<u32>,
@@ -306,6 +311,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         kind: b.kind.clone(),
         hw_url: b.hw_url.clone(),
         requests_url: b.requests_url.clone(),
+        telemetry_token: b.telemetry_token.as_deref().map(expand_env),
         label: b.label.clone(),
         api_key: b.api_key.as_deref().map(expand_env),
         max_context_override: b.max_context,
@@ -708,6 +714,8 @@ struct Balancer {
     config_path: PathBuf,
     /// Global admin switch: every inference request is refused while paused.
     paused: AtomicBool,
+    /// Set on SIGTERM: stop admitting new inference while existing streams drain.
+    shutting_down: AtomicBool,
     /// One hyper client per Unix socket path (connection pooling per node).
     unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
     /// Admin login sessions: cookie id -> creation time (in-memory, 8h TTL).
@@ -758,6 +766,7 @@ impl Balancer {
             started: Instant::now(),
             config_path,
             paused: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             unix_clients: Mutex::new(HashMap::new()),
             admin_sessions: RwLock::new(HashMap::new()),
             admin_log: Mutex::new(VecDeque::new()),
@@ -805,6 +814,10 @@ impl Balancer {
 
     fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     fn audit(&self, action: &str, details: Value) {
@@ -871,6 +884,9 @@ impl Balancer {
         let deadline = Instant::now() + Duration::from_secs_f64(self.cfg.queue_timeout_s.max(0.0));
         let poll = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
         loop {
+            if self.shutting_down() {
+                return None;
+            }
             if let Some(done) = self.try_reserve_for(key, est_tokens, exclude, model).await {
                 return Some(done);
             }
@@ -909,6 +925,7 @@ impl Balancer {
         let states = self.states.read().await;
         let down = self.down_until.read().await;
         let mut known = false;
+        let mut unpolled = false;
         for (name, s) in states.iter() {
             if !self.enabled(name) {
                 continue;
@@ -921,20 +938,21 @@ impl Balancer {
                 continue;
             }
             if s.models.is_empty() {
-                // Not polled yet (fresh process) or the last poll timed out.
-                // The router treats an empty list as "unknown" and may still
-                // send the request here, so the pre-check must not turn this
-                // backend's models into a 404: a busy spark misses a 3 s poll
-                // and every `qwen3.8-27b` request was rejected with
-                // "no backend serves model" for as long as that lasted.
-                return true;
+                // Empty is only "unknown" before the first successful poll;
+                // after a successful poll it means the engine advertises no
+                // models. Do not turn a stale/empty list into a blanket
+                // "any model is served" bypass.
+                if s.checked_at.is_none() {
+                    unpolled = true;
+                }
+                continue;
             }
             known = true;
             if s.models.iter().any(|m| m == model) {
                 return true;
             }
         }
-        !known
+        !known || unpolled
     }
 
     /// Every model id any up backend serves, for the merged `/v1/models`.
@@ -1021,8 +1039,9 @@ impl Balancer {
         model: Option<&str>,
     ) -> Option<(String, InflightGuard)> {
         // A global pause must also hold retries/failovers, not only new
-        // requests entering through proxy_handler.
-        if self.paused() {
+        // requests entering through proxy_handler. A shutdown must not admit
+        // new work either; existing streams drain separately.
+        if self.paused() || self.shutting_down() {
             return None;
         }
         let mut states = self.states.write().await;
@@ -1357,13 +1376,11 @@ impl Balancer {
         let active = in_flight.max(running);
         if let Some(detail) = detail.as_mut() {
             if let Some(url) = backend.hw_url.as_deref() {
-                if let Ok(resp) = self
-                    .client
-                    .get(url)
-                    .timeout(Duration::from_millis(1500))
-                    .send()
-                    .await
-                {
+                let mut request = self.client.get(url).timeout(Duration::from_millis(1500));
+                if let Some(token) = backend.telemetry_token.as_deref() {
+                    request = request.bearer_auth(token);
+                }
+                if let Ok(resp) = request.send().await {
                     if let Ok(hardware) = resp.json::<Value>().await {
                         if let Some(map) = detail.as_object_mut() {
                             if let Some(existing) =
@@ -1624,13 +1641,11 @@ impl Balancer {
         // Optional hardware telemetry (vllm engines expose none themselves).
         let mut hardware = None;
         if let Some(url) = backend.hw_url.as_deref() {
-            if let Ok(resp) = self
-                .client
-                .get(url)
-                .timeout(Duration::from_millis(1500))
-                .send()
-                .await
-            {
+            let mut request = self.client.get(url).timeout(Duration::from_millis(1500));
+            if let Some(token) = backend.telemetry_token.as_deref() {
+                request = request.bearer_auth(token);
+            }
+            if let Ok(resp) = request.send().await {
                 hardware = resp.json::<Value>().await.ok();
             }
         }
@@ -1639,13 +1654,11 @@ impl Balancer {
         // their OpenAI API.
         let mut engine_requests = None;
         if let Some(url) = backend.requests_url.as_deref() {
-            if let Ok(resp) = self
-                .client
-                .get(url)
-                .timeout(Duration::from_millis(1500))
-                .send()
-                .await
-            {
+            let mut request = self.client.get(url).timeout(Duration::from_millis(800));
+            if let Some(token) = backend.telemetry_token.as_deref() {
+                request = request.bearer_auth(token);
+            }
+            if let Ok(resp) = request.send().await {
                 if let Ok(Value::Array(items)) = resp.json::<Value>().await {
                     engine_requests = Some(items.into_iter().take(100).collect());
                 }
@@ -2590,6 +2603,13 @@ fn redact_config(value: &mut Value) {
                 {
                     map.insert("api_key".to_string(), json!("***"));
                 }
+                if map
+                    .get("telemetry_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.is_empty() && !token.contains("${"))
+                {
+                    map.insert("telemetry_token".to_string(), json!("***"));
+                }
             }
         }
     }
@@ -2635,6 +2655,20 @@ fn restore_secrets(incoming: &mut Value, current: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    let current_telemetry: HashMap<String, String> = cur
+        .get("backends")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|b| {
+                    Some((
+                        b.get("name")?.as_str()?.to_string(),
+                        b.get("telemetry_token")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(backends) = inc.get_mut("backends").and_then(Value::as_array_mut) {
         for backend in backends {
             let Some(map) = backend.as_object_mut() else {
@@ -2656,6 +2690,20 @@ fn restore_secrets(incoming: &mut Value, current: &Value) {
                 },
                 Some("") => {
                     map.remove("api_key");
+                }
+                _ => {}
+            }
+            match map.get("telemetry_token").and_then(Value::as_str) {
+                Some("***") => match current_telemetry.get(&name) {
+                    Some(token) => {
+                        map.insert("telemetry_token".to_string(), json!(token));
+                    }
+                    None => {
+                        map.remove("telemetry_token");
+                    }
+                },
+                Some("") => {
+                    map.remove("telemetry_token");
                 }
                 _ => {}
             }
@@ -2869,6 +2917,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "slots": b.default_slots,
             "label": b.label,
             "api_key_set": b.api_key.is_some(),
+            "telemetry_token_set": b.telemetry_token.is_some(),
             "max_context_override": b.max_context_override,
             "hw_url": b.hw_url,
             "requests_url": b.requests_url,
@@ -3930,6 +3979,27 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         )
             .into_response();
     }
+    if balancer.shutting_down() {
+        push_recent(
+            &balancer.recent,
+            "shutdown",
+            &path,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            started.elapsed().as_millis() as u64,
+            None,
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            axum::Json(json!({
+                "error": {
+                    "type": "balancer_draining",
+                    "message": "the balancer is shutting down; retry the request"
+                }
+            })),
+        )
+            .into_response();
+    }
     let est_tokens = est_prompt_tokens(&body);
     if balancer.no_backend_fits(est_tokens).await {
         push_recent(
@@ -4485,6 +4555,16 @@ async fn main() -> anyhow::Result<()> {
                 backend.name
             );
         }
+        if backend
+            .telemetry_token
+            .as_deref()
+            .is_some_and(|token| token.contains("${"))
+        {
+            eprintln!(
+                "[balancer] WARNING: telemetry_token for {} still has an unresolved env placeholder",
+                backend.name
+            );
+        }
     }
     balancer.spawn_pollers();
 
@@ -4559,12 +4639,14 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
         _ = terminate => {},
     }
     println!("[balancer] shutdown signal: draining in-flight requests");
-    // Keep serving (this future stays unresolved, so axum keeps accepting)
-    // until nothing is in flight, then let the process exit on its own. The
-    // cap is a hard stop: resolving the future earlier would close the
-    // listener while requests are still streaming, and under load that leaves
-    // the port dark for minutes — the router turns it into ECONNREFUSED for
-    // every agent. systemd's TimeoutStopSec must stay above the cap.
+    // Stop admitting new work immediately. Existing streams finish; queued
+    // requests stop waiting and return instead of occupying the drain window.
+    balancer.shutting_down.store(true, Ordering::Release);
+    // Wait for the requests that are already in flight. New requests receive
+    // 503 balancer_draining while this future remains unresolved. At the cap
+    // we resolve and let axum's graceful shutdown take over; systemd's
+    // TimeoutStopSec is the final backstop — do not hard-exit here, because
+    // that cuts live streams while the operator asked for a drain.
     let cap = Duration::from_secs_f64(balancer.cfg.shutdown_drain_s.max(0.0));
     let started = Instant::now();
     loop {
@@ -4578,9 +4660,9 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
         }
         if started.elapsed() >= cap {
             println!(
-                "[balancer] drain window elapsed ({left} request(s) still in flight): exiting"
+                "[balancer] drain window elapsed ({left} request(s) still in flight): handing off to systemd"
             );
-            std::process::exit(0);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -4691,6 +4773,17 @@ mod tests {
             .expect("queued request must wake on release")
             .unwrap();
         assert_eq!(picked, Some("only".into()));
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_new_admissions() {
+        let balancer = test_balancer();
+        set(&balancer, "atlant", 3, 0).await;
+        set(&balancer, "zeus", 4, 0).await;
+        balancer.shutting_down.store(true, Ordering::Release);
+        assert!(balancer.try_reserve(None, 0, None).await.is_none());
+        balancer.shutting_down.store(false, Ordering::Release);
+        assert!(balancer.try_reserve(None, 0, None).await.is_some());
     }
 
     #[tokio::test]

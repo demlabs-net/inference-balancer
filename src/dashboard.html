@@ -823,10 +823,10 @@ function updateLive(entries, engineModel) {
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td>${esc(where)}${stale ? " · stale" : ""}${synthetic ? " · agg" : ""}</td>
       <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" || r.state === "decoding" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
-      <td title="${r.prompt_tokens == null ? "per-slot prompt unavailable; exact completed value is in Requests" : "prompt tokens for this live slot"}">${r.prompt_tokens ?? "—"}</td>
-      <td title="${r.generated == null ? "per-slot output count unavailable; exact completed value is in Requests" : "generated tokens for this live slot"}">${r.generated ?? "—"}</td>
-      <td title="${r.approx ? "engine exposes only an aggregate TPS; this is that rate split across active slots" : "per-request decode rate"}">${r.tok_s == null ? "—" : (r.approx ? "~" : "") + fmt(r.tok_s, 1)}</td>
-      <td title="${r.elapsed_s == null ? "per-slot elapsed unavailable; exact duration is in Requests after completion" : "request elapsed time"}">${r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s"}</td>
+      <td title="${r.prompt_tokens == null ? "per-slot prompt unavailable; exact completed value is in Requests" : "prompt tokens for this live slot"}">${esc(r.prompt_tokens ?? "—")}</td>
+      <td title="${r.generated == null ? "per-slot output count unavailable; exact completed value is in Requests" : "generated tokens for this live slot"}">${esc(r.generated ?? "—")}</td>
+      <td title="${r.approx ? "engine exposes only an aggregate TPS; this is that rate split across active slots" : "per-request decode rate"}">${esc(r.tok_s == null ? "—" : (r.approx ? "~" : "") + fmt(r.tok_s, 1))}</td>
+      <td title="${r.elapsed_s == null ? "per-slot elapsed unavailable; exact duration is in Requests after completion" : "request elapsed time"}">${esc(r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s")}</td>
     </tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">${missing ? "per-request data unavailable (old Strata server)" : "no live requests"}</td></tr>`;
   $("#liveNote").style.display = rows.some((row) => row.r.approx) ? "" : "none";
@@ -886,10 +886,10 @@ function updateLogs(data, engineModel) {
     return `<tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
       <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
-      <td title="${r.prompt_estimated ? "estimated from the request body; the engine did not return usage" : usageTitle}">${r.prompt_tokens == null ? "—" : (r.prompt_estimated ? "~" : "") + r.prompt_tokens}</td>
-      <td title="${usageTitle}">${r.output_tokens == null ? "—" : mark + r.output_tokens}</td>
-      <td title="${tpsTitle}">${r.decode_tok_s == null ? "—" : mark + fmt(r.decode_tok_s, 1)}</td>
-      <td title="${hitTitle}">${pct(r.hit_rate)}</td>
+      <td title="${r.prompt_estimated ? "estimated from the request body; the engine did not return usage" : usageTitle}">${esc(r.prompt_tokens == null ? "—" : (r.prompt_estimated ? "~" : "") + r.prompt_tokens)}</td>
+      <td title="${usageTitle}">${esc(r.output_tokens == null ? "—" : mark + r.output_tokens)}</td>
+      <td title="${tpsTitle}">${esc(r.decode_tok_s == null ? "—" : mark + fmt(r.decode_tok_s, 1))}</td>
+      <td title="${hitTitle}">${esc(pct(r.hit_rate))}</td>
       <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`;
   }).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
@@ -964,10 +964,10 @@ function updateSlotModal(data) {
     `<div class="m"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
   $("#slotHistory").innerHTML = history.slice().reverse().map((r) => `
     <tr><td>${new Date((r.at || 0) * 1000).toLocaleTimeString()}</td>
-      <td>${r.prompt_tokens ?? "—"}</td><td>${r.generated ?? "—"}</td>
-      <td>${fmt(r.tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
+      <td>${esc(r.prompt_tokens ?? "—")}</td><td>${esc(r.generated ?? "—")}</td>
+      <td>${esc(fmt(r.tok_s, 1))}</td><td>${esc(pct(r.hit_rate))}</td>
       <td class="finish ${esc(r.finish || "")}">${esc(r.finish || "—")}</td>
-      <td>${r.kv_tokens ?? "—"}</td><td>${r.held_tokens ?? "—"}</td></tr>`).join("")
+      <td>${esc(r.kv_tokens ?? "—")}</td><td>${esc(r.held_tokens ?? "—")}</td></tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">no completed requests logged yet</td></tr>`;
   const serverKv = (live.slot_kv_history || {})[String(slot)] || [];
   const points = serverKv.map((p) => ({ at: p.at, v: p.kv || 0 }));

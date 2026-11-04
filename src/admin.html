@@ -143,6 +143,8 @@
           <input id="fHw" placeholder="http://host:8097/hw"></div>
         <div class="field"><label>Request telemetry URL <span class="hint" data-tip="Optional JSON array of completed requests from an engine-log sidecar. Fills per-request cached tokens, TTFT, decode rate and finish reason.">?</span></label>
           <input id="fRequests" placeholder="http://host:8097/requests"></div>
+        <div class="field"><label>Telemetry token <span class="hint" data-tip="Optional bearer token for hw_url/requests_url. ${ENV_NAME} is resolved from /etc/inference-balancer.env; keep the secret out of config.json.">?</span></label>
+          <input id="fTelemetryToken" type="password" placeholder="*** = keep current, empty = remove"></div>
         <div class="field"><label>Memory model <span class="hint" data-tip="Auto uses telemetry (VRAM and RAM sharing one pool = unified). Force unified for GB10/Apple/Strix Halo if telemetry is partial; force discrete to always show RAM and VRAM separately.">?</span></label>
           <select id="fUnified">
             <option value="">auto-detect</option>
@@ -374,6 +376,7 @@ function openEditor(index) {
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
   $("#fRequests").value = b.requests_url || "";
+  $("#fTelemetryToken").value = b.telemetry_token || "";
   $("#fUnified").value = b.unified_memory === true ? "true" : b.unified_memory === false ? "false" : "";
   $("#fKey").value = b.api_key || "";
   updateEndpointHint();
@@ -405,6 +408,7 @@ function collectNode() {
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
     hw_url: $("#fHw").value.trim() || undefined,
     requests_url: $("#fRequests").value.trim() || undefined,
+    telemetry_token: $("#fTelemetryToken").value || undefined,
     unified_memory: $("#fUnified").value === "" ? undefined : $("#fUnified").value === "true",
     api_key: $("#fKey").value || undefined,
   };
