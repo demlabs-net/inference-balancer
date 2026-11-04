@@ -1,0 +1,43 @@
+{
+  "tag": "inferd-27b-ch1024",
+  "model": "local/Qwen3.8-27B-Q4_K_M:Q4_K_M",
+  "requested_tokens": 4800,
+  "fresh": {
+    "n": 2,
+    "ttft_s_median": 8.873,
+    "ttft_s_min": 8.829,
+    "ttft_s_max": 8.917
+  },
+  "same_cold": {
+    "first_byte_s": 8.53378963470459,
+    "ttft_s": 8.533818006515503,
+    "total_s": 8.53391718864441,
+    "prompt_tokens": null,
+    "kind": "same_cold"
+  },
+  "same_warm": {
+    "first_byte_s": 8.489579677581787,
+    "ttft_s": 8.48960256576538,
+    "total_s": 8.489689350128174,
+    "prompt_tokens": null,
+    "kind": "same_warm"
+  },
+  "rows": [
+    {
+      "first_byte_s": 8.829328536987305,
+      "ttft_s": 8.829383850097656,
+      "total_s": 8.829524993896484,
+      "prompt_tokens": null,
+      "kind": "fresh",
+      "i": 0
+    },
+    {
+      "first_byte_s": 8.916969060897827,
+      "ttft_s": 8.917001247406006,
+      "total_s": 8.917099475860596,
+      "prompt_tokens": null,
+      "kind": "fresh",
+      "i": 1
+    }
+  ]
+}
