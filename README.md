@@ -14,6 +14,12 @@ extra requests in the proxy instead of inside the engine. It also routes by
 model and by context window: a 512K dialogue never lands on a 131K backend, and
 a model request never lands on an engine that does not serve it.
 
+If every backend serving the requested model is **up but full**, the request
+parks in the proxy queue and is woken when a slot is released; it is not
+answered with an immediate 429/503. Only after `queue_timeout_s` (1800 s in the
+production config) does it receive `504 queue_timeout` with `Retry-After`. A
+free slot on an engine that serves a different model does not satisfy it.
+
 ## Features
 
 | Area | What it does |
@@ -35,6 +41,16 @@ The unit runs as the `inference` user with `Restart=always`; applying config
 from the admin writes the file and exits, and systemd brings the process back
 in a few seconds.
 
+Stopping is graceful for streaming clients. On SIGTERM the balancer keeps
+accepting and serving requests, waits until every request that was already in
+flight has completed (`shutdown_drain_s`, default 300 s), then resolves its
+graceful shutdown and lets axum finish the requests that arrived meanwhile. A
+restart therefore does not cut SSE streams and does not take the port dark —
+only the handover is delayed, and `TimeoutStopSec` in the unit must stay above
+`shutdown_drain_s` plus the longest response. Before this, a stop hard-exited
+after 25 s, which surfaced in agents as `upstream connection lost` and made
+them re-run whole turns.
+
 ## Dashboard and admin
 
 - `http://<host>:20129/dashboard` — live view: TPS per model, node cards, slot
@@ -55,7 +71,7 @@ Changing the password or restarting the balancer ends all sessions. If
   "name": "spark",
   "kind": "vllm",
   "base_url": "http://10.0.0.5:8000",
-  "default_slots": 8,
+  "default_slots": 4,
   "label": "qwen3.8-27b",
   "max_context": 0,
   "priority": 0,

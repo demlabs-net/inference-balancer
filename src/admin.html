@@ -141,7 +141,13 @@
           <input id="fMaxCtx" type="number" min="0" value="0"></div>
         <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
           <input id="fHw" placeholder="http://host:8097/hw"></div>
-        <div class="field"><label>API key <span class="hint" data-tip="Optional bearer token sent to this node on every probe and proxied request. Clients of the balancer keep their own key.">?</span></label>
+        <div class="field"><label>Memory model <span class="hint" data-tip="Auto uses telemetry (VRAM and RAM sharing one pool = unified). Force unified for GB10/Apple/Strix Halo if telemetry is partial; force discrete to always show RAM and VRAM separately.">?</span></label>
+          <select id="fUnified">
+            <option value="">auto-detect</option>
+            <option value="true">unified (CPU+GPU shared)</option>
+            <option value="false">discrete (separate VRAM)</option>
+          </select></div>
+        <div class="field"><label>API key <span class="hint" data-tip="Optional bearer token sent to this node on every probe and proxied request. A value like ${ENV_NAME} is resolved from the balancer's environment (/etc/inference-balancer.env), so the config file keeps no secret.">?</span></label>
           <input id="fKey" type="password" placeholder="*** = keep current, empty = remove"></div>
       </div>
       <div class="row" style="margin-top:8px">
@@ -316,7 +322,7 @@ function renderNodes() {
     const models = (rt.models || []).slice(0, 3).join(", ");
     return `<tr>
       <td><b>${esc(b.name)}</b>${b.label ? ` <span class="muted">${esc(b.label)}</span>` : ""}</td>
-      <td>${esc(b.kind || "")}${nodeType(b.kind).protocol !== b.kind ? `<span class="muted"> · ${esc(nodeType(b.kind).protocol)}</span>` : ""}</td>
+      <td>${esc(b.kind || "")}${nodeType(b.kind).protocol !== b.kind ? `<span class="muted"> · ${esc(nodeType(b.kind).protocol)}</span>` : ""}${b.unified_memory === true ? `<span class="muted"> · unified</span>` : b.unified_memory === false ? `<span class="muted"> · discrete</span>` : ""}</td>
       <td>${b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "IPC" : "network"}</td>
       <td class="mono">${esc(b.base_url || "")}</td>
       <td class="mono">${slotsOf(b)}</td>
@@ -345,6 +351,10 @@ function fillKindSelect(selected) {
   const sel = $("#fKind");
   sel.innerHTML = nodeTypes.map((t) => `<option value="${esc(t.id)}">${esc(t.title)}</option>`).join("");
   sel.value = selected || (nodeTypes[0] && nodeTypes[0].id) || "strata";
+  sel.onchange = () => {
+    const t = nodeTypes.find((x) => x.id === sel.value);
+    if (t && t.unified && !$("#fUnified").value) $("#fUnified").value = "true";
+  };
 }
 
 function openEditor(index) {
@@ -361,6 +371,7 @@ function openEditor(index) {
   $("#fLabel").value = b.label || "";
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
+  $("#fUnified").value = b.unified_memory === true ? "true" : b.unified_memory === false ? "false" : "";
   $("#fKey").value = b.api_key || "";
   updateEndpointHint();
   $("#editorErr").style.display = "none";
@@ -390,6 +401,7 @@ function collectNode() {
     label: $("#fLabel").value.trim() || undefined,
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
     hw_url: $("#fHw").value.trim() || undefined,
+    unified_memory: $("#fUnified").value === "" ? undefined : $("#fUnified").value === "true",
     api_key: $("#fKey").value || undefined,
   };
   Object.keys(node).forEach((k) => { if (node[k] === undefined) delete node[k]; });

@@ -1,0 +1,24 @@
+[
+ {
+  "tag": "zeus-infernix-fullvram-long",
+  "tokens": 140000,
+  "clients": 1,
+  "prompt_tokens": 245332,
+  "decode_med": 117.7,
+  "ttft_med": 36.07,
+  "aggregate_med": 3.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     117.7
+    ],
+    "ttft": [
+     36.07
+    ],
+    "aggregate": 3.4,
+    "prompt_tokens": 245332
+   }
+  ]
+ }
+]

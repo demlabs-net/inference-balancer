@@ -1,0 +1,46 @@
+[
+ {
+  "tag": "zeus-infernix-long",
+  "tokens": 70000,
+  "clients": 1,
+  "prompt_tokens": 122766,
+  "decode_med": 107.5,
+  "ttft_med": 17.79,
+  "aggregate_med": 6.7,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     107.5
+    ],
+    "ttft": [
+     17.79
+    ],
+    "aggregate": 6.7,
+    "prompt_tokens": 122766
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-long",
+  "tokens": 140000,
+  "clients": 1,
+  "prompt_tokens": 244776,
+  "decode_med": 101.5,
+  "ttft_med": 37.71,
+  "aggregate_med": 3.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     101.5
+    ],
+    "ttft": [
+     37.71
+    ],
+    "aggregate": 3.3,
+    "prompt_tokens": 244776
+   }
+  ]
+ }
+]

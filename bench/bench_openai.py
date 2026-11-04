@@ -52,7 +52,7 @@ def make_prompt(tokens: int, seed: int) -> str:
             + "\n\nПеречисли одним предложением, о чём эти заметки.")
 
 
-def one(base: str, model: str, tokens: int, seed: int, max_tokens: int) -> dict:
+def one(base: str, model: str, tokens: int, seed: int, max_tokens: int, api_key: str = "") -> dict:
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": make_prompt(tokens, seed)}],
@@ -61,8 +61,10 @@ def one(base: str, model: str, tokens: int, seed: int, max_tokens: int) -> dict:
         "stream": True,
         "stream_options": {"include_usage": True},
     }).encode()
-    req = urllib.request.Request(base + "/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(base + "/v1/chat/completions", data=body, headers=headers)
     t0 = time.time()
     first = None
     chunks = 0
@@ -99,14 +101,14 @@ def one(base: str, model: str, tokens: int, seed: int, max_tokens: int) -> dict:
 
 
 def run(base: str, model: str, tokens: int, clients: int, max_tokens: int,
-        rounds: int, tag: str) -> dict:
+        rounds: int, tag: str, api_key: str = "") -> dict:
     rows = []
     for rnd in range(rounds):
         results = [None] * clients
 
         def worker(idx: int) -> None:
             seed = hash((tag, tokens, clients, rnd, idx)) & 0xffff
-            results[idx] = one(base, model, tokens, seed, max_tokens)
+            results[idx] = one(base, model, tokens, seed, max_tokens, api_key)
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(clients)]
         t0 = time.time()
@@ -143,6 +145,8 @@ def main() -> None:
     ap.add_argument("--cells", default=os.environ.get("BENCH_CELLS", "2700,11000,22000"),
                     help="prompt sizes in 'words' (roughly tokens)")
     ap.add_argument("--clients", default=os.environ.get("BENCH_CLIENTS", "1,4"))
+    ap.add_argument("--api-key", default=os.environ.get("BENCH_API_KEY", ""),
+                    help="Bearer token when the endpoint requires one (or BENCH_API_KEY)")
     ap.add_argument("--max-tokens", type=int, default=int(os.environ.get("BENCH_MAX_TOKENS", "256")))
     ap.add_argument("--rounds", type=int, default=int(os.environ.get("BENCH_ROUNDS", "2")))
     ap.add_argument("--tag", required=True, help="label stored in the result file")
@@ -154,7 +158,8 @@ def main() -> None:
     results = []
     for tokens in [int(x) for x in args.cells.split(",")]:
         for clients in [int(x) for x in args.clients.split(",")]:
-            res = run(args.base, args.model, tokens, clients, args.max_tokens, args.rounds, args.tag)
+            res = run(args.base, args.model, tokens, clients, args.max_tokens, args.rounds,
+                      args.tag, args.api_key)
             results.append(res)
             print(json.dumps({k: res[k] for k in ("tag", "tokens", "clients", "prompt_tokens",
                                                  "decode_med", "ttft_med", "aggregate_med")}),

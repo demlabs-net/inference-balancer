@@ -36,12 +36,19 @@
   .ctl.active{color:var(--amber);border-color:rgba(255,200,87,.5)}
   #err{display:none;margin:6px 16px 0;padding:6px 10px;border:1px solid rgba(255,91,110,.4);
     background:rgba(255,91,110,.08);border-radius:8px;color:#ffb3bd;font-size:11px}
-  .wrap{height:calc(100vh - 42px);display:grid;grid-template-rows:auto minmax(0,auto) auto minmax(0,1fr);
+  .wrap{height:calc(100vh - 42px);display:grid;grid-template-rows:auto minmax(0,auto) auto auto minmax(0,1fr);
     gap:8px;padding:8px 16px 10px;overflow:hidden}
   .charts3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-height:0}
-  .chartp{display:flex;flex-direction:column;min-height:0;padding:6px 9px}
+  .chartp{display:flex;flex-direction:column;min-height:0;padding:6px 9px;position:relative;overflow:hidden}
+  .chartp::after{content:"";position:absolute;top:0;bottom:0;left:0;width:100%;pointer-events:none;
+    background:linear-gradient(90deg,transparent 0%,rgba(56,217,245,.035) 46%,rgba(56,217,245,.14) 50%,rgba(56,217,245,.035) 54%,transparent 100%);
+    transform:translateX(-100%);animation:sweep 6s linear infinite;opacity:.35;will-change:transform}
+  .card{transition:border-color .3s ease,box-shadow .3s ease}
+  .card:hover{border-color:rgba(56,217,245,.32);box-shadow:0 0 18px rgba(56,217,245,.07)}
   .chartp .k{font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:2px}
-  .chartp canvas{width:100%;height:72px;display:block}
+  .chartp canvas{width:100%;height:60px;display:block}
+  .charts4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;min-height:0}
+  .charts4 .chartp canvas{height:52px}
   .panel{background:linear-gradient(170deg,rgba(18,26,40,.9),rgba(11,16,26,.9));
     border:1px solid var(--line);border-radius:12px;padding:8px 10px;overflow:hidden;min-height:0}
   .panel h2{margin:0 0 5px;font-size:9px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase}
@@ -51,7 +58,11 @@
   td{padding:3px 6px;border-bottom:1px solid rgba(30,42,61,.5);white-space:nowrap;
     font-variant-numeric:tabular-nums;vertical-align:middle}
   tr:last-child td{border-bottom:none}
+  #tab-requests th+th,#tab-requests td+td{border-left:1px solid rgba(30,42,61,.55)}
   .modeltable td.big{font-size:16px;font-weight:700;color:var(--cyan)}
+  .modeltable .tpsstats{color:var(--muted);font-size:8px;letter-spacing:.02em;margin-top:1px;white-space:nowrap}
+  .modeltable .sumbadge{font-size:10px;border:1px solid rgba(56,217,245,.45);border-radius:5px;
+    padding:0 3px;color:var(--cyan);margin-right:3px;vertical-align:1px}
   .modeltable td .kind{font-size:8px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);
     border:1px solid var(--line);border-radius:999px;padding:1px 6px;margin-left:6px}
   .modeltable td small{color:var(--muted);font-size:9px}
@@ -67,7 +78,19 @@
   .badge.decoding{color:var(--green);border-color:rgba(62,224,143,.45)}
   .badge.reading{color:var(--blue);border-color:rgba(74,168,255,.45)}
   .badge.down{color:var(--red);border-color:rgba(255,91,110,.45)}
+  .badge.disabled{color:var(--muted);border-color:var(--line);opacity:.85}
   .badge.cooldown,.badge.kvfull{color:var(--amber);border-color:rgba(255,200,87,.45)}
+  .card.disabled{opacity:.55;filter:saturate(.55)}
+  .gauges{display:flex;gap:6px;align-items:flex-end;margin:4px 0 2px;flex-wrap:nowrap;overflow:hidden}
+  .gauge{display:flex;flex-direction:column;align-items:center;width:48px;min-width:48px}
+  .gauge svg{width:44px;height:44px;display:block;transform:rotate(-90deg);overflow:visible}
+  .gauge .track{fill:none;stroke:#1b2638;stroke-width:5}
+  .gauge .arc{fill:none;stroke-width:5;stroke-linecap:round;stroke-dasharray:100;
+    transition:stroke-dashoffset .65s cubic-bezier(.22,.9,.3,1),stroke .35s ease,filter .35s ease}
+  .gauge.hot .arc{filter:drop-shadow(0 0 5px rgba(255,91,110,.8))}
+  .gauge .glabel{font-size:8px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase;
+    font-variant-numeric:tabular-nums;white-space:nowrap;margin-top:1px}
+  .gauge .glabel b{color:var(--text);font-weight:600}
   .slotchips{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0 6px;min-height:20px}
   .slotchip{font-size:10px;padding:1px 6px;border:1px solid var(--line);border-radius:6px;
     background:#0a101a;color:var(--muted);cursor:pointer;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -125,6 +148,14 @@
   .slot-chart canvas{width:100%;height:90px;display:block}
   .notice{color:var(--muted);font-size:11px;padding:10px 2px}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+  @keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+  @media (max-width:1900px){
+    #tab-requests table,#liveTable{min-width:0;font-size:9px}
+    #tab-requests th,#tab-requests td,#liveTable th,#liveTable td{padding:1px 3px}
+  }
+  @media (max-width:1350px){
+    #tab-requests table,#liveTable{font-size:8px}
+  }
   @media (max-width:1200px){.bottom{grid-template-columns:220px 1fr} .bottom .logpanel{grid-column:1/-1}}
   @media (max-width:900px){.engines{grid-template-columns:1fr 1fr} .bottom{grid-template-columns:1fr}}
 </style>
@@ -136,9 +167,9 @@
   <div class="spacer"></div>
   <div class="chip" title="requests parked in the balancer's own queue (hard gate)">queue <b id="proxyQueue">—</b></div>
   <div class="chip" title="slots in use / slots the gate admits, over all models">slots <b id="clusterSlots">—</b></div>
-  <div class="chip" title="completed requests since the engines started (all models)">done <b id="requests">—</b></div>
-  <div class="chip">sticky <b id="sticky">—</b></div>
-  <div class="chip">up <b id="uptime">—</b></div>
+  <div class="chip" title="completed requests since the engines started (all models; includes history from disabled nodes)">done <b id="requests">—</b></div>
+  <div class="chip" title="conversations pinned to a backend so its prompt/prefix cache is reused">sticky <b id="sticky">—</b></div>
+  <div class="chip" title="balancer process uptime">uptime <b id="uptime">—</b></div>
   <div class="chip">updated <b id="updated">—</b></div>
   <button id="pause" class="ctl" title="freeze live updates">pause</button>
   <a class="chip" href="/admin" title="manage nodes, routing and settings">admin</a>
@@ -149,8 +180,8 @@
   <section class="panel">
     <h2>Models — TPS per model, never summed across models</h2>
     <table class="modeltable">
-      <thead><tr><th>model</th><th>engines</th><th>TPS · 2s</th><th>prefill</th><th>slots</th>
-        <th>engine queue</th><th>hit</th><th>KV pool</th><th>done</th><th>TPS history</th></tr></thead>
+      <thead><tr><th>model</th><th>engines</th><th title="per-model TPS from the latest poll; Σ marks a value summed from several engines of the same model">TPS</th><th>prefill</th><th>slots</th>
+        <th title="engine-side queue; +over is actual over-capacity, ·solo is Strata's solo path (within capacity)">engine queue / solo</th><th>hit</th><th>KV pool</th><th title="completed requests; includes history from disabled nodes in this model group">done</th><th>TPS history</th></tr></thead>
       <tbody id="modelRows"></tbody>
     </table>
   </section>
@@ -158,26 +189,34 @@
   <section class="engines" id="engines"></section>
 
   <section class="charts3">
-    <div class="panel chartp"><div class="k">TPS by model · 2 s</div><canvas id="chartTps"></canvas></div>
-    <div class="panel chartp"><div class="k">Queue depth</div><canvas id="chartQueue"></canvas></div>
+    <div class="panel chartp"><div class="k">TPS by model</div><canvas id="chartTps"></canvas></div>
+    <div class="panel chartp" title="balancer = requests parked in the hard-gate queue; engine = engine-side waiting plus over-capacity"><div class="k">Queue depth</div><canvas id="chartQueue"></canvas></div>
     <div class="panel chartp"><div class="k">Busy slots by model</div><canvas id="chartBusy"></canvas></div>
+  </section>
+
+  <section class="charts4">
+    <div class="panel chartp"><div class="k">Temperature °C · per node</div><canvas id="chartTemp"></canvas></div>
+    <div class="panel chartp"><div class="k">CPU load % · per node</div><canvas id="chartCpu"></canvas></div>
+    <div class="panel chartp"><div class="k">GPU load % · per node</div><canvas id="chartGpu"></canvas></div>
+    <div class="panel chartp"><div class="k">Memory % · VRAM or unified</div><canvas id="chartMem"></canvas></div>
   </section>
 
   <section class="bottom">
     <div class="panel">
       <h2>Queues</h2>
       <div class="queues">
-        <div class="qrow"><span>Proxy (hard gate)</span><b id="qProxy">0</b></div>
-        <div class="qrow"><span>Engine admission</span><b id="qAdmissionCount">0</b></div>
-        <div class="qrow"><span>Engine slot wait</span><b id="qSlotCount">0</b></div>
-        <div class="qrow"><span>Outside slots</span><b id="qSoloCount">0</b></div>
+        <div class="qrow" title="requests parked in the balancer's own hard-gate queue, not yet sent to an engine"><span>Balancer (hard gate)</span><b id="qProxy">0</b></div>
+        <div class="qrow" title="requests the engine has accepted but not admitted to a slot yet"><span>Engine admission</span><b id="qAdmissionCount">0</b></div>
+        <div class="qrow" title="requests waiting for an engine slot after admission"><span>Engine slot wait</span><b id="qSlotCount">0</b></div>
+        <div class="qrow" title="actual over-capacity: engine runs more requests than its configured slots"><span>Engine over slots</span><b id="qSoloCount">0</b></div>
+        <div class="qrow" title="Strata solo path: one request alone runs outside the batch slots, within capacity; not a queue"><span>Solo path</span><b id="qSoloPath">0</b></div>
       </div>
       <div class="qlist" id="qAdmission"></div>
     </div>
 
     <div class="panel">
       <h2>Live requests <span id="liveCount" style="color:var(--text)"></span></h2>
-      <div class="log"><table>
+      <div class="log"><table id="liveTable">
         <thead><tr><th>model</th><th>engine</th><th>where</th><th>state</th><th>prompt</th><th>gen</th><th>tok/s</th><th>elapsed</th></tr></thead>
         <tbody id="livereqs"></tbody>
       </table></div>
@@ -225,7 +264,31 @@
 "use strict";
 const $ = (s) => document.querySelector(s);
 const modelHist = {};
+const historyStorageKey = "inference-model-history-v1";
+try {
+  const saved = JSON.parse(localStorage.getItem(historyStorageKey) || "null");
+  if (saved && typeof saved.at === "number") {
+    // The page samples once a second; restore only the part of the 2 min
+    // window that is still fresh enough after this reload.
+    const keep = Math.max(0, 120 - Math.round(Math.max(0, Date.now() / 1000 - saved.at)));
+    if (keep > 0 && saved.hist && typeof saved.hist === "object") {
+      for (const [label, values] of Object.entries(saved.hist)) {
+        if (Array.isArray(values)) modelHist[label] = values.slice(-keep);
+      }
+    }
+  }
+} catch (_) { /* storage disabled or corrupted: start with an empty history */ }
+function saveModelHist() {
+  try {
+    localStorage.setItem(historyStorageKey, JSON.stringify({
+      at: Date.now() / 1000,
+      hist: modelHist,
+    }));
+  } catch (_) { /* storage disabled: keep the in-memory history */ }
+}
 const chartHist = { tps: {}, queue: [], busy: {} };
+const hwHist = {};
+const nodeColors = {};
 const PALETTE = ["#38d9f5", "#8b7bff", "#3ee08f", "#ffc857", "#ff5b6e", "#ff9f43"];
 const prevSlots = {};
 const reqSlots = {};
@@ -234,6 +297,7 @@ let paused = false;
 let fetching = false;
 let lastData = null;
 let openSlot = null;
+let serverStartedAt = null;
 
 const fmt = (n, d = 0) => (typeof n === "number" && isFinite(n) ? n.toFixed(d) : "—");
 const compact = (n) => (typeof n !== "number" ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
@@ -273,6 +337,64 @@ function hwOf(e) {
   if (typeof hw.gpu_mem_total === "number") return [{ index: 0, util: hw.gpu_util, mem_used: hw.gpu_mem_used, mem_total: hw.gpu_mem_total, temp: hw.gpu_temp, power: hw.gpu_power }];
   return [];
 }
+function nodeColor(name) {
+  if (!nodeColors[name]) nodeColors[name] = PALETTE[Object.keys(nodeColors).length % PALETTE.length];
+  return nodeColors[name];
+}
+// One shape for every host: CPU, the memory pool that actually runs out
+// (VRAM on discrete GPUs, the shared pool on GB10/Apple), GPU load and the
+// hottest sensor. `unified` comes from the node config, with a geometric
+// fallback for payloads where VRAM and RAM are the same pool.
+function hwMetrics(e) {
+  const hw = (e.metrics && e.metrics.hardware) || {};
+  const gpus = hwOf(e);
+  const ramTotal = hw.ram_total || 0, ramUsed = hw.ram_used || 0;
+  const vramTotal = gpus.length ? gpus.reduce((a, g) => a + (g.mem_total || 0), 0) : (hw.gpu_mem_total || 0);
+  const vramUsed = gpus.length ? gpus.reduce((a, g) => a + (g.mem_used || 0), 0) : (hw.gpu_mem_used || 0);
+  // Explicit true/false wins; only an absent value falls back to the shape of
+  // the payload (GB10/Apple expose one pool under both names).
+  const unified = e.unified_memory === true
+    || (e.unified_memory !== false && vramTotal > 0 && ramTotal > 0 && Math.abs(vramTotal - ramTotal) < 2e9);
+  const hasCpu = typeof hw.cpu === "number";
+  const hasRam = ramTotal > 0;
+  const hasVram = vramTotal > 0;
+  const hasGpu = gpus.some((g) => typeof g.util === "number") || typeof hw.gpu_util === "number";
+  const hasTemp = gpus.some((g) => typeof g.temp === "number") || typeof hw.gpu_temp === "number";
+  const utils = gpus.map((g) => g.util).filter((v) => typeof v === "number");
+  const gpu = utils.length ? utils.reduce((a, v) => a + v, 0) / utils.length : (hw.gpu_util || 0);
+  const gpuTempValues = gpus.map((g) => g.temp).filter((v) => typeof v === "number");
+  const temp = gpuTempValues.length ? Math.max(...gpuTempValues) : (hw.gpu_temp || 0);
+  const power = gpus.length ? gpus.reduce((a, g) => a + (g.power || 0), 0) : (hw.gpu_power || 0);
+  const ramPct = ramTotal ? ramUsed / ramTotal * 100 : 0;
+  const vramPct = vramTotal ? vramUsed / vramTotal * 100 : 0;
+  return {
+    hw, gpus, cpu: hw.cpu || 0, ramTotal, ramUsed, vramTotal, vramUsed, unified, gpu, temp, power,
+    ramPct, vramPct, memPct: unified ? ramPct : vramPct,
+    hasCpu, hasRam, hasVram, hasGpu, hasTemp,
+    present: hasCpu || hasRam || hasVram || hasGpu || hasTemp,
+    gpuName: (gpus[0] && gpus[0].name) || hw.gpu_name || (unified ? "unified SoC" : "GPU"),
+    gpuCount: gpus.length || (vramTotal ? 1 : 0),
+    pcie: hw.gpu_pcie_width || 0,
+  };
+}
+function gaugeHtml() {
+  const one = (key, label) => `<div class="gauge" data-g="${key}" title="${label}"><svg viewBox="0 0 50 50">` +
+    `<circle class="track" cx="25" cy="25" r="19" pathLength="100"/>` +
+    `<circle class="arc" cx="25" cy="25" r="19" pathLength="100" style="stroke-dashoffset:100"/>` +
+    `</svg><div class="glabel">${label} —</div></div>`;
+  return one("cpu", "cpu") + one("ram", "ram") + one("vram", "vram") + one("gpu", "gpu") + one("temp", "tmp");
+}
+function setGauge(card, key, pct, color, html, hot) {
+  const g = card.querySelector(`[data-g="${key}"]`);
+  if (!g) return;
+  const v = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
+  const arc = g.querySelector(".arc");
+  arc.style.stroke = color;
+  arc.style.strokeDashoffset = String(100 - v);
+  g.querySelector(".glabel").innerHTML = html;
+  g.classList.toggle("hot", !!hot);
+}
+const loadColor = (p, base) => p >= 95 ? "#ff5b6e" : p >= 85 ? "#ffc857" : base;
 function drawSpark(canvas, values, color) {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
@@ -307,6 +429,7 @@ function ensureCard(name, e) {
     </div>
     <div class="slotchips" id="chips-${name}"></div>
     <div class="metricline" id="ml-${name}"></div>
+    <div class="gauges" id="gauges-${name}">${gaugeHtml()}</div>
     <div class="hwline" id="hw-${name}"></div>
     <div class="errline" id="err-${name}"></div>`;
   $("#engines").append(el);
@@ -320,12 +443,19 @@ function updateCard(name, e, hb, nowSec) {
   const live = m.live || {};
   const state = live.state || "idle";
   const up = e.up !== false;
+  const enabled = e.enabled !== false;
   const kind = e.kind || hb.kind || "strata";
   const tps = engineTps(e);
   const hitStat = engineHit(e);
   const hit = hitStat.value;
   const pcie = enginePcie(e);
-  const prefill = live.prefill_tok_s_mean || (m.hardware && m.hardware.prefill_tok_s_mean) || 0;
+  const activeNow = state === "generating" || state === "reading"
+    || (typeof live.running === "number" && live.running > 0)
+    || (typeof live.waiting === "number" && live.waiting > 0)
+    || (typeof live.outside_slots === "number" && live.outside_slots > 0);
+  const prefill = activeNow
+    ? (live.prefill_tok_s_mean || (m.hardware && m.hardware.prefill_tok_s_mean) || 0)
+    : 0;
   const capacity = hb.gate_slots ?? hb.requested ?? live.parallel ?? 0;
   // Strata exposes live.slots only when the engine runs with --batch > 1.
   // With one slot the whole engine state is the single request: synthesize
@@ -350,20 +480,24 @@ function updateCard(name, e, hb, nowSec) {
   const busy = Math.min(capacity, Math.max(engineBusy, inflight));
   const outside = live.outside_slots ?? hb.outside_slots ?? 0;
   const waiting = live.waiting ?? hb.waiting ?? 0;
+  const running = typeof live.running === "number" ? live.running : (typeof hb.serving === "number" ? hb.serving : 0);
+  const over = Math.max(0, running - capacity);
+  const solo = Math.max(0, outside - over - waiting);
   const served = (m.totals && m.totals.requests) || 0;
   const kv = m.vllm && m.vllm.kv_cache_usage;
 
   cards[name].classList.toggle("down", !up);
+  cards[name].classList.toggle("disabled", !enabled);
   const cooling = up && hb.usable === false;
   const kvFull = up && hb.kv_full === true;
   const drained = up && hb.draining === true;
   const badge = $("#state-" + name);
-  badge.textContent = !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
-  badge.className = "badge " + (!up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
+  badge.textContent = !enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
+  badge.className = "badge " + (!enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
   $("#sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;
-  $("#err-" + name).textContent = up ? "" : (e.error || hb.error || "backend unreachable");
+  $("#err-" + name).textContent = up || !enabled ? "" : (e.error || hb.error || "backend unreachable");
 
   // Slots as compact chips: one line for 8 vLLM slots instead of eight cards.
   const reqs = Array.isArray(live.requests) ? live.requests.slice() : [];
@@ -395,35 +529,110 @@ function updateCard(name, e, hb, nowSec) {
     if (ss === "decoding" && curTps == null && typeof s.tok_s === "number") curTps = s.tok_s;
     if (ss === "decoding" && curTps == null) ratesKnown = false;
     if (curTps != null) slotNow += curTps;
-    const shown = ss === "idle" ? "free" : (curTps != null ? fmt(curTps, 1) : ss);
-    chips.push(`<span class="slotchip ${ss}" data-engine="${esc(name)}" data-slot="${i}" title="slot ${i}: ${esc(ss)}">S${i} ${shown}</span>`);
+    const shown = ss === "idle" ? "free" : (curTps != null ? (s.approximate ? "~" : "") + fmt(curTps, 1) : ss);
+    chips.push(`<span class="slotchip ${ss}" data-engine="${esc(name)}" data-slot="${i}" title="slot ${i}: ${esc(ss)} — ${s.approximate ? "engine TPS split across active slots (engine has no per-slot rate)" : "per-request instantaneous tok/s"}; the card TPS is the engine aggregate">S${i} ${shown}</span>`);
   }
-  $("#chips-" + name).innerHTML = chips.join("");
+  $("#chips-" + name).innerHTML = enabled
+    ? (chips.join("")
+        + (over > 0
+          ? `<span class="slotchip reading" title="engine runs more requests than its configured slots">+${over} outside</span>`
+          : "")
+        + (solo > 0
+          ? `<span class="slotchip reading" title="Strata solo path: one request alone runs outside the batch slots, within capacity">+${solo} solo</span>`
+          : ""))
+    : '<span class="slotchip idle" title="this node receives no work">no routing</span>';
   reqSlots[name] = slotOf;
   if (kind === "vllm") { slotNow = tps; ratesKnown = true; }
 
   const hitLabel = kind === "vllm" ? "prefix" : "expert";
   const extraLabel = kind === "vllm" ? "MTP" : "PCIe";
-  $("#ml-" + name).innerHTML =
-    `TPS <b>${fmt(tps, 1)}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
-    ` · q <b>${waiting}+${outside}</b> · hit <b>${pct(hit)}</b> ${hitLabel}` +
-    ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
-    (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "");
+  $("#ml-" + name).innerHTML = !enabled
+    ? '<span style="color:var(--muted)">disabled · admin can enable this node</span>'
+    : `TPS <b>${fmt(tps, 1)}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
+      ` · q <b>${waiting}+${over}</b>${solo > 0 ? ` · solo <b>${solo}</b>` : ""}` +
+      ` · hit <b>${pct(hit)}</b> ${hitLabel}` +
+      ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
+      (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "");
+  $("#ml-" + name).title = enabled
+    ? "TPS is the latest engine aggregate (about one poll interval); slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node."
+    : "";
 
-  const gpus = hwOf(e);
-  const hw = m.hardware || {};
-  const gpuUtil = gpus.length ? gpus.reduce((a, g) => a + (g.util || 0), 0) / gpus.length : (hw.gpu_util || 0);
-  const vramUsed = gpus.length ? gpus.reduce((a, g) => a + (g.mem_used || 0), 0) : (hw.gpu_mem_used || 0);
-  const vramTotal = gpus.length ? gpus.reduce((a, g) => a + (g.mem_total || 0), 0) : (hw.gpu_mem_total || 0);
-  const temp = gpus.length ? Math.max(...gpus.map((g) => g.temp || 0)) : (hw.gpu_temp || 0);
-  const ramUsed = hw.ram_used || 0, ramTotal = hw.ram_total || 0;
-  const cpu = hw.cpu || 0;
-  const power = gpus.length ? gpus.reduce((a, g) => a + (g.power || 0), 0) : (hw.gpu_power || 0);
-  const unified = vramTotal && ramTotal && Math.abs(vramTotal - ramTotal) < 2e9;
-  $("#hw-" + name).textContent =
-    `GPU ${fmt(gpuUtil, 0)}% · ${unified ? "MEM" : "VRAM"} ${gb(vramUsed)}/${gb(vramTotal)} GB` +
-    ` · CPU ${fmt(cpu, 0)}% · RAM ${gb(ramUsed)}/${gb(ramTotal)} GB` +
-    ` · ${fmt(power, 0)} W · ${fmt(temp, 0)}°C`;
+  const hm = hwMetrics(e);
+  const showHw = up && enabled && hm.present;
+  const gauges = cards[name];
+  const gaugeBox = $("#gauges-" + name);
+  if (gaugeBox) gaugeBox.style.display = showHw ? "" : "none";
+  const showGauge = (key, available) => {
+    const g = gauges.querySelector(`[data-g="${key}"]`);
+    if (g) g.style.display = available ? "" : "none";
+    return !!available;
+  };
+  if (showHw) {
+    if (showGauge("cpu", hm.hasCpu)) {
+      setGauge(gauges, "cpu", hm.cpu, loadColor(hm.cpu, "#38d9f5"), `cpu <b>${fmt(hm.cpu, 0)}%</b>`);
+    }
+    if (hm.unified) {
+      if (showGauge("ram", hm.hasRam)) {
+        setGauge(gauges, "ram", hm.ramPct, loadColor(hm.ramPct, "#8b7bff"), `mem <b>${fmt(hm.ramPct, 0)}%</b>`);
+      }
+      showGauge("vram", false);
+    } else {
+      if (showGauge("ram", hm.hasRam)) {
+        setGauge(gauges, "ram", hm.ramPct, loadColor(hm.ramPct, "#8b7bff"), `ram <b>${fmt(hm.ramPct, 0)}%</b>`);
+      }
+      if (showGauge("vram", hm.hasVram)) {
+        setGauge(gauges, "vram", hm.vramPct, loadColor(hm.vramPct, "#4aa8ff"), `vram <b>${fmt(hm.vramPct, 0)}%</b>`);
+      }
+    }
+    if (showGauge("gpu", hm.hasGpu)) {
+      setGauge(gauges, "gpu", hm.gpu, loadColor(hm.gpu, "#3ee08f"), `gpu <b>${fmt(hm.gpu, 0)}%</b>`);
+    }
+    if (showGauge("temp", hm.hasTemp)) {
+      setGauge(gauges, "temp", hm.temp, hm.temp >= 82 ? "#ff5b6e" : hm.temp >= 70 ? "#ffc857" : "#38d9f5",
+        `${hm.unified ? "soc" : "tmp"} <b>${fmt(hm.temp, 0)}°</b>`, hm.temp >= 82);
+    }
+  }
+  const gpuGauge = gauges.querySelector('[data-g="gpu"]');
+  if (gpuGauge) {
+    gpuGauge.title = hm.gpus.length
+      ? "GPU util: " + hm.gpus.map((g, i) => `#${i} ${fmt(g.util || 0, 0)}%`).join(", ")
+      : "GPU utilisation";
+  }
+  const tempGauge = gauges.querySelector('[data-g="temp"]');
+  if (tempGauge) {
+    tempGauge.title = hm.gpus.length
+      ? "GPU temp: " + hm.gpus.map((g, i) => `#${i} ${fmt(g.temp || 0, 0)}°C`).join(", ")
+      : "hottest sensor";
+  }
+  const hwShort = String(hm.gpuName || "GPU").replace(/^NVIDIA\s+(GeForce\s+)?/i, "");
+  const gpuTemps = hm.gpus.map((g) => g.temp).filter((v) => typeof v === "number");
+  const hwLine = $("#hw-" + name);
+  hwLine.title = showHw
+    ? "hardware telemetry reported by the engine; it can lag between requests"
+    : "";
+  if (!enabled) {
+    hwLine.textContent = "node disabled · no work routed here";
+  } else if (!up) {
+    hwLine.textContent = e.error || hb.error || "backend unreachable";
+  } else if (!hm.present) {
+    hwLine.textContent = "no hardware telemetry";
+  } else {
+    const parts = [];
+    if (hm.hasGpu) {
+      parts.push(hm.unified && hm.gpuCount === 1 ? hwShort : `${hm.gpuCount}× ${hwShort}`);
+      if (hm.power > 0) parts.push(`${fmt(hm.power, 0)} W`);
+      if (hm.pcie) parts.push(`PCIe x${hm.pcie}`);
+    }
+    if (hm.hasTemp) {
+      parts.push(gpuTemps.length > 1 ? `${gpuTemps.join("/")}°C` : `${fmt(hm.temp, 0)}°C`);
+    }
+    if (hm.unified) {
+      if (hm.hasRam) parts.push(`unified ${gb(hm.ramUsed)}/${gb(hm.ramTotal)} GB`);
+    } else if (hm.hasRam) {
+      parts.push(`RAM ${gb(hm.ramUsed)}/${gb(hm.ramTotal)} GB`);
+    }
+    hwLine.textContent = parts.join(" · ") || "partial hardware telemetry";
+  }
   return { tps, prefill, busy, capacity, waiting, outside, served };
 }
 
@@ -434,18 +643,30 @@ function updateModelRows(models, record) {
     let hist = modelHist[m.label];
     if (!hist) { hist = modelHist[m.label] = []; }
     if (record) { hist.push(typeof m.tps === "number" ? m.tps : 0); if (hist.length > 120) hist.shift(); }
+    const activeTps = hist.slice(-120).filter((v) => v > 0);
+    const avgTps = activeTps.length ? activeTps.reduce((a, v) => a + v, 0) / activeTps.length : null;
+    const peakTps = activeTps.length ? Math.max(...activeTps) : null;
+    const minTps = activeTps.length ? Math.min(...activeTps) : null;
+    const stats = avgTps == null
+      ? "avg — · peak — · min —"
+      : `avg ${fmt(avgTps, 1)} · peak ${fmt(peakTps, 1)} · min ${fmt(minTps, 1)}`;
+    const isSum = (m.up || 0) > 1;
+    const sumMark = isSum
+      ? `<span class="sumbadge" title="sum of engine TPS for this model; never summed across different models">Σ</span>`
+      : "";
     const hit = m.hit;
     const hitKind = hit ? (hit.kind === "prefix" ? "prefix" : hit.kind === "expert" ? "expert" : "mixed") : "";
     rows.push(`<tr>
-      <td><b>${esc(m.label)}</b><span class="kind">${esc(m.kind)}</span></td>
+      <td><b>${esc(m.label)}</b><span class="kind">${esc(m.kind)}</span>
+        <div class="tpsstats" title="TPS average/peak/min over non-zero 1 s samples in the last 2 min (history persists across reloads); idle time is excluded">${stats}</div></td>
       <td>${m.up}/${m.total} <small>${esc((m.backends || []).join(", "))}</small></td>
-      <td class="big">${fmt(m.tps, 1)}</td>
-      <td>${fmt(m.prefill, 0)}</td>
+      <td class="big" title="${isSum ? "sum of engine TPS for this model" : "engine TPS for this model"}">${sumMark}${fmt(m.tps, 1)}</td>
+      <td title="current prefill rate; 0 when the model is idle">${fmt(m.prefill, 0)}</td>
       <td>${m.busy} / ${m.capacity}</td>
-      <td>${m.waiting} <small>+${m.outside} outside</small></td>
+      <td>${m.waiting} <small>+${m.outside} over</small>${m.solo ? ` <small>· ${m.solo} solo</small>` : ""}</td>
       <td>${hit ? pct(hit.value) : "—"} <small>${esc(hitKind)}</small></td>
       <td>${typeof m.kv === "number" ? pct(m.kv) : "—"}</td>
-      <td>${compact(m.served)}</td>
+      <td title="completed requests; includes history from disabled nodes in this model group">${compact(m.served)}</td>
       <td><canvas id="${key}"></canvas></td>
     </tr>`);
   }
@@ -462,11 +683,15 @@ function updateLive(entries, engineModel) {
   const rows = [];
   let missing = 0;
   const qItems = [];
-  let admission = 0, slotWait = 0, solo = 0;
+  let admission = 0, slotWait = 0, overCount = 0, soloPath = 0;
   for (const [name, e] of entries) {
+    // A disabled node accepts no new work, but a request already in flight
+    // must stay visible until it finishes.
+    if (e.enabled === false && !(e.inflight > 0)) continue;
     const model = engineModel[name] || "—";
     const live = (e.metrics && e.metrics.live) || {};
     const kind = e.kind || "";
+    const liveSlots = Array.isArray(live.slots) ? live.slots : [];
     let reqs = Array.isArray(live.requests) ? live.requests : null;
     let fromLive = false;
     // An empty array is as good as no per-request telemetry (vLLM always
@@ -474,39 +699,61 @@ function updateLive(entries, engineModel) {
     const noRows = !reqs || reqs.length === 0;
     const liveBusy = live.state === "generating" || live.state === "reading";
     // 0.1.53 sends live.requests only with --batch > 1; with one slot the
-    // top-level live fields are that single request.
-    if (noRows && liveBusy && typeof live.prompt_tokens === "number") {
+    // top-level live fields are that single request. With batch slots but no
+    // per-request list, synthesize one row per active slot below.
+    if (noRows && liveBusy && liveSlots.length === 0 && typeof live.prompt_tokens === "number") {
       fromLive = true;
       reqs = [{
         state: live.state, phase: live.phase,
         prompt_tokens: live.prompt_tokens, generated: live.generated,
         tok_s: live.tok_s, elapsed_s: live.elapsed_s,
       }];
+    } else if (noRows && liveBusy && liveSlots.length > 0) {
+      reqs = [];
     } else if (noRows && liveBusy && kind === "vllm") {
       // vLLM reports no per-request data at all: still show one aggregate row
       // instead of claiming there is no live request while it generates.
       fromLive = true;
       reqs = [{ state: live.state, phase: "aggregate",
-        prompt_tokens: null, generated: null, tok_s: live.tok_s, elapsed_s: null }];
+        prompt_tokens: null, generated: null, tok_s: live.tok_s, elapsed_s: null,
+        approx: true }];
     }
     // Old Strata servers had neither live.requests nor live.state; 0.1.53
     // omits the array when idle, which is not a missing telemetry channel.
     if (!reqs && live.state === undefined) missing++;
     const slots = reqSlots[name] || new Map();
-    const up = e.up !== false;
-    let admRows = 0, waitRows = 0, soloRows = 0;
+    const up = e.up !== false || (typeof e.inflight === "number" && e.inflight > 0);
+    const matchedSlots = new Set();
+    let admRows = 0, waitRows = 0;
     (reqs || []).forEach((r, j) => {
       const slot = slots.get(j);
+      if (slot != null) matchedSlots.add(slot);
       const waiting = r.waiting === true || r.slot_waiting === true;
-      const where = fromLive ? (kind === "vllm" ? "aggregate" : "slot 0")
+      const where = fromLive ? (kind === "vllm" ? "aggregate" : (liveSlots.length ? "slot 0" : "solo"))
         : r.waiting === true ? "admission" : r.slot_waiting === true ? "slot wait"
         : slot != null ? "slot " + slot : (r.state === "generating" ? "solo" : "outside");
       rows.push({ name, model, r, where, stale: !up, waiting });
       if (r.waiting === true) { admRows++; admission++; qItems.push({ name, model, r });
         return; }
       if (r.slot_waiting === true) { waitRows++; slotWait++; qItems.push({ name, model, r }); return; }
-      if (!fromLive && r.state === "generating" && slot == null) { soloRows++; solo++; }
     });
+    // Strata batch 2 exposes live.slots but not live.requests. Show every
+    // active slot with its own prompt/generated/tok_s instead of inventing a
+    // single aggregate request.
+    for (let i = 0; i < liveSlots.length; i++) {
+      const s = liveSlots[i];
+      if (!s || s.state === "idle") continue;
+      const slotNo = typeof s.slot === "number" ? s.slot : i;
+      if (matchedSlots.has(slotNo)) continue;
+      rows.push({
+        name, model, where: "slot " + slotNo + (s.approximate ? " · avg" : ""), stale: !up, waiting: false,
+        r: {
+          state: s.state, phase: s.phase, prompt_tokens: s.prompt_tokens,
+          generated: s.generated, tok_s: s.tok_s, elapsed_s: s.elapsed_s,
+          approx: s.approximate === true,
+        },
+      });
+    }
     const aggWait = (typeof live.waiting === "number" ? live.waiting : 0) - admRows;
     for (let i = 0; i < Math.max(0, aggWait); i++) {
       const row = { name, model, synthetic: true,
@@ -514,15 +761,35 @@ function updateLive(entries, engineModel) {
         where: "engine queue", stale: !up, waiting: true };
       rows.push(row); qItems.push(row); admission++;
     }
-    const aggOutside = (typeof live.outside_slots === "number" ? live.outside_slots : 0) - soloRows;
-    for (let i = 0; i < Math.max(0, aggOutside); i++) {
-      const row = { name, model, synthetic: true,
-        r: { state: "generating", prompt_tokens: null, generated: null, elapsed_s: null, tok_s: null },
-        where: "outside", stale: !up, waiting: false };
-      rows.push(row); solo++;
+    const gate = Math.max(1, e.gate_slots || e.requested || 1);
+    const runningNow = typeof live.running === "number" ? live.running
+      : (typeof e.serving === "number" ? e.serving : 0);
+    const overNow = Math.max(0, runningNow - gate);
+    const waitingNow = typeof live.waiting === "number" ? live.waiting : 0;
+    const outsideNow = typeof live.outside_slots === "number" ? live.outside_slots : 0;
+    const soloNow = Math.max(0, outsideNow - overNow - waitingNow);
+    overCount += overNow;
+    soloPath += soloNow;
+    if ((reqs || []).length === 0) {
+      // Aggregate-only telemetry: synthesize the rows the engine reports.
+      for (let i = 0; i < overNow; i++) {
+        rows.push({ name, model, synthetic: true,
+          r: { state: "generating", prompt_tokens: null, generated: null, elapsed_s: null, tok_s: null },
+          where: "outside", stale: !up, waiting: false });
+      }
+      for (let i = 0; i < soloNow; i++) {
+        rows.push({ name, model, synthetic: soloNow > 1,
+          r: { state: "generating",
+               prompt_tokens: typeof live.prompt_tokens === "number" ? live.prompt_tokens : null,
+               generated: typeof live.generated === "number" ? live.generated : null,
+               tok_s: typeof live.tok_s === "number" ? live.tok_s : null,
+               elapsed_s: typeof live.elapsed_s === "number" ? live.elapsed_s : null },
+          where: "solo", stale: !up, waiting: false });
+      }
     }
   }
-  const rank = (row) => (row.r.state === "generating" ? 0 : row.waiting ? 1 : row.r.state === "reading" ? 2 : 3);
+  const rank = (row) => (row.r.state === "generating" || row.r.state === "decoding" ? 0
+    : row.waiting ? 1 : row.r.state === "reading" ? 2 : 3);
   rows.sort((a, b) => rank(a) - rank(b)
     || (order.get(a.name) ?? 99) - (order.get(b.name) ?? 99)
     || (b.r.prompt_tokens || 0) - (a.r.prompt_tokens || 0));
@@ -533,17 +800,18 @@ function updateLive(entries, engineModel) {
       <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td>${esc(where)}${stale ? " · stale" : ""}${synthetic ? " · agg" : ""}</td>
-      <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
+      <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" || r.state === "decoding" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
       <td>${r.prompt_tokens ?? "—"}</td>
       <td>${r.generated ?? "—"}</td>
-      <td>${fmt(r.tok_s, 1)}</td>
+      <td title="${r.approx ? "engine exposes only an aggregate TPS; this is that rate split across active slots" : "per-request decode rate"}">${r.tok_s == null ? "—" : (r.approx ? "~" : "") + fmt(r.tok_s, 1)}</td>
       <td>${r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s"}</td>
     </tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">${missing ? "per-request data unavailable (old Strata server)" : "no live requests"}</td></tr>`;
   $("#qProxy").textContent = (lastData && lastData.health && lastData.health.queue_waiting) ?? 0;
   $("#qAdmissionCount").textContent = admission;
   $("#qSlotCount").textContent = slotWait;
-  $("#qSoloCount").textContent = solo;
+  $("#qSoloCount").textContent = overCount;
+  $("#qSoloPath").textContent = soloPath;
   $("#qAdmission").innerHTML = qItems.slice(0, 12).map(({ name, model, r }) =>
     `<div class="qitem"><span class="eng ${esc(name)}">${esc(name)}</span><span>${esc(model)}</span>
       <span>${r.prompt_tokens == null ? "agg" : r.prompt_tokens + " tok"}</span>
@@ -569,18 +837,28 @@ function updateLogs(data, engineModel) {
     if (p !== "/v1/chat/completions" && p !== "/v1/messages") continue;
     rows.push({
       proxy: true, name: r.backend, model: r.model || engineModel[r.backend] || "—",
-      r: { time: r.at, prompt_tokens: null, output_tokens: null, decode_tok_s: null,
-           hit_rate: null, duration_s: (r.ms || 0) / 1000, finish: "proxy " + r.status },
+      r: { time: r.at, prompt_tokens: r.prompt_tokens ?? null, output_tokens: r.output_tokens ?? null,
+           decode_tok_s: r.decode_tok_s ?? null, hit_rate: null, duration_s: (r.ms || 0) / 1000,
+           finish: r.finish || (r.status ? "HTTP " + r.status : "—"),
+           estimated: r.tokens_estimated === true, prompt_estimated: r.prompt_estimated === true,
+           ttft_s: r.ttft_s ?? null },
     });
   }
   rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
-  $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r }) => `
-    <tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
+  $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r }) => {
+    const mark = r.estimated ? "~" : "";
+    const usageTitle = r.estimated ? "estimated from streamed deltas; the engine did not return usage" : "usage reported by the engine";
+    const tpsTitle = (r.ttft_s != null ? `TTFT ${fmt(r.ttft_s, 2)} s; ` : "")
+      + (r.estimated ? "decode rate is approximate (stream deltas)" : "decode rate from engine usage");
+    return `<tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
       <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
-      <td>${r.prompt_tokens ?? "—"}</td><td>${r.output_tokens ?? "—"}</td>
-      <td>${fmt(r.decode_tok_s, 1)}</td><td>${pct(r.hit_rate)}</td>
-      <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`).join("")
+      <td title="${r.prompt_estimated ? "estimated from the request body; the engine did not return usage" : usageTitle}">${r.prompt_tokens == null ? "—" : (r.prompt_estimated ? "~" : "") + r.prompt_tokens}</td>
+      <td title="${usageTitle}">${r.output_tokens == null ? "—" : mark + r.output_tokens}</td>
+      <td title="${tpsTitle}">${r.decode_tok_s == null ? "—" : mark + fmt(r.decode_tok_s, 1)}</td>
+      <td>${pct(r.hit_rate)}</td>
+      <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`;
+  }).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
   $("#proxylog").innerHTML = (data.recent || []).slice(0, 20).map((r) =>
     `<div class="proxyline"><span>${new Date(r.at * 1000).toLocaleTimeString()}</span>
@@ -604,7 +882,20 @@ function updateSlotModal(data) {
   if (!e) { closeSlotModal(); return; }
   const live = (e.metrics && e.metrics.live) || {};
   const s = (live.slots || []).find((x) => x.slot === slot);
-  const history = (live.slot_history || {})[String(slot)] || [];
+  const slotHistory = Array.isArray((live.slot_history || {})[String(slot)])
+    ? live.slot_history[String(slot)]
+    : null;
+  const engineHistory = ((e.metrics && e.metrics.requests) || []).slice(0, 12).map((r) => ({
+    at: r.time,
+    prompt_tokens: r.prompt_tokens,
+    generated: r.output_tokens ?? r.engine_generated,
+    tok_s: r.decode_tok_s,
+    hit_rate: r.hit_rate,
+    finish: r.finish,
+    kv_tokens: null,
+    held_tokens: null,
+  })).reverse();
+  const history = slotHistory || engineHistory;
   $("#slotTitle").textContent = `${name} · slot ${slot}`;
   $("#slotSub").textContent = `${e.model || "—"}${e.engine ? " · engine " + e.engine : ""} · ${e.up === false ? "down" : "up"}`;
   const isVllm = (e.kind || "") === "vllm";
@@ -619,13 +910,18 @@ function updateSlotModal(data) {
     $("#slotHistory").innerHTML = "";
     return;
   }
+  if (!slotHistory && engineHistory.length) {
+    $("#slotNotice").style.display = "";
+    $("#slotNotice").textContent =
+      "This engine does not expose per-slot history; showing the last 12 engine requests.";
+  }
   const current = [
     ["state", s ? (s.state || "idle") : "idle"],
     ["prompt", s ? (s.prompt_tokens ?? "—") : "—"],
     ["generated", s ? (s.generated ?? "—") : "—"],
     ["avg tok/s", s ? fmt(s.tok_s, 1) : "—"],
     ["elapsed", s && typeof s.elapsed_s === "number" ? fmt(s.elapsed_s, 1) + "s" : "—"],
-    ["KV tokens", s ? (s.kv_tokens ?? s.held_tokens ?? "—") : "—"],
+    ["KV tokens", s ? (s.kv_tokens ?? "—") : "—"],
     ["held", s ? (s.held_tokens ?? "—") : "—"],
   ];
   $("#slotCurrent").innerHTML = current.map(([k, v]) =>
@@ -643,10 +939,10 @@ function updateSlotModal(data) {
     const kv = typeof s.kv_tokens === "number" ? s.kv_tokens : (s.held_tokens || 0);
     points.push({ at: data.now || Date.now() / 1000, v: kv });
   }
-  drawLine($("#slotKv"), points.length ? points : history.map((r) => ({ at: r.at, v: r.kv_tokens || 0 })));
+  drawLine($("#slotKv"), points, serverKv.length ? "no samples yet" : "KV history not exposed by this engine");
 }
 
-function drawLine(canvas, points) {
+function drawLine(canvas, points, emptyText = "no samples yet") {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const cw = Math.max(1, canvas.clientWidth), ch = Math.max(1, canvas.clientHeight);
@@ -662,7 +958,7 @@ function drawLine(canvas, points) {
   if (points.length < 2) {
     ctx.fillStyle = "rgba(125,142,168,.8)";
     ctx.font = `${10 * dpr}px ui-monospace, monospace`;
-    ctx.fillText("no samples yet", 44 * dpr, 20 * dpr);
+    ctx.fillText(emptyText, 44 * dpr, 20 * dpr);
     return;
   }
   const max = Math.max(1, ...points.map((p) => p.v || 0)) * 1.1;
@@ -724,6 +1020,15 @@ function drawMulti(canvas, series, legend) {
 }
 
 function renderData(data) {
+  // The HTML/JS is embedded in the binary. When the balancer restarts with a
+  // new build, reload the page so the open dashboard picks up the new code.
+  const startedAt = (data.now || Date.now() / 1000)
+    - ((data.health && data.health.uptime_s) || 0);
+  if (serverStartedAt != null && Math.abs(startedAt - serverStartedAt) > 5) {
+    location.reload();
+    return;
+  }
+  serverStartedAt = startedAt;
   lastData = data;
   const entries = Object.entries(data.engines || {});
   const models = data.models || [];
@@ -743,6 +1048,7 @@ function renderData(data) {
     if (!models.some((m) => (m.backends || []).includes(name)) && cards[name]) $("#engines").append(cards[name]);
   }
   updateModelRows(models, true);
+  saveModelHist();
   // Compact charts: TPS per model, queue depth, busy slots per model.
   const modelLabels = models.map((m) => m.label);
   modelLabels.forEach((label) => {
@@ -753,16 +1059,43 @@ function renderData(data) {
     if (chartHist.busy[label].length > 120) chartHist.busy[label].shift();
   });
   const engineQueue = models.reduce((a, m) => a + (m.waiting || 0) + (m.outside || 0), 0);
-  chartHist.queue.push({ proxy: (data.health && data.health.queue_waiting) || 0, engine: engineQueue });
+  chartHist.queue.push({ balancer: (data.health && data.health.queue_waiting) || 0, engine: engineQueue });
   if (chartHist.queue.length > 120) chartHist.queue.shift();
   drawMulti($("#chartTps"),
     modelLabels.map((label, i) => ({ label, color: PALETTE[i % PALETTE.length], values: chartHist.tps[label] || [] })), true);
   drawMulti($("#chartQueue"), [
-    { label: "proxy", color: "#ffc857", values: chartHist.queue.map((q) => q.proxy) },
+    { label: "balancer", color: "#ffc857", values: chartHist.queue.map((q) => q.balancer) },
     { label: "engine", color: "#8b7bff", values: chartHist.queue.map((q) => q.engine) },
   ], true);
   drawMulti($("#chartBusy"),
     modelLabels.map((label, i) => ({ label, color: PALETTE[i % PALETTE.length], values: chartHist.busy[label] || [] })), true);
+  // Hardware history: one line per live node and metric. A metric the engine
+  // does not report is not plotted as zero.
+  const hwNodes = [];
+  for (const [name, e] of entries) {
+    const hm = hwMetrics(e);
+    if (!e.up || e.enabled === false || !hm.present) continue;
+    hwNodes.push({ name, hm });
+    const h = hwHist[name] = hwHist[name] || { cpu: [], gpu: [], temp: [], mem: [] };
+    const track = (key, value, available) => {
+      if (!available) return;
+      h[key].push(value);
+      if (h[key].length > 120) h[key].shift();
+    };
+    track("cpu", hm.cpu, hm.hasCpu);
+    track("gpu", hm.gpu, hm.hasGpu);
+    track("temp", hm.temp, hm.hasTemp);
+    track("mem", hm.memPct, hm.unified ? hm.hasRam : hm.hasVram);
+  }
+  const hwSeries = (key, available) => hwNodes
+    .filter((node) => available(node.hm) && ((hwHist[node.name] || {})[key] || []).length > 0)
+    .map((node) => ({
+      label: node.name, color: nodeColor(node.name), values: hwHist[node.name][key],
+    }));
+  drawMulti($("#chartTemp"), hwSeries("temp", (hm) => hm.hasTemp), true);
+  drawMulti($("#chartCpu"), hwSeries("cpu", (hm) => hm.hasCpu), true);
+  drawMulti($("#chartGpu"), hwSeries("gpu", (hm) => hm.hasGpu), true);
+  drawMulti($("#chartMem"), hwSeries("mem", (hm) => hm.unified ? hm.hasRam : hm.hasVram), true);
   updateLive(entries, engineModel);
   updateLogs(data, engineModel);
 

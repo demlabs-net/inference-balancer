@@ -6,27 +6,33 @@
   "connect_timeout_s": 5.0,
   "read_timeout_s": 1800,
   "down_cooldown_s": 10.0,
+  "queue_timeout_s": 1800,
+  "shutdown_drain_s": 300,
   "backends": [
     {
       "name": "atlant",
       "base_url": "http://127.0.0.1:48081",
-      "default_slots": 2,
+      "default_slots": 4,
       "kind": "strata",
-      "label": "qwen3.8-flash-next"
+      "label": "qwen3.8-flash-next",
+      "hw_url": "http://127.0.0.1:20129/hw/local"
     },
     {
       "name": "zeus",
       "base_url": "http://10.0.33.2:8095",
-      "default_slots": 1,
-      "kind": "strata",
-      "label": "qwen3.8-flash-next"
+      "default_slots": 2,
+      "kind": "vllm",
+      "label": "qwen3.8-flash-next",
+      "api_key": "${INFERNIX_API_KEY}",
+      "enabled": false
     },
     {
       "name": "spark",
       "base_url": "http://10.0.33.2:8096",
-      "default_slots": 8,
+      "default_slots": 4,
       "kind": "vllm",
       "label": "qwen3.8-27b",
+      "unified_memory": true,
       "hw_url": "http://10.0.33.2:8097/hw"
     }
   ]

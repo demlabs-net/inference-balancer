@@ -1,0 +1,174 @@
+[
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4800,
+  "decode_med": 23.4,
+  "ttft_med": 2.53,
+  "aggregate_med": 16.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     23.4
+    ],
+    "ttft": [
+     2.53
+    ],
+    "aggregate": 16.1,
+    "prompt_tokens": 4800
+   }
+  ]
+ },
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 2700,
+  "clients": 4,
+  "prompt_tokens": 4882,
+  "decode_med": 18.4,
+  "ttft_med": 12.93,
+  "aggregate_med": 25.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     17.0,
+     19.2,
+     17.6,
+     20.4
+    ],
+    "ttft": [
+     12.93,
+     12.93,
+     12.93,
+     13.01
+    ],
+    "aggregate": 25.1,
+    "prompt_tokens": 4882
+   }
+  ]
+ },
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 2700,
+  "clients": 8,
+  "prompt_tokens": 4822,
+  "decode_med": 15.2,
+  "ttft_med": 21.06,
+  "aggregate_med": 23.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     12.1,
+     11.5,
+     15.0,
+     11.0,
+     19.1,
+     15.3,
+     19.0,
+     23.8
+    ],
+    "ttft": [
+     18.22,
+     18.22,
+     20.62,
+     18.22,
+     21.71,
+     21.5,
+     22.02,
+     38.12
+    ],
+    "aggregate": 23.6,
+    "prompt_tokens": 4822
+   }
+  ]
+ },
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19438,
+  "decode_med": 19.5,
+  "ttft_med": 25.29,
+  "aggregate_med": 4.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     19.5
+    ],
+    "ttft": [
+     25.29
+    ],
+    "aggregate": 4.0,
+    "prompt_tokens": 19438
+   }
+  ]
+ },
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 11000,
+  "decode_med": null,
+  "ttft_med": null,
+  "aggregate_med": 5.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     null,
+     7.4,
+     4.4,
+     21.2
+    ],
+    "ttft": [
+     null,
+     54.7,
+     42.87,
+     66.85
+    ],
+    "aggregate": 5.3,
+    "prompt_tokens": 11000
+   }
+  ]
+ },
+ {
+  "tag": "spark-vllm-baseline",
+  "tokens": 11000,
+  "clients": 8,
+  "prompt_tokens": 19336,
+  "decode_med": 4.7,
+  "ttft_med": 51.23,
+  "aggregate_med": 7.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     4.4,
+     18.0,
+     null,
+     19.6,
+     2.5,
+     6.9,
+     null,
+     null
+    ],
+    "ttft": [
+     57.08,
+     80.33,
+     null,
+     81.31,
+     33.58,
+     68.88,
+     null,
+     null
+    ],
+    "aggregate": 7.3,
+    "prompt_tokens": 19336
+   }
+  ]
+ }
+]

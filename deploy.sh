@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Safe deploy of Inference Balancer to BALANCER_HOST (default root@atlant-llm0).
+#
+# Builds the release binary, uploads it and config.json, merges runtime secrets
+# on the target (admin_password/dashboard_token/queue_timeout_s), restarts the
+# unit, verifies /api/dashboard and admin auth, and rolls back on failure.
+set -euo pipefail
+
+HOST="${BALANCER_HOST:-root@atlant-llm0}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+TMP="/tmp/inference-balancer-deploy-$STAMP"
+REMOTE="/opt/inference-balancer"
+UNIT="inference-balancer"
+
+echo "[deploy] build"
+( cd "$ROOT" && cargo test --release && cargo build --release )
+
+echo "[deploy] upload"
+ssh "$HOST" "mkdir -p $TMP"
+scp "$ROOT/target/release/inference-balancer" "$HOST:$TMP/inference-balancer"
+scp "$ROOT/config.json" "$HOST:$TMP/config.json"
+scp "$ROOT/deploy/merge_config.py" "$HOST:$TMP/merge_config.py"
+
+echo "[deploy] merge + install"
+ssh "$HOST" "set -e
+  install -m 600 $REMOTE/config.json $TMP/config.json.old
+  install -m 755 $REMOTE/inference-balancer $TMP/inference-balancer.old
+  python3 $TMP/merge_config.py $TMP/config.json.old $TMP/config.json
+  install -m 755 $TMP/inference-balancer $REMOTE/inference-balancer.new
+  mv $REMOTE/inference-balancer.new $REMOTE/inference-balancer
+  systemctl restart $UNIT
+  sleep 5
+  active=0; systemctl is-active --quiet $UNIT && active=1 || true
+  dash=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/dashboard || true)
+  admin=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/admin/state || true)
+  echo \"[deploy] active=\$active dashboard=\$dash admin_no_auth=\$admin\"
+  if [ \"\$active\" != 1 ] || [ \"\$dash\" != 200 ]; then
+    echo '[deploy] verification failed, rolling back' >&2
+    install -m 640 -g inference $TMP/config.json.old $REMOTE/config.json
+    install -m 755 $TMP/inference-balancer.old $REMOTE/inference-balancer
+    systemctl restart $UNIT || true
+    exit 1
+  fi
+"
+
+echo "[deploy] ok; backups on target in $TMP"

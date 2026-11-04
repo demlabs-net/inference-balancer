@@ -1,0 +1,46 @@
+[
+ {
+  "tag": "atlant-strata-long",
+  "tokens": 70000,
+  "clients": 1,
+  "prompt_tokens": 122337,
+  "decode_med": 111.0,
+  "ttft_med": 53.74,
+  "aggregate_med": 2.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     111.0
+    ],
+    "ttft": [
+     53.74
+    ],
+    "aggregate": 2.3,
+    "prompt_tokens": 122337
+   }
+  ]
+ },
+ {
+  "tag": "atlant-strata-long",
+  "tokens": 140000,
+  "clients": 1,
+  "prompt_tokens": 245346,
+  "decode_med": 121.7,
+  "ttft_med": 106.61,
+  "aggregate_med": 1.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     121.7
+    ],
+    "ttft": [
+     106.61
+    ],
+    "aggregate": 1.2,
+    "prompt_tokens": 245346
+   }
+  ]
+ }
+]

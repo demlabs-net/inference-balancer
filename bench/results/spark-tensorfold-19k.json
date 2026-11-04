@@ -1,0 +1,174 @@
+[
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4789,
+  "decode_med": 31.2,
+  "ttft_med": 3.98,
+  "aggregate_med": 15.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     31.2
+    ],
+    "ttft": [
+     3.98
+    ],
+    "aggregate": 15.9,
+    "prompt_tokens": 4789
+   }
+  ]
+ },
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 2700,
+  "clients": 4,
+  "prompt_tokens": 4824,
+  "decode_med": 12.2,
+  "ttft_med": 10.56,
+  "aggregate_med": 23.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     26.9,
+     10.5,
+     7.4,
+     14.0
+    ],
+    "ttft": [
+     17.06,
+     8.4,
+     4.12,
+     12.72
+    ],
+    "aggregate": 23.5,
+    "prompt_tokens": 4824
+   }
+  ]
+ },
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 2700,
+  "clients": 8,
+  "prompt_tokens": 4899,
+  "decode_med": 10.3,
+  "ttft_med": 25.39,
+  "aggregate_med": 24.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     20.6,
+     4.5,
+     5.3,
+     3.9,
+     16.3,
+     19.7,
+     15.3,
+     3.6
+    ],
+    "ttft": [
+     36.02,
+     13.02,
+     17.57,
+     8.52,
+     34.16,
+     35.09,
+     33.21,
+     4.12
+    ],
+    "aggregate": 24.3,
+    "prompt_tokens": 4899
+   }
+  ]
+ },
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19291,
+  "decode_med": 31.9,
+  "ttft_med": 17.49,
+  "aggregate_med": 6.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     31.9
+    ],
+    "ttft": [
+     17.49
+    ],
+    "aggregate": 6.0,
+    "prompt_tokens": 19291
+   }
+  ]
+ },
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19343,
+  "decode_med": 3.0,
+  "ttft_med": 49.08,
+  "aggregate_med": 5.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     3.4,
+     2.7,
+     6.4,
+     1.8
+    ],
+    "ttft": [
+     56.31,
+     41.85,
+     74.27,
+     17.15
+    ],
+    "aggregate": 5.4,
+    "prompt_tokens": 19343
+   }
+  ]
+ },
+ {
+  "tag": "spark-tensorfold-1.2.2",
+  "tokens": 11000,
+  "clients": 8,
+  "prompt_tokens": 19221,
+  "decode_med": 4.0,
+  "ttft_med": 118.3,
+  "aggregate_med": 6.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     1.4,
+     11.8,
+     3.5,
+     4.5,
+     5.9,
+     2.1,
+     1.2,
+     15.5
+    ],
+    "ttft": [
+     56.11,
+     140.32,
+     114.76,
+     121.84,
+     129.01,
+     88.95,
+     17.45,
+     143.34
+    ],
+    "aggregate": 6.8,
+    "prompt_tokens": 19221
+   }
+  ]
+ }
+]

@@ -70,11 +70,11 @@ struct BackendCfg {
     /// unchanged for an OpenAI-compatible engine.
     #[serde(default = "default_kind")]
     kind: String,
-    /// Optional hardware telemetry endpoint (`vllm` backends only): a small
-    /// JSON server returning `cpu`, `ram_used`, `ram_total`, `gpu_util`,
-    /// `gpu_temp`, `gpu_power`, `skin_temp` (see `telemetry/hw.py` on spark).
-    /// It is merged into the polled metrics as `hardware` so the dashboard
-    /// temperature/utilisation bars work for engines that expose no such data.
+    /// Optional hardware telemetry endpoint for any backend. A small JSON
+    /// server returning `cpu`, `ram_used`, `ram_total`, `gpu_util`,
+    /// `gpu_temp`, `gpu_power`, `gpus` (Strata can expose its own snapshot;
+    /// `hw_url` overrides it with fresher data). The built-in
+    /// `/hw/local` route serves the balancer's own host.
     #[serde(default)]
     hw_url: Option<String>,
     /// Dashboard model label. Backends with the same label form one per-model
@@ -94,6 +94,11 @@ struct BackendCfg {
     /// free slot. Stickiness still keeps a conversation where it already is.
     #[serde(default)]
     priority: u32,
+    /// The host shares one memory pool between CPU and GPU (NVIDIA GB10,
+    /// Apple silicon/Metal, Strix Halo). Absent = auto-detect from telemetry;
+    /// true/false force the dashboard's single MEM gauge or separate RAM+VRAM.
+    #[serde(default)]
+    unified_memory: Option<bool>,
     /// Disabled nodes are polled (the dashboard still shows them) but never
     /// receive work. Persisted; toggled from the admin without a restart.
     #[serde(default = "default_true")]
@@ -135,6 +140,13 @@ struct Config {
     /// here is strictly better than joining that queue there.
     #[serde(default = "default_queue_timeout")]
     queue_timeout_s: f64,
+    /// How long a stop/restart may wait for in-flight generations to finish
+    /// before cutting them off. A cut stream looks like a cancel to the engine
+    /// and like "upstream connection lost" to the agent, so the drain follows
+    /// the requests themselves instead of a fixed short window. Keep systemd's
+    /// TimeoutStopSec above this value.
+    #[serde(default = "default_shutdown_drain")]
+    shutdown_drain_s: f64,
     /// Optional dashboard/API token. Empty or absent keeps the page open (the previous behaviour).
     #[serde(default)]
     dashboard_token: Option<String>,
@@ -168,6 +180,9 @@ fn default_down_cooldown() -> f64 {
 }
 fn default_queue_timeout() -> f64 {
     1800.0
+}
+fn default_shutdown_drain() -> f64 {
+    300.0
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -263,6 +278,7 @@ struct Backend {
     api_key: Option<String>,
     max_context_override: Option<u32>,
     priority: u32,
+    unified_memory: Option<bool>,
     /// Persisted admin switch: disabled nodes are skipped by the gate.
     enabled: Arc<AtomicBool>,
     /// Runtime admin switch: a drained backend keeps being polled (the
@@ -284,12 +300,44 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         kind: b.kind.clone(),
         hw_url: b.hw_url.clone(),
         label: b.label.clone(),
-        api_key: b.api_key.clone(),
+        api_key: b.api_key.as_deref().map(expand_env),
         max_context_override: b.max_context,
         priority: b.priority,
+        unified_memory: b.unified_memory,
         enabled: Arc::new(AtomicBool::new(b.enabled)),
         draining: Arc::new(AtomicBool::new(false)),
     }
+}
+
+/// `${NAME}` in an `api_key` is replaced from the balancer's environment, so
+/// the config file can be committed without the secret. A missing variable
+/// leaves the placeholder literal, which fails authentication visibly instead
+/// of silently sending an empty key.
+fn expand_env(raw: &str) -> String {
+    expand_env_with(raw, |name| std::env::var(name).ok())
+}
+
+fn expand_env_with<F: Fn(&str) -> Option<String>>(raw: &str, lookup: F) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("${") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(end) = after.find('}') {
+            let name = &after[..end];
+            if let Some(value) = lookup(name) {
+                out.push_str(&value);
+            } else {
+                out.push_str(&rest[pos..pos + 2 + end + 1]);
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[pos..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Backend {
@@ -330,12 +378,14 @@ struct ProxyResponse {
 
 struct InflightGuard {
     counter: Arc<AtomicU32>,
+    completed: Arc<AtomicU64>,
     freed: Arc<Notify>,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.completed.fetch_add(1, Ordering::AcqRel);
         // Hand the freed slot to a waiter in the proxy queue (the waiter
         // re-checks capacity itself, so a spurious/absent wake-up only costs
         // one poll interval).
@@ -343,20 +393,167 @@ impl Drop for InflightGuard {
     }
 }
 
-struct GuardedStream<S> {
-    inner: S,
+struct GuardedStream {
+    inner: ByteStream,
     _inflight: Option<InflightGuard>,
     _log: LogGuard,
 }
 
-impl<S: Stream + Unpin> Stream for GuardedStream<S> {
-    type Item = S::Item;
+impl Stream for GuardedStream {
+    type Item = Result<Bytes, BoxError>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+        let this = &mut *self;
+        match this.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                this._log.telemetry.observe(&chunk);
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// What the proxy can learn from an OpenAI response without buffering it:
+/// SSE deltas are counted as they pass through, `usage` and `finish_reason`
+/// are read when the engine emits them. Per-request timing is measured at the
+/// proxy, so it includes queue time but keeps the engine's true finish reason.
+#[derive(Default)]
+struct RequestTelemetry {
+    first_token: Option<Instant>,
+    last_token: Option<Instant>,
+    chunks: u64,
+    output_chars: usize,
+    prompt_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    finish: Option<String>,
+    sse: bool,
+    sse_buf: String,
+    json_buf: Vec<u8>,
+}
+
+impl RequestTelemetry {
+    fn observe(&mut self, chunk: &[u8]) {
+        if !self.sse && chunk.windows(5).any(|window| window == b"data:") {
+            self.sse = true;
+            self.json_buf.clear();
+        }
+        if self.sse {
+            self.sse_buf.push_str(&String::from_utf8_lossy(chunk));
+            self.process_sse_lines();
+        } else if self.json_buf.len() < 8 * 1024 * 1024 {
+            self.json_buf.extend_from_slice(chunk);
+        }
+    }
+
+    fn process_sse_lines(&mut self) {
+        while let Some(pos) = self.sse_buf.find('\n') {
+            let line = self.sse_buf[..pos].trim_end_matches('\r').to_string();
+            self.sse_buf.drain(..=pos);
+            if let Some(data) = line.strip_prefix("data:") {
+                self.observe_json(data.trim());
+            }
+        }
+    }
+
+    fn observe_json(&mut self, text: &str) {
+        if text.is_empty() || text == "[DONE]" {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            self.observe_value(&value);
+        }
+    }
+
+    fn observe_value(&mut self, value: &Value) {
+        if let Some(usage) = value.get("usage") {
+            if let Some(n) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.prompt_tokens = Some(n);
+            }
+            if let Some(n) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.output_tokens = Some(n);
+            }
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return;
+        };
+        for choice in choices {
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !reason.is_empty() {
+                    self.finish = Some(reason.to_string());
+                }
+            }
+            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+                continue;
+            };
+            let emitted = ["content", "reasoning_content", "reasoning"]
+                .iter()
+                .filter_map(|key| delta.get(*key).and_then(Value::as_str))
+                .map(|text| {
+                    self.output_chars += text.chars().count();
+                    !text.is_empty()
+                })
+                .any(|non_empty| non_empty);
+            if emitted {
+                let now = Instant::now();
+                self.first_token.get_or_insert(now);
+                self.last_token = Some(now);
+                self.chunks += 1;
+            }
+        }
+    }
+
+    fn summary(&mut self, started: Instant, prompt_est: Option<u32>) -> Value {
+        if !self.sse && !self.json_buf.is_empty() {
+            if let Ok(value) = serde_json::from_slice::<Value>(&self.json_buf) {
+                self.observe_value(&value);
+            }
+        }
+        if self.sse {
+            self.process_sse_lines();
+            let tail = self.sse_buf.trim().to_string();
+            if let Some(data) = tail.strip_prefix("data:") {
+                self.observe_json(data.trim());
+            }
+        }
+        let estimated = self.output_tokens.is_none();
+        let prompt_estimated = self.prompt_tokens.is_none() && prompt_est.is_some();
+        let output_tokens = self.output_tokens.or_else(|| {
+            if self.chunks > 0 {
+                Some(self.chunks)
+            } else if self.output_chars > 0 {
+                Some((self.output_chars / 4).max(1) as u64)
+            } else {
+                None
+            }
+        });
+        let prompt_tokens = self.prompt_tokens.or(prompt_est.map(u64::from));
+        let ttft_s = self
+            .first_token
+            .map(|at| at.saturating_duration_since(started).as_secs_f64());
+        let decode_tok_s = match (output_tokens, self.first_token, self.last_token) {
+            (Some(tokens), Some(first), Some(last)) if last > first && tokens > 1 => {
+                let seconds = last.saturating_duration_since(first).as_secs_f64();
+                (seconds > 0.0).then_some((tokens - 1) as f64 / seconds)
+            }
+            _ => None,
+        };
+        json!({
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "decode_tok_s": decode_tok_s,
+            "ttft_s": ttft_s,
+            "finish": self.finish,
+            "tokens_estimated": estimated,
+            "prompt_estimated": prompt_estimated,
+        })
     }
 }
 
@@ -368,6 +565,8 @@ struct LogGuard {
     status: u16,
     model: Option<String>,
     started: Instant,
+    prompt_est: Option<u32>,
+    telemetry: RequestTelemetry,
     recent: Arc<Mutex<VecDeque<Value>>>,
 }
 
@@ -388,6 +587,20 @@ fn push_recent(
     ms: u64,
     model: Option<&str>,
 ) {
+    push_recent_with(
+        recent, backend, path, status, ms, model, Value::Null,
+    );
+}
+
+fn push_recent_with(
+    recent: &Arc<Mutex<VecDeque<Value>>>,
+    backend: &str,
+    path: &str,
+    status: u16,
+    ms: u64,
+    model: Option<&str>,
+    extra: Value,
+) {
     // Health probes and discovery polls are not traffic worth a dashboard row;
     // they used to fill the balancer log with the same /metrics line every 2 s.
     let clean = path.split('?').next().unwrap_or(path);
@@ -406,14 +619,20 @@ fn push_recent(
         return;
     }
     let Ok(mut queue) = recent.lock() else { return };
-    queue.push_front(json!({
+    let mut entry = json!({
         "at": unix_now(),
         "backend": backend,
         "path": path,
         "status": status,
         "ms": ms,
         "model": model,
-    }));
+    });
+    if let (Some(target), Some(source)) = (entry.as_object_mut(), extra.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    queue.push_front(entry);
     while queue.len() > 200 {
         queue.pop_back();
     }
@@ -426,16 +645,19 @@ impl Drop for LogGuard {
             "[balancer] {} {} HTTP {} total={}ms",
             self.name, self.path, self.status, ms
         );
-        push_recent(
+        let telemetry = self.telemetry.summary(self.started, self.prompt_est);
+        push_recent_with(
             &self.recent,
             &self.name,
             &self.path,
             self.status,
             ms,
             self.model.as_deref(),
+            telemetry,
         );
     }
 }
+
 
 struct Balancer {
     cfg: Config,
@@ -448,6 +670,10 @@ struct Balancer {
     /// backend while `inflight < slots`, so a strata/vllm engine never sees
     /// more concurrent requests than it has slots (no outside-slot wait).
     inflight: HashMap<String, Arc<AtomicU32>>,
+    /// Global count of requests that finished a response. Shutdown uses it to
+    /// wait for the requests that existed at signal time without also waiting
+    /// for every request that keeps arriving under continuous load.
+    completed: Arc<AtomicU64>,
     /// Requests waiting in this proxy's own queue (no backend slot available).
     queued_here: AtomicU32,
     /// Wakes queued waiters when a guard releases a slot.
@@ -504,6 +730,7 @@ impl Balancer {
             sticky: RwLock::new(HashMap::new()),
             down_until: RwLock::new(HashMap::new()),
             inflight,
+            completed: Arc::new(AtomicU64::new(0)),
             queued_here: AtomicU32::new(0),
             slot_freed: Arc::new(Notify::new()),
             vllm_rate: RwLock::new(HashMap::new()),
@@ -532,6 +759,17 @@ impl Balancer {
             .get(name)
             .map(|counter| counter.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Requests still being served plus requests waiting in the local queue.
+    /// Zero means a restart cuts nothing.
+    fn outstanding(&self) -> u32 {
+        self.queued_here.load(Ordering::Relaxed)
+            + self
+                .inflight
+                .values()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .sum::<u32>()
     }
 
     fn enabled(&self, name: &str) -> bool {
@@ -648,7 +886,7 @@ impl Balancer {
         states
             .iter()
             .filter(|(name, s)| {
-                s.up && !down
+                s.up && self.enabled(name) && !down
                     .get(name.as_str())
                     .is_some_and(|until| *until > Instant::now())
             })
@@ -663,6 +901,9 @@ impl Balancer {
         let down = self.down_until.read().await;
         let mut known = false;
         for (name, s) in states.iter() {
+            if !self.enabled(name) {
+                continue;
+            }
             if !s.up
                 || down
                     .get(name.as_str())
@@ -687,6 +928,9 @@ impl Balancer {
         let down = self.down_until.read().await;
         let mut out: Vec<String> = Vec::new();
         for (name, s) in states.iter() {
+            if !self.enabled(name) {
+                continue;
+            }
             if !s.up
                 || down
                     .get(name.as_str())
@@ -712,6 +956,9 @@ impl Balancer {
         let down = self.down_until.read().await;
         let mut any_up = false;
         for (name, s) in states.iter() {
+            if !self.enabled(name) {
+                continue;
+            }
             if !s.up
                 || down
                     .get(name.as_str())
@@ -737,9 +984,9 @@ impl Balancer {
     /// as a fresh one, so the queue heads to the backend that frees first.
     ///
     /// `est_tokens` is the request's prompt size estimate: a backend whose
-    /// served window cannot hold it is skipped outright (spark serves 131K,
-    /// atlant/zeus 512K — a long dialogue sent to spark would occupy a slot
-    /// only to be rejected with 400). `exclude` skips one backend for this
+    /// served window cannot hold it is skipped outright (a 64K node next to a
+    /// 256K one would otherwise take the slot and reject the request with 400).
+    /// `exclude` skips one backend for this
     /// attempt after the engine itself reported a context overflow.
     #[cfg(test)]
     async fn try_reserve(
@@ -772,7 +1019,9 @@ impl Balancer {
             }
         };
         // A backend that advertises its models only receives the ones it
-        // serves; an empty list is "unknown yet" and stays permissive.
+        // serves; an empty list is "unknown yet" and stays permissive. The
+        // display label is deliberately not an alias: only the engine's own
+        // model list decides where a request may go.
         let serves = |states: &HashMap<String, BackendState>, name: &str| -> bool {
             let Some(model) = model else {
                 return true;
@@ -898,6 +1147,7 @@ impl Balancer {
         }
         let guard = InflightGuard {
             counter,
+            completed: Arc::clone(&self.completed),
             freed: Arc::clone(&self.slot_freed),
         };
         if let Some(state) = states.get_mut(&name) {
@@ -1095,6 +1345,33 @@ impl Balancer {
             }
         }
         let active = in_flight.max(running);
+        if let Some(detail) = detail.as_mut() {
+            if let Some(url) = backend.hw_url.as_deref() {
+                if let Ok(resp) = self
+                    .client
+                    .get(url)
+                    .timeout(Duration::from_millis(1500))
+                    .send()
+                    .await
+                {
+                    if let Ok(hardware) = resp.json::<Value>().await {
+                        if let Some(map) = detail.as_object_mut() {
+                            if let Some(existing) =
+                                map.get_mut("hardware").and_then(Value::as_object_mut)
+                            {
+                                if let Some(fresh) = hardware.as_object() {
+                                    for (key, value) in fresh {
+                                        existing.insert(key.clone(), value.clone());
+                                    }
+                                }
+                            } else {
+                                map.insert("hardware".to_string(), hardware);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let reported_context = status
             .get("context")
             .and_then(|c| c.get("max_positions"))
@@ -1163,37 +1440,102 @@ impl Balancer {
         if let Ok((code, _, body)) = self.fetch_bytes(backend, "/metrics", 5.0).await {
             if (200..300).contains(&code) {
                 if let Ok(s) = String::from_utf8(body.to_vec()) {
-                    if s.contains("vllm:") || s.contains("lmstudio:") {
+                    if s.contains("vllm:")
+                        || s.contains("lmstudio:")
+                        || s.contains("infernix_")
+                        || s.contains("tensorfold:")
+                    {
                         text = s;
                         metrics_available = true;
                     }
                 }
             }
         }
-        let running = prom_sum(&text, "vllm:num_requests_running").unwrap_or(0.0);
-        let waiting = prom_sum(&text, "vllm:num_requests_waiting").unwrap_or(0.0);
-        let gen_now = prom_sum(&text, "vllm:generation_tokens_total").unwrap_or(0.0);
-        let prompt_now = prom_sum(&text, "vllm:prompt_tokens_total").unwrap_or(0.0);
-        let done = prom_sum(&text, "vllm:request_success_total").unwrap_or(0.0);
-        let kv_usage = prom_sum(&text, "vllm:kv_cache_usage_perc").unwrap_or(0.0);
-        let draft_tokens = prom_sum(&text, "vllm:spec_decode_num_draft_tokens_total").unwrap_or(0.0);
-        let accepted = prom_sum(&text, "vllm:spec_decode_num_accepted_tokens_total").unwrap_or(0.0);
-        let pc_queries = prom_sum(&text, "vllm:prefix_cache_queries_total").unwrap_or(0.0);
-        let pc_hits = prom_sum(&text, "vllm:prefix_cache_hits_total").unwrap_or(0.0);
+        // vLLM exposes vllm:* counters; Infernix mirrors the same quantities
+        // under infernix_* (running/waiting, token totals, KV pages);
+        // TensorFold uses tensorfold:* (KV as a per-pool ratio, not a percent).
+        let running = prom_sum(&text, "vllm:num_requests_running")
+            .or_else(|| prom_sum(&text, "infernix_requests_running"))
+            .or_else(|| prom_sum(&text, "tensorfold:requests_running"))
+            .unwrap_or(0.0);
+        let waiting = prom_sum(&text, "vllm:num_requests_waiting")
+            .or_else(|| prom_sum(&text, "infernix_requests_waiting"))
+            .or_else(|| prom_sum(&text, "tensorfold:requests_waiting"))
+            .unwrap_or(0.0);
+        let gen_now = prom_sum(&text, "vllm:generation_tokens_total")
+            .or_else(|| prom_sum(&text, "infernix_generation_tokens_total"))
+            .or_else(|| prom_sum(&text, "tensorfold:generation_tokens_total"))
+            .unwrap_or(0.0);
+        let prompt_now = prom_sum(&text, "vllm:prompt_tokens_total")
+            .or_else(|| prom_sum(&text, "infernix_prefill_tokens_total"))
+            .or_else(|| prom_sum(&text, "tensorfold:prompt_tokens_total"))
+            .unwrap_or(0.0);
+        let done = prom_sum(&text, "vllm:request_success_total")
+            .or_else(|| prom_sum(&text, "infernix_requests_total"))
+            .or_else(|| prom_sum(&text, "tensorfold:request_latency_seconds_count"))
+            .unwrap_or(0.0);
+        let kv_usage = prom_sum(&text, "vllm:kv_cache_usage_perc")
+            .or_else(|| {
+                let used = prom_sum(&text, "infernix_device_kv_used_pages")?;
+                let capacity = prom_sum(&text, "infernix_device_kv_capacity_pages")?;
+                (capacity > 0.0).then(|| used / capacity * 100.0)
+            })
+            .or_else(|| prom_max(&text, "tensorfold:kv_cache_usage_ratio"))
+            .unwrap_or(0.0);
+        let draft_tokens = prom_sum(&text, "vllm:spec_decode_num_draft_tokens_total")
+            .or_else(|| prom_sum(&text, "infernix_spec_decode_draft_tokens_total"))
+            .or_else(|| prom_sum(&text, "tensorfold:mtp_drafted_total"))
+            .unwrap_or(0.0);
+        let accepted = prom_sum(&text, "vllm:spec_decode_num_accepted_tokens_total")
+            .or_else(|| prom_sum(&text, "infernix_spec_decode_accepted_tokens_total"))
+            .or_else(|| prom_sum(&text, "tensorfold:mtp_accepted_total"))
+            .unwrap_or(0.0);
+        let pc_queries = prom_sum(&text, "vllm:prefix_cache_queries_total")
+            .or_else(|| prom_sum(&text, "tensorfold:prefix_cache_queries_total"))
+            .unwrap_or(0.0);
+        let pc_hits = prom_sum(&text, "vllm:prefix_cache_hits_total")
+            .or_else(|| prom_sum(&text, "tensorfold:prefix_cache_hits_total"))
+            .unwrap_or(0.0);
 
         // Aggregate decode/prefill rates from the counter deltas over one poll
         // interval; the first sample after a restart has no predecessor and
-        // shows 0 until the next tick.
+        // shows 0 until the next tick. TensorFold's completion counters only
+        // move at request end, so its live scheduler counters drive the rate.
+        let is_tensorfold = metrics_available && text.contains("tensorfold:");
+        let rate_gen_now = if is_tensorfold {
+            prom_labeled_sum(&text, "tensorfold:scheduler_tokens_total", "mode=\"decode\"")
+                .unwrap_or(gen_now)
+        } else {
+            gen_now
+        };
+        let rate_prompt_now = if is_tensorfold {
+            let mut total = 0.0;
+            let mut found = false;
+            for mode in ["mode=\"prefill_compute\"", "mode=\"prefill_cache\""] {
+                if let Some(value) =
+                    prom_labeled_sum(&text, "tensorfold:scheduler_tokens_total", mode)
+                {
+                    total += value;
+                    found = true;
+                }
+            }
+            if found { total } else { prompt_now }
+        } else {
+            prompt_now
+        };
         let now = Instant::now();
         let (tok_s, prefill_tok_s) = {
             let mut prev = self.vllm_rate.write().await;
-            match prev.insert(backend.name.clone(), (gen_now, prompt_now, now)) {
+            match prev.insert(
+                backend.name.clone(),
+                (rate_gen_now, rate_prompt_now, now),
+            ) {
                 Some((g, p, at)) => {
                     let dt = now.duration_since(at).as_secs_f64();
                     if dt >= 0.5 {
                         (
-                            (gen_now - g).max(0.0) / dt,
-                            (prompt_now - p).max(0.0) / dt,
+                            (rate_gen_now - g).max(0.0) / dt,
+                            (rate_prompt_now - p).max(0.0) / dt,
                         )
                     } else {
                         (0.0, 0.0)
@@ -1218,8 +1560,18 @@ impl Balancer {
         } else {
             "idle"
         };
+        let per_slot_tps = (busy_slots > 0 && tok_s > 0.0)
+            .then_some(tok_s / busy_slots as f64);
         let slot_objs: Vec<Value> = (0..busy_slots)
-            .map(|i| json!({ "slot": i, "state": slot_state, "held_tokens": 0 }))
+            .map(|i| {
+                json!({
+                    "slot": i,
+                    "state": slot_state,
+                    "tok_s": per_slot_tps,
+                    "approximate": true,
+                    "held_tokens": 0
+                })
+            })
             .collect();
         // Optional hardware telemetry (vllm engines expose none themselves).
         let mut hardware = None;
@@ -1297,7 +1649,7 @@ impl Balancer {
     async fn usable(&self, states: &HashMap<String, BackendState>, name: &str) -> bool {
         let down = self.down_until.read().await;
         let cooling = down.get(name).is_some_and(|until| *until > Instant::now());
-        states.get(name).map(|s| s.up).unwrap_or(false) && !cooling
+        states.get(name).map(|s| s.up).unwrap_or(false) && !cooling && self.enabled(name)
     }
 
 
@@ -1319,6 +1671,7 @@ impl Balancer {
             capacity: u32,
             waiting: u32,
             outside: u32,
+            solo: u32,
             served: f64,
             output_tokens: f64,
             kv: Option<f64>,
@@ -1366,6 +1719,11 @@ impl Balancer {
         let mut accs: Vec<Acc> = Vec::new();
         for (name, state) in snapshots {
             let Some(cfg) = self.backend(name) else { continue };
+            // Disabled nodes are shown as cards but contribute neither slots
+            // nor live load to a model group.
+            if !self.enabled(name) {
+                continue;
+            }
             let label = cfg
                 .label
                 .clone()
@@ -1409,22 +1767,38 @@ impl Balancer {
             }
             acc.up += 1;
             acc.tps += backend_tps(state);
-            acc.prefill += state
-                .detail
-                .get("live")
-                .and_then(|l| l.get("prefill_tok_s_mean"))
-                .and_then(Value::as_f64)
-                .or_else(|| {
-                    state
-                        .detail
-                        .get("hardware")
-                        .and_then(|h| h.get("prefill_tok_s_mean"))
-                        .and_then(Value::as_f64)
-                })
-                .unwrap_or(0.0);
+            let live = state.detail.get("live");
+            let active = live
+                .and_then(|l| l.get("state"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "generating" || s == "reading")
+                || state.busy_slots > 0
+                || state.waiting > 0
+                || state.outside > 0;
+            if active {
+                acc.prefill += live
+                    .and_then(|l| l.get("prefill_tok_s_mean"))
+                    .and_then(Value::as_f64)
+                    .or_else(|| {
+                        state
+                            .detail
+                            .get("hardware")
+                            .and_then(|h| h.get("prefill_tok_s_mean"))
+                            .and_then(Value::as_f64)
+                    })
+                    .unwrap_or(0.0);
+            }
             acc.busy += state.busy_slots.max(self.inflight(name));
+            let running = live
+                .and_then(|l| l.get("running"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(state.serving);
+            let over = running.saturating_sub(cfg.default_slots);
+            let solo = state.outside.saturating_sub(over).saturating_sub(state.waiting);
             acc.waiting += state.waiting;
-            acc.outside += state.outside;
+            acc.outside += over;
+            acc.solo += solo;
             if let Some(kv) = state
                 .detail
                 .get("vllm")
@@ -1443,6 +1817,31 @@ impl Balancer {
                 }
             }
         }
+        // A disabled node's slots are gone, but its completed requests are
+        // history: fold them into the model group if an active node still
+        // keeps that group on the dashboard, so the "done" counter never
+        // jumps backwards when a node is switched off.
+        for (name, state) in snapshots {
+            if self.enabled(name) {
+                continue;
+            }
+            let Some(cfg) = self.backend(name) else { continue };
+            let label = cfg
+                .label
+                .clone()
+                .or_else(|| state.model.clone())
+                .unwrap_or_else(|| name.clone());
+            let Some(acc) = accs.iter_mut().find(|a| a.label == label) else {
+                continue;
+            };
+            if let Some(totals) = state.detail.get("totals") {
+                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
+                acc.output_tokens += totals
+                    .get("output_tokens")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+            }
+        }
         accs.into_iter()
             .map(|a| {
                 json!({
@@ -1458,6 +1857,7 @@ impl Balancer {
                     "capacity": a.capacity,
                     "waiting": a.waiting,
                     "outside": a.outside,
+                    "solo": a.solo,
                     "served": a.served,
                     "output_tokens": a.output_tokens,
                     "kv": a.kv,
@@ -1493,22 +1893,25 @@ impl Balancer {
             let capacity = b.default_slots;
             let free = capacity.saturating_sub(busy.min(capacity));
             let is_usable = self.usable(&states, &b.name).await;
+            let enabled = self.enabled(&b.name);
             any_usable |= is_usable;
+            let routing_free = if enabled { free } else { 0 };
             backends.push(json!({
                 "name": b.name,
                 "kind": b.kind,
                 "label": b.label,
-                "up": s.up,
+                "up": s.up && enabled,
                 "usable": is_usable,
-                "gate_slots": capacity,
+                "enabled": enabled,
+                "gate_slots": if enabled { capacity } else { 0 },
                 "engine_slots": s.requested,
                 "busy": busy,
-                "free": free,
+                "free": routing_free,
                 "queued": s.queued,
                 "waiting": s.waiting,
                 "outside_slots": s.outside,
                 "busy_slots": s.busy_slots,
-                "idle_slots": free,
+                "idle_slots": routing_free,
                 "serving": s.serving,
                 "inflight": inflight,
                 "requested": s.requested,
@@ -1518,7 +1921,6 @@ impl Balancer {
                 "max_context": s.max_context,
                 "kv_full": kv_full(&s),
                 "draining": self.draining(&b.name),
-                "enabled": self.enabled(&b.name),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
             }));
@@ -1646,6 +2048,7 @@ async fn node_proxy(
             Instant::now(),
             None,
             Arc::clone(&balancer.recent),
+            None,
             None,
         ),
         Err(err) => (
@@ -1815,7 +2218,8 @@ async fn dashboard_api(
         let backend = balancer.backend(&name);
         let kind = backend.map(|b| b.kind.clone()).unwrap_or_default();
         let label = backend.and_then(|b| b.label.clone()).or_else(|| state.model.clone());
-        let gate_slots = backend.map(|b| b.default_slots).unwrap_or(1);
+        let enabled = balancer.enabled(&name);
+        let gate_slots = if enabled { backend.map(|b| b.default_slots).unwrap_or(1) } else { 0 };
         let inflight = balancer.inflight(&name);
         let busy = state.busy_slots.max(inflight);
         let free = gate_slots.saturating_sub(busy.min(gate_slots));
@@ -1828,12 +2232,15 @@ async fn dashboard_api(
                 object.remove("conversation_cache");
             }
         }
+        let draining = balancer.draining(&name);
+        let unified_memory = backend.and_then(|b| b.unified_memory);
+        let up = state.up && enabled;
         engines.insert(
             name,
             json!({
                 "kind": kind,
                 "label": label,
-                "up": state.up,
+                "up": up,
                 "gate_slots": gate_slots,
                 "engine_slots": state.requested,
                 "engine_busy_slots": state.busy_slots,
@@ -1852,6 +2259,9 @@ async fn dashboard_api(
                 "max_context": state.max_context,
                 "kv_full": kv_full(&state),
                 "engine": state.engine,
+                "enabled": enabled,
+                "draining": draining,
+                "unified_memory": unified_memory,
                 "error": state.error,
                 "metrics": metrics,
             }),
@@ -1986,8 +2396,8 @@ fn node_types() -> Value {
          "description":"OpenAI API plus Prometheus /metrics (running/waiting, KV cache, MTP acceptance)."},
         {"id":"lmstudio","title":"LM Studio","protocol":"openai","slots":2,
          "description":"OpenAI API only: no metrics, set the context window manually."},
-        {"id":"mlx-vlm","title":"MLX-VLM","protocol":"openai","slots":2,
-         "description":"Apple-silicon OpenAI server: no metrics, set the context window manually."},
+        {"id":"mlx-vlm","title":"MLX-VLM","protocol":"openai","slots":2,"unified":true,
+         "description":"Apple-silicon OpenAI server: no metrics, set the context window manually. Unified memory: one MEM gauge, no separate VRAM."},
         {"id":"hyperqwen","title":"HyperQwen","protocol":"openai","slots":2,
          "description":"OpenAI-compatible HyperQwen server."},
         {"id":"openai","title":"OpenAI-compatible","protocol":"openai","slots":1,
@@ -2029,7 +2439,7 @@ fn redact_config(value: &mut Value) {
                 if map
                     .get("api_key")
                     .and_then(Value::as_str)
-                    .is_some_and(|key| !key.is_empty())
+                    .is_some_and(|key| !key.is_empty() && !key.contains("${"))
                 {
                     map.insert("api_key".to_string(), json!("***"));
                 }
@@ -2320,6 +2730,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "up": s.up,
             "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
+            "unified_memory": b.unified_memory,
             "models": s.models,
             "model": s.model,
             "engine": s.engine,
@@ -2844,6 +3255,118 @@ async fn admin_diagnostics(
     .into_response()
 }
 
+/// `hw_url` local provider: CPU/RAM from /proc and GPUs from nvidia-smi.
+/// The previous sample is kept so CPU% is a delta, not a lifetime average.
+static HW_CPU: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+
+fn read_cpu_percent() -> f64 {
+    let Ok(text) = std::fs::read_to_string("/proc/stat") else {
+        return 0.0;
+    };
+    let Some(line) = text.lines().next() else { return 0.0 };
+    let values: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    if values.len() < 4 {
+        return 0.0;
+    }
+    let idle = values[3] + values.get(4).copied().unwrap_or(0);
+    let total: u64 = values.iter().sum();
+    let now = Instant::now();
+    let Ok(mut prev) = HW_CPU.lock() else { return 0.0 };
+    let pct = match *prev {
+        Some((at, old_total, old_idle)) if total > old_total && now > at => {
+            let dt = (total - old_total) as f64;
+            let di = idle.saturating_sub(old_idle) as f64;
+            ((dt - di).max(0.0) / dt * 100.0).clamp(0.0, 100.0)
+        }
+        _ => 0.0,
+    };
+    *prev = Some((now, total, idle));
+    pct
+}
+
+fn read_memory() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total = 0u64;
+    let mut available = 0u64;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let kb = value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match key {
+            "MemTotal" => total = kb,
+            "MemAvailable" => available = kb,
+            _ => {}
+        }
+    }
+    (total.saturating_sub(available) * 1024, total * 1024)
+}
+
+fn read_gpus() -> Vec<Value> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output();
+    let Ok(output) = output else { return Vec::new() };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut gpus = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let number = |s: &str| s.parse::<f64>().ok();
+        gpus.push(json!({
+            "index": fields[0].parse::<u64>().unwrap_or(0),
+            "name": fields[1],
+            "util": number(fields[2]),
+            "mem_used": number(fields[3]).map(|v| (v * 1_048_576.0) as u64),
+            "mem_total": number(fields[4]).map(|v| (v * 1_048_576.0) as u64),
+            "temp": number(fields[5]),
+            "power": number(fields[6]),
+        }));
+    }
+    gpus
+}
+
+fn read_local_hw() -> Value {
+    let (ram_used, ram_total) = read_memory();
+    let cpu = read_cpu_percent();
+    let gpus = read_gpus();
+    let util: Vec<f64> = gpus.iter().filter_map(|g| g.get("util").and_then(Value::as_f64)).collect();
+    let temps: Vec<f64> = gpus.iter().filter_map(|g| g.get("temp").and_then(Value::as_f64)).collect();
+    let powers: Vec<f64> = gpus.iter().filter_map(|g| g.get("power").and_then(Value::as_f64)).collect();
+    let mem_used: u64 = gpus.iter().filter_map(|g| g.get("mem_used").and_then(Value::as_u64)).sum();
+    let mem_total: u64 = gpus.iter().filter_map(|g| g.get("mem_total").and_then(Value::as_u64)).sum();
+    json!({
+        "cpu": cpu,
+        "ram_used": ram_used,
+        "ram_total": ram_total,
+        "gpu_util": if util.is_empty() { 0.0 } else { util.iter().sum::<f64>() / util.len() as f64 },
+        "gpu_temp": temps.iter().copied().fold(0.0f64, f64::max),
+        "gpu_power": powers.iter().sum::<f64>(),
+        "gpu_mem_used": mem_used,
+        "gpu_mem_total": mem_total,
+        "gpus": gpus,
+        "skin_temp": Value::Null,
+    })
+}
+
+async fn local_hw_handler() -> axum::Json<Value> {
+    let value = tokio::task::spawn_blocking(read_local_hw)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    axum::Json(value)
+}
+
 /// True when a vLLM backend's KV pool is at or above the admission threshold.
 fn kv_full(s: &BackendState) -> bool {
     s.detail
@@ -2876,6 +3399,76 @@ fn prom_sum(text: &str, name: &str) -> Option<f64> {
             None => rest,
         };
         if let Some(value) = after_labels
+            .trim()
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if value.is_finite() {
+                total += value;
+                found = true;
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+/// Largest sample of one Prometheus metric family. Used for per-pool gauges
+/// such as TensorFold's `kv_cache_usage_ratio`, where summing pools would
+/// report more than 100% of a single stream's cache.
+fn prom_max(text: &str, name: &str) -> Option<f64> {
+    let mut found = false;
+    let mut maximum = f64::NEG_INFINITY;
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let rest = match line.strip_prefix(name) {
+            Some(rest) if rest.starts_with('{') || rest.starts_with(' ') || rest.starts_with('\t') => rest,
+            _ => continue,
+        };
+        let after_labels = match rest.rfind('}') {
+            Some(idx) => &rest[idx + 1..],
+            None => rest,
+        };
+        if let Some(value) = after_labels
+            .trim()
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if value.is_finite() {
+                maximum = maximum.max(value);
+                found = true;
+            }
+        }
+    }
+    found.then_some(maximum)
+}
+
+/// Sum only samples carrying one exact label, e.g.
+/// `tensorfold:scheduler_tokens_total{mode="decode"}`. TensorFold updates
+/// these scheduler counters while a request is running, unlike its
+/// generation_tokens_total, which is bumped only when a request finishes.
+fn prom_labeled_sum(text: &str, name: &str, label: &str) -> Option<f64> {
+    let mut found = false;
+    let mut total = 0.0f64;
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let rest = match line.strip_prefix(name) {
+            Some(rest) if rest.starts_with('{') => rest,
+            _ => continue,
+        };
+        let Some(close) = rest.rfind('}') else {
+            continue;
+        };
+        let labels = &rest[1..close];
+        if !labels.split(',').any(|part| part.trim() == label) {
+            continue;
+        }
+        if let Some(value) = rest[close + 1..]
             .trim()
             .split_whitespace()
             .next()
@@ -3072,7 +3665,11 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         // backends in config order without reserving a slot, so they keep
         // answering while the fleet is fully busy.
         let mut last_error = String::from("no backend");
-        for backend in &balancer.backends {
+        for backend in balancer
+            .backends
+            .iter()
+            .filter(|b| balancer.enabled(&b.name))
+        {
             match forward(&balancer, &backend.name, &parts, &body, &path, started).await {
                 // relay()'s LogGuard logs the request once the body finishes;
                 // no duplicate entry here.
@@ -3404,7 +4001,16 @@ async fn forward_reserved(
                     status,
                 };
             }
-            let relayed = relay(response, name, path, started, Some(guard), Arc::clone(&balancer.recent), model);
+            let relayed = relay(
+                response,
+                name,
+                path,
+                started,
+                Some(guard),
+                Arc::clone(&balancer.recent),
+                model,
+                Some(est_prompt_tokens(body)),
+            );
             ForwardResult::Sent { response: relayed, status }
         }
         Err(err) => ForwardResult::ConnectError { err: err.to_string(), guard },
@@ -3422,7 +4028,16 @@ async fn forward(
 ) -> anyhow::Result<(Response, u16)> {
     let response = forward_inner(balancer, name, parts, body, path).await?;
     let status = response.status;
-    let relayed = relay(response, name, path, started, None, Arc::clone(&balancer.recent), None);
+    let relayed = relay(
+        response,
+        name,
+        path,
+        started,
+        None,
+        Arc::clone(&balancer.recent),
+        None,
+        None,
+    );
     Ok((relayed, status))
 }
 
@@ -3517,6 +4132,7 @@ fn relay(
     guard: Option<InflightGuard>,
     recent: Arc<Mutex<VecDeque<Value>>>,
     model: Option<&str>,
+    prompt_est: Option<u32>,
 ) -> Response {
     let status = response.status;
     let content_type = response
@@ -3545,6 +4161,8 @@ fn relay(
             status,
             model: model.map(str::to_string),
             started,
+            prompt_est,
+            telemetry: RequestTelemetry::default(),
             recent,
         },
     });
@@ -3572,9 +4190,27 @@ async fn main() -> anyhow::Result<()> {
         .cloned()
         .unwrap_or_else(|| "/opt/inference-balancer/config.json".into());
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    if cfg.admin_password.as_deref().unwrap_or("").is_empty() {
+        eprintln!(
+            "[balancer] WARNING: /admin has no password (admin API is open on {})",
+            cfg.listen
+        );
+    }
     let listen = cfg.listen.clone();
     let port = cfg.port;
     let balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
+    for backend in &balancer.backends {
+        if backend
+            .api_key
+            .as_deref()
+            .is_some_and(|key| key.contains("${"))
+        {
+            eprintln!(
+                "[balancer] WARNING: api_key for {} still has an unresolved env placeholder",
+                backend.name
+            );
+        }
+    }
     balancer.spawn_pollers();
 
     let app = Router::new()
@@ -3584,6 +4220,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/dashboard", get(dashboard_page))
         .route("/api/dashboard", get(dashboard_api))
         .route("/balancer/metrics", get(prometheus_metrics))
+        .route("/hw/local", get(local_hw_handler))
         .route("/admin", get(admin_page))
         .route("/admin/login", post(admin_login))
         .route("/admin/logout", post(admin_logout))
@@ -3618,14 +4255,15 @@ async fn main() -> anyhow::Result<()> {
             .join(", ")
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(Arc::clone(&balancer)))
         .await?;
     Ok(())
 }
 
 /// Drain in-flight requests on SIGTERM (systemctl stop/restart) instead of
-/// cutting them off: each cut looks like a cancel to the engine.
-async fn shutdown_signal() {
+/// cutting them off: each cut looks like a cancel to the engine and like
+/// "upstream connection lost" to the agent, which then retries the whole turn.
+async fn shutdown_signal(balancer: Arc<Balancer>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -3646,13 +4284,35 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     println!("[balancer] shutdown signal: draining in-flight requests");
-    // Leave systemd's TimeoutStopSec (30 s) some headroom: exit 0 ourselves so
-    // a stop is clean even when a long generation is still in flight.
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        println!("[balancer] drain window elapsed: exiting");
-        std::process::exit(0);
-    });
+    // Wait for the requests themselves, not for a fixed short window: a config
+    // restart used to cut every generation longer than 25 s. The future stays
+    // unresolved while draining, so the server keeps accepting new requests
+    // instead of taking the port dark under a long generation. Resolving it
+    // then starts axum's own graceful shutdown, which closes idle keep-alives
+    // and lets main exit on its own. The cap only bounds how long a stop may
+    // take; systemd's TimeoutStopSec must stay above it.
+    let cap = Duration::from_secs_f64(balancer.cfg.shutdown_drain_s.max(0.0));
+    let started = Instant::now();
+    // Wait for the requests that were already in flight when the signal
+    // arrived, not for a global zero: under continuous load the fleet never
+    // empties, and waiting for that would just hit the cap. Requests that
+    // arrive meanwhile are served normally and finished by axum's own
+    // graceful shutdown once this future resolves.
+    let target = balancer.completed.load(Ordering::Acquire)
+        + u64::from(balancer.outstanding());
+    loop {
+        let done = balancer.completed.load(Ordering::Acquire);
+        let left = balancer.outstanding();
+        if done >= target {
+            println!("[balancer] drain complete ({done}/{target}): exiting");
+            break;
+        }
+        if started.elapsed() >= cap {
+            println!("[balancer] drain window elapsed ({left} request(s) still in flight): exiting");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 #[cfg(test)]
@@ -3725,6 +4385,85 @@ mod tests {
         set(&balancer, "atlant", 0, 0).await; // 3/3 serving
         set(&balancer, "zeus", 0, 0).await;   // 4/4 serving
         assert_eq!(pick(&balancer, None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_backend_queues_the_request_until_a_slot_is_released() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"queue_timeout_s":2.0,"poll_interval_s":0.05,
+                "backends":[{"name":"only","base_url":"http://only.test","default_slots":1}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "only", 1, 0).await;
+
+        let (name, guard) = balancer.try_reserve(None, 0, None).await.unwrap();
+        assert_eq!(name, "only");
+        let waiting = {
+            let balancer = Arc::clone(&balancer);
+            tokio::spawn(async move {
+                balancer
+                    .reserve_for(None, 0, None, None)
+                    .await
+                    .map(|(name, _guard)| name)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "request must wait in the proxy queue");
+
+        drop(guard);
+        let picked = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("queued request must wake on release")
+            .unwrap();
+        assert_eq!(picked, Some("only".into()));
+    }
+
+    #[tokio::test]
+    async fn a_busy_model_does_not_fall_through_to_a_free_other_model() {
+        // A free slot on a backend that does not serve the requested model is
+        // not a reason to route there: the request waits for its own model.
+        let cfg: Config = serde_json::from_str(
+            r#"{"queue_timeout_s":2.0,"poll_interval_s":0.05,"backends":[
+                {"name":"a","base_url":"http://a.test","default_slots":1},
+                {"name":"b","base_url":"http://b.test","default_slots":1}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "a", 1, 0).await;
+        set(&balancer, "b", 1, 0).await;
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("a").unwrap().models = vec!["model-a".into()];
+            states.get_mut("b").unwrap().models = vec!["model-b".into()];
+        }
+
+        let (name, guard) = balancer
+            .try_reserve_for(None, 0, None, Some("model-a"))
+            .await
+            .unwrap();
+        assert_eq!(name, "a");
+        let waiting = {
+            let balancer = Arc::clone(&balancer);
+            tokio::spawn(async move {
+                balancer
+                    .reserve_for(None, 0, None, Some("model-a"))
+                    .await
+                    .map(|(name, _guard)| name)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !waiting.is_finished(),
+            "a free slot for model-b must not satisfy model-a"
+        );
+
+        drop(guard);
+        let picked = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("queued request must wake on release")
+            .unwrap();
+        assert_eq!(picked, Some("a".into()));
     }
 
     #[tokio::test]
@@ -3879,6 +4618,14 @@ mod tests {
         assert_eq!(shown["dashboard_token"], "***");
         assert_eq!(shown["backends"][0]["api_key"], "***");
         assert!(shown["backends"][1].get("api_key").is_none());
+        // An env placeholder is not a secret: keep it visible so the editor
+        // round-trips it instead of writing the expanded key back to disk.
+        let mut templated = json!({"backends": [{"name": "p", "api_key": "${INFERNIX_API_KEY}"}]});
+        redact_config(&mut templated);
+        assert_eq!(templated["backends"][0]["api_key"], "${INFERNIX_API_KEY}");
+        let current = templated.clone();
+        restore_secrets(&mut templated, &current);
+        assert_eq!(templated["backends"][0]["api_key"], "${INFERNIX_API_KEY}");
         restore_secrets(&mut shown, &original);
         assert_eq!(shown["dashboard_token"], "tok");
         assert_eq!(shown["backends"][0]["api_key"], "k1");
@@ -3943,7 +4690,8 @@ mod tests {
             r#"{"backends":[
                 {"name":"a","base_url":"http://a.test","default_slots":1,"label":"flash"},
                 {"name":"b","base_url":"http://b.test","default_slots":1,"label":"flash"},
-                {"name":"c","base_url":"http://c.test","default_slots":8,"kind":"vllm","label":"small"}]}"#,
+                {"name":"c","base_url":"http://c.test","default_slots":8,"kind":"vllm","label":"small"},
+                {"name":"d","base_url":"http://d.test","default_slots":4,"label":"flash","enabled":false}]}"#,
         )
         .unwrap();
         let balancer = Balancer::new(cfg).unwrap();
@@ -3970,6 +4718,10 @@ mod tests {
                 "vllm": {"kv_cache_usage": 0.5, "prefix_cache_queries": 100.0, "prefix_cache_hits": 30.0},
                 "totals": {"requests": 4.0, "output_tokens": 400.0}
             }));
+            let d = states.get_mut("d").unwrap();
+            d.up = true;
+            d.busy_slots = 2;
+            d.detail = Arc::new(json!({"totals": {"requests": 7.0, "output_tokens": 70.0}}));
         }
         let snaps: Vec<(String, BackendState)> = {
             let states = balancer.states.read().await;
@@ -3982,8 +4734,10 @@ mod tests {
         assert_eq!(flash["tps"], 100.0);
         assert_eq!(flash["busy"], 1);
         assert_eq!(flash["capacity"], 2);
-        // Cumulative counters from a down engine are kept, live TPS is not.
-        assert_eq!(flash["served"], 15.0);
+        // Cumulative counters from a down engine are kept, live TPS is not;
+        // a disabled node adds history but neither slots nor load.
+        assert_eq!(flash["served"], 22.0);
+        assert_eq!(flash["total"], 2);
         assert_eq!(flash["hit"]["kind"], "expert");
         assert!((flash["hit"]["value"].as_f64().unwrap() - 0.85).abs() < 1e-9);
         let small = groups.iter().find(|g| g["label"] == "small").unwrap();
@@ -4022,6 +4776,96 @@ mod tests {
         assert!(balancer.model_served("qwen3.8-27b").await);
         assert!(!balancer.model_served("qwen3.8-2.4T").await);
         assert!(balancer.served_models().await.contains(&"qwen3.8-27b".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_display_label_is_not_a_model_alias() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"a","base_url":"http://a.test","default_slots":1,"label":"shared"},
+                {"name":"b","base_url":"http://b.test","default_slots":1,"label":"other"}
+            ]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "a", 1, 0).await;
+        set(&balancer, "b", 1, 0).await;
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("a").unwrap().models = vec!["real-a".into()];
+            states.get_mut("b").unwrap().models = vec!["real-b".into()];
+        }
+        // The label only groups the dashboard; it must not make a backend
+        // eligible for a model it does not advertise.
+        assert!(balancer
+            .try_reserve_for(None, 1_000, None, Some("shared"))
+            .await
+            .is_none());
+        let (name, guard) = balancer
+            .try_reserve_for(None, 1_000, None, Some("real-a"))
+            .await
+            .unwrap();
+        assert_eq!(name, "a");
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn disabled_backends_are_not_discoverable() {
+        let balancer = test_balancer();
+        set(&balancer, "atlant", 3, 0).await;
+        set(&balancer, "zeus", 4, 0).await;
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("atlant").unwrap().models = vec!["atlant-model".into()];
+            states.get_mut("zeus").unwrap().models = vec!["zeus-model".into()];
+            states.get_mut("atlant").unwrap().max_context = 1_000;
+            states.get_mut("zeus").unwrap().max_context = 100_000;
+        }
+        balancer
+            .backend("zeus")
+            .unwrap()
+            .enabled
+            .store(false, Ordering::Relaxed);
+        assert!(balancer.model_served("atlant-model").await);
+        assert!(!balancer.model_served("zeus-model").await);
+        let served = balancer.served_models().await;
+        assert!(served.contains(&"atlant-model".to_string()));
+        assert!(!served.contains(&"zeus-model".to_string()));
+        assert!(balancer
+            .try_reserve_for(None, 1_000, None, Some("zeus-model"))
+            .await
+            .is_none());
+        // A disabled node neither keeps the fleet "usable" nor makes a prompt
+        // that no active node can hold look serviceable.
+        assert_eq!(balancer.usable_count().await, 1);
+        assert!(balancer.no_backend_fits(5_000).await);
+    }
+
+    #[test]
+    fn env_placeholders_expand_only_when_defined() {
+        fn lookup(name: &str) -> Option<String> {
+            (name == "KEY").then(|| "secret".to_string())
+        }
+        assert_eq!(expand_env_with("Bearer ${KEY}", lookup), "Bearer secret");
+        assert_eq!(expand_env_with("${KEY}-${KEY}", lookup), "secret-secret");
+        assert_eq!(expand_env_with("${MISSING}", lookup), "${MISSING}");
+        assert_eq!(expand_env_with("plain", lookup), "plain");
+    }
+
+    #[test]
+    fn unified_memory_is_tri_state() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"auto","base_url":"http://a.test"},
+                {"name":"on","base_url":"http://b.test","unified_memory":true},
+                {"name":"off","base_url":"http://c.test","unified_memory":false}
+            ]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        assert_eq!(balancer.backend("auto").unwrap().unified_memory, None);
+        assert_eq!(balancer.backend("on").unwrap().unified_memory, Some(true));
+        assert_eq!(balancer.backend("off").unwrap().unified_memory, Some(false));
     }
 
     #[test]
@@ -4208,6 +5052,82 @@ mod tests {
     }
 
     #[test]
+    fn prom_max_picks_the_largest_pool_ratio() {
+        let text = "tensorfold:kv_cache_usage_ratio{pool=\"0\"} 0.375797\n\
+                    tensorfold:kv_cache_usage_ratio{pool=\"1\"} 0.913865\n\
+                    tensorfold:kv_cache_usage_ratio{pool=\"2\"} 0.159245\n";
+        assert_eq!(prom_max(text, "tensorfold:kv_cache_usage_ratio"), Some(0.913865));
+        assert_eq!(prom_max(text, "tensorfold:not_a_metric"), None);
+    }
+
+    #[test]
+    fn prom_labeled_sum_selects_one_mode() {
+        let text = "tensorfold:scheduler_tokens_total{mode=\"prefill_compute\"} 9651\n\
+                    tensorfold:scheduler_tokens_total{mode=\"prefill_cache\"} 0\n\
+                    tensorfold:scheduler_tokens_total{mode=\"decode\"} 766\n";
+        assert_eq!(
+            prom_labeled_sum(text, "tensorfold:scheduler_tokens_total", "mode=\"decode\""),
+            Some(766.0)
+        );
+        assert_eq!(
+            prom_labeled_sum(text, "tensorfold:scheduler_tokens_total", "mode=\"prefill\""),
+            None
+        );
+    }
+
+    #[test]
+    fn proxy_telemetry_reads_sse_usage_and_finish() {
+        let mut telemetry = RequestTelemetry::default();
+        telemetry.observe(
+            br#"data: {"choices":[{"delta":{"reasoning_content":"a"},"finish_reason":null}]}
+
+"#,
+        );
+        telemetry.observe(
+            br#"data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}
+
+"#,
+        );
+        let summary = telemetry.summary(Instant::now(), Some(5));
+        assert_eq!(summary["prompt_tokens"], 7);
+        assert_eq!(summary["output_tokens"], 2);
+        assert_eq!(summary["finish"], "stop");
+        assert_eq!(summary["tokens_estimated"], false);
+    }
+
+    #[test]
+    fn proxy_telemetry_reads_nonstream_json() {
+        let mut telemetry = RequestTelemetry::default();
+        telemetry.observe(
+            br#"{"choices":[{"message":{"content":"hello"},"finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#,
+        );
+        let summary = telemetry.summary(Instant::now(), Some(9));
+        assert_eq!(summary["prompt_tokens"], 4);
+        assert_eq!(summary["output_tokens"], 1);
+        assert_eq!(summary["finish"], "length");
+        assert_eq!(summary["tokens_estimated"], false);
+    }
+
+    #[test]
+    fn proxy_telemetry_marks_stream_delta_fallback_as_estimated() {
+        let mut telemetry = RequestTelemetry::default();
+        telemetry.observe(
+            br#"data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}
+
+"#,
+        );
+        telemetry.observe(
+            br#"data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}
+
+"#,
+        );
+        let summary = telemetry.summary(Instant::now(), Some(3));
+        assert_eq!(summary["output_tokens"], 2);
+        assert_eq!(summary["tokens_estimated"], true);
+        assert_eq!(summary["prompt_estimated"], true);
+    }
+
+    #[test]
     fn backend_kind_defaults_to_strata() {
         let cfg: Config = serde_json::from_str(
             r#"{"backends":[{"name":"a","base_url":"http://a","default_slots":3}]}"#,
@@ -4229,5 +5149,38 @@ mod tests {
         let balancer = Balancer::new(cfg).unwrap();
         assert_eq!(balancer.backend("spark").unwrap().kind, "vllm");
         assert_eq!(balancer.backends().len(), 2);
+    }
+
+    #[test]
+    fn shutdown_drain_defaults_and_overrides() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"a","base_url":"http://a","default_slots":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.shutdown_drain_s, 300.0);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"shutdown_drain_s":120,"backends":[{"name":"a","base_url":"http://a","default_slots":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.shutdown_drain_s, 120.0);
+    }
+
+    #[test]
+    fn outstanding_counts_inflight_and_queued() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"atlant","base_url":"http://a","default_slots":2},
+                {"name":"spark","base_url":"http://s","default_slots":2}
+            ]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        assert_eq!(balancer.outstanding(), 0);
+        balancer.inflight["atlant"].store(2, Ordering::Relaxed);
+        balancer.queued_here.store(1, Ordering::Relaxed);
+        // A restart must treat queued work as work too, or it cuts a request
+        // that has not even reached an engine yet.
+        assert_eq!(balancer.outstanding(), 3);
     }
 }

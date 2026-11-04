@@ -1,0 +1,212 @@
+[
+ {
+  "tag": "zeus-infernix",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4819,
+  "decode_med": 148.1,
+  "ttft_med": 1.26,
+  "aggregate_med": 85.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     129.6
+    ],
+    "ttft": [
+     1.29
+    ],
+    "aggregate": 78.5,
+    "prompt_tokens": 4819
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     166.6
+    ],
+    "ttft": [
+     1.23
+    ],
+    "aggregate": 92.7,
+    "prompt_tokens": 4821
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4839,
+  "decode_med": 82.5,
+  "ttft_med": 2.15,
+  "aggregate_med": 88.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     105.7,
+     52.8
+    ],
+    "ttft": [
+     3.72,
+     1.19
+    ],
+    "aggregate": 83.5,
+    "prompt_tokens": 4839
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     56.1,
+     115.6
+    ],
+    "ttft": [
+     1.19,
+     2.5
+    ],
+    "aggregate": 92.6,
+    "prompt_tokens": 4849
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19326,
+  "decode_med": 165.6,
+  "ttft_med": 2.7,
+  "aggregate_med": 60.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     157.4
+    ],
+    "ttft": [
+     2.74
+    ],
+    "aggregate": 58.6,
+    "prompt_tokens": 19326
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     173.7
+    ],
+    "ttft": [
+     2.66
+    ],
+    "aggregate": 62.0,
+    "prompt_tokens": 19288
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19409,
+  "decode_med": 69.5,
+  "ttft_med": 4.21,
+  "aggregate_med": 59.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     45.1,
+     118.5
+    ],
+    "ttft": [
+     2.65,
+     5.91
+    ],
+    "aggregate": 61.6,
+    "prompt_tokens": 19409
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     39.9,
+     74.4
+    ],
+    "ttft": [
+     2.63,
+     5.63
+    ],
+    "aggregate": 56.5,
+    "prompt_tokens": 19242
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix",
+  "tokens": 22000,
+  "clients": 1,
+  "prompt_tokens": 38552,
+  "decode_med": 147.9,
+  "ttft_med": 5.38,
+  "aggregate_med": 36.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     141.9
+    ],
+    "ttft": [
+     5.4
+    ],
+    "aggregate": 35.5,
+    "prompt_tokens": 38552
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     153.8
+    ],
+    "ttft": [
+     5.36
+    ],
+    "aggregate": 36.4,
+    "prompt_tokens": 38703
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix",
+  "tokens": 22000,
+  "clients": 2,
+  "prompt_tokens": 38680,
+  "decode_med": 62.5,
+  "ttft_med": 8.24,
+  "aggregate_med": 37.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     31.8,
+     100.9
+    ],
+    "ttft": [
+     5.4,
+     11.1
+    ],
+    "aggregate": 37.5,
+    "prompt_tokens": 38680
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     29.6,
+     87.7
+    ],
+    "ttft": [
+     5.3,
+     11.15
+    ],
+    "aggregate": 36.4,
+    "prompt_tokens": 38397
+   }
+  ]
+ }
+]

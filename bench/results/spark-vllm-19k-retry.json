@@ -1,0 +1,30 @@
+[
+ {
+  "tag": "spark-vllm-19k-retry",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19211,
+  "decode_med": 12.3,
+  "ttft_med": 57.74,
+  "aggregate_med": 7.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     20.7,
+     4.3,
+     7.7,
+     16.9
+    ],
+    "ttft": [
+     64.76,
+     41.0,
+     52.9,
+     62.58
+    ],
+    "aggregate": 7.2,
+    "prompt_tokens": 19211
+   }
+  ]
+ }
+]
