@@ -16,7 +16,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
@@ -507,14 +507,13 @@ impl RequestTelemetry {
             let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
                 continue;
             };
-            let emitted = ["content", "reasoning_content", "reasoning"]
-                .iter()
-                .filter_map(|key| delta.get(*key).and_then(Value::as_str))
-                .map(|text| {
+            let mut emitted = false;
+            for key in ["content", "reasoning_content", "reasoning"] {
+                if let Some(text) = delta.get(key).and_then(Value::as_str) {
                     self.output_chars += text.chars().count();
-                    !text.is_empty()
-                })
-                .any(|non_empty| non_empty);
+                    emitted |= !text.is_empty();
+                }
+            }
             if emitted {
                 let now = Instant::now();
                 self.first_token.get_or_insert(now);
@@ -860,17 +859,8 @@ impl Balancer {
     /// "outside slots" (which slowed every conversation 3-4x on atlant,
     /// measured 26.10). Queuing happens here, where a waiting request costs
     /// nothing, instead of inside the batch where it slows everyone down.
-    #[cfg(test)]
-    async fn reserve(
-        &self,
-        key: Option<&str>,
-        est_tokens: u32,
-        exclude: Option<&str>,
-    ) -> Option<(String, InflightGuard)> {
-        self.reserve_for(key, est_tokens, exclude, None).await
-    }
-
-    /// As `reserve`, restricted to backends that advertise `model`.
+    ///
+    /// Restricted to backends that advertise `model`.
     async fn reserve_for(
         &self,
         key: Option<&str>,
@@ -2562,7 +2552,7 @@ fn node_types() -> Value {
     ])
 }
 
-fn read_config_checked(path: &PathBuf) -> (Value, Option<String>) {
+fn read_config_checked(path: &Path) -> (Value, Option<String>) {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(value) => (value, None),
@@ -2673,7 +2663,7 @@ fn restore_secrets(incoming: &mut Value, current: &Value) {
     }
 }
 
-fn list_backups(path: &PathBuf) -> Vec<Value> {
+fn list_backups(path: &Path) -> Vec<Value> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
@@ -2705,7 +2695,7 @@ fn list_backups(path: &PathBuf) -> Vec<Value> {
 }
 
 /// Copy the current config aside before an overwrite; keep the last ten.
-fn backup_config(path: &PathBuf) -> anyhow::Result<Option<String>> {
+fn backup_config(path: &Path) -> anyhow::Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -2725,7 +2715,7 @@ fn backup_config(path: &PathBuf) -> anyhow::Result<Option<String>> {
     Ok(Some(name))
 }
 
-fn atomic_write(path: &PathBuf, text: &str) -> anyhow::Result<()> {
+fn atomic_write(path: &Path, text: &str) -> anyhow::Result<()> {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -3607,7 +3597,6 @@ fn prom_sum(text: &str, name: &str) -> Option<f64> {
             None => rest,
         };
         if let Some(value) = after_labels
-            .trim()
             .split_whitespace()
             .next()
             .and_then(|v| v.parse::<f64>().ok())
@@ -3644,7 +3633,6 @@ fn prom_max(text: &str, name: &str) -> Option<f64> {
             None => rest,
         };
         if let Some(value) = after_labels
-            .trim()
             .split_whitespace()
             .next()
             .and_then(|v| v.parse::<f64>().ok())
@@ -3681,7 +3669,6 @@ fn prom_labeled_sum(text: &str, name: &str, label: &str) -> Option<f64> {
             continue;
         }
         if let Some(value) = rest[close + 1..]
-            .trim()
             .split_whitespace()
             .next()
             .and_then(|v| v.parse::<f64>().ok())
@@ -4065,7 +4052,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 drop(guard); // the rejecting engine must not keep the slot
                 if attempt == 0 {
                     let excluded = name.clone();
-                    match reserve_with_queue(
+                    if let Some((next, g2)) = reserve_with_queue(
                         &balancer,
                         key.as_deref(),
                         est_tokens,
@@ -4074,12 +4061,9 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                     )
                     .await
                     {
-                        Some((next, g2)) => {
-                            name = next;
-                            guard = g2;
-                            continue;
-                        }
-                        None => {}
+                        name = next;
+                        guard = g2;
+                        continue;
                     }
                 }
                 // No larger-window backend became free: surface the engine's
@@ -4206,6 +4190,7 @@ enum ForwardResult {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Send a reserved request; the guard returns back to the caller on retry
 /// paths so it can be dropped (releasing the slot) before moving on.
 async fn forward_reserved(
@@ -4413,6 +4398,7 @@ async fn forward_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay(
     response: ProxyResponse,
     name: &str,
