@@ -141,6 +141,8 @@
           <input id="fMaxCtx" type="number" min="0" value="0"></div>
         <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
           <input id="fHw" placeholder="http://host:8097/hw"></div>
+        <div class="field"><label>Request telemetry URL <span class="hint" data-tip="Optional JSON array of completed requests from an engine-log sidecar. Fills per-request cached tokens, TTFT, decode rate and finish reason.">?</span></label>
+          <input id="fRequests" placeholder="http://host:8097/requests"></div>
         <div class="field"><label>Memory model <span class="hint" data-tip="Auto uses telemetry (VRAM and RAM sharing one pool = unified). Force unified for GB10/Apple/Strix Halo if telemetry is partial; force discrete to always show RAM and VRAM separately.">?</span></label>
           <select id="fUnified">
             <option value="">auto-detect</option>
@@ -371,6 +373,7 @@ function openEditor(index) {
   $("#fLabel").value = b.label || "";
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
+  $("#fRequests").value = b.requests_url || "";
   $("#fUnified").value = b.unified_memory === true ? "true" : b.unified_memory === false ? "false" : "";
   $("#fKey").value = b.api_key || "";
   updateEndpointHint();
@@ -401,6 +404,7 @@ function collectNode() {
     label: $("#fLabel").value.trim() || undefined,
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
     hw_url: $("#fHw").value.trim() || undefined,
+    requests_url: $("#fRequests").value.trim() || undefined,
     unified_memory: $("#fUnified").value === "" ? undefined : $("#fUnified").value === "true",
     api_key: $("#fKey").value || undefined,
   };

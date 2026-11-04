@@ -27,7 +27,7 @@ free slot on an engine that serves a different model does not satisfy it.
 | Routing | least-loaded per slot, node priority tiers, conversation stickiness (`x-conversation-id` / `x-session-id` / `x-thread-id`), per-model matching, max-context routing, 400 context-overflow failover |
 | Admission | hard slot gate (CAS reservations), proxy queue with timeout and `Retry-After`, vLLM KV gate at 90%, immediate 413 for prompts that fit no backend, 404 for unknown models |
 | Backends | Strata and Inference Server (`/v1/status` + JSON `/metrics`), vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI (`/v1/models` + optional Prometheus metrics), network or Unix-socket IPC, per-node API key and context override |
-| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history plus proxy-observed vLLM/OpenAI completions, TPS/queue/slot charts, balancer request log, hardware merge from `hw_url` |
+| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, proxy-observed vLLM/OpenAI prompt/output tokens, TTFT, decode rate and finish reason, TPS/queue/slot charts, balancer request log, hardware merge from `hw_url` |
 | Admin | node CRUD + live probe, enable/disable (persisted), drain/undrain, open a node's own UI/API through the balancer, global pause, sticky reset, settings forms, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
 | Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), token-protected dashboard, secrets never echoed back, admin audit log |
 
@@ -53,7 +53,7 @@ them re-run whole turns.
 
 ## Dashboard and admin
 
-- `http://<host>:20129/dashboard` — live view: TPS per model, node cards, slot
+- `http://<host>:20129/dashboard` — live view: Summed TPS per model, node cards, slot
   chips, queues, live requests, request/balancer logs.
 - `http://<host>:20129/admin` — management: Nodes, Settings, Diagnostics, Help.
   Every field carries a `?` tooltip; Help explains nodes, slots, drain, sticky,
@@ -76,6 +76,7 @@ Changing the password or restarting the balancer ends all sessions. If
   "max_context": 0,
   "priority": 0,
   "hw_url": "http://10.0.0.5:8097/hw",
+  "requests_url": "http://10.0.0.5:8097/requests",
   "api_key": "optional-bearer"
 }
 ```
@@ -84,6 +85,9 @@ Changing the password or restarting the balancer ends all sessions. If
 `openai`. `base_url` may be `unix:/run/inference.sock` (or `ipc:…`) for local
 IPC. `default_slots` is the gate, not the engine's internal queue size.
 `max_context` is an override for engines that do not report their window.
+`requests_url` optionally points at a JSON array of completed requests from an
+engine-log sidecar; it fills per-request cached tokens, engine TTFT/decode and
+the real finish reason when the OpenAI API does not expose them.
 `priority` (0..1000) prefers a tier for new conversations; stickiness still
 keeps an existing conversation where it is.
 

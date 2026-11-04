@@ -178,18 +178,19 @@
 <div id="err"></div>
 <div class="wrap">
   <section class="panel">
-    <h2>Models — TPS per model, never summed across models</h2>
+    <h2>Models — Summed TPS across engines</h2>
     <table class="modeltable">
-      <thead><tr><th>model</th><th>engines</th><th title="per-model TPS from the latest poll; Σ marks a value summed from several engines of the same model">TPS</th><th>prefill</th><th>slots</th>
-        <th title="engine-side queue; +over is actual over-capacity, ·solo is Strata's solo path (within capacity)">engine queue / solo</th><th>hit</th><th>KV pool</th><th title="completed requests; includes history from disabled nodes in this model group">done</th><th>TPS history</th></tr></thead>
+      <thead><tr><th>model</th><th>engines</th><th title="sum of engine TPS for this model; engines are never summed across different models">Summed TPS</th><th>prefill</th><th>slots</th>
+        <th title="engine-side queue; +over is actual over-capacity, ·solo is Strata's solo path (within capacity)">engine queue / solo</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM request logs show &#8212; and the model-level prefix hit is above">hit</th><th title="KV-cache occupancy; Strata does not expose a pool ratio">KV pool</th><th title="completed requests; includes history from disabled nodes in this model group">done</th><th>Summed TPS history</th></tr></thead>
       <tbody id="modelRows"></tbody>
     </table>
+    <div style="color:var(--muted);font-size:8px;letter-spacing:.02em;padding:2px 4px">— means the engine does not expose that metric; hover the cell for context.</div>
   </section>
 
   <section class="engines" id="engines"></section>
 
   <section class="charts3">
-    <div class="panel chartp"><div class="k">TPS by model</div><canvas id="chartTps"></canvas></div>
+    <div class="panel chartp"><div class="k">Summed TPS by model</div><canvas id="chartTps"></canvas></div>
     <div class="panel chartp" title="balancer = requests parked in the hard-gate queue; engine = engine-side waiting plus over-capacity"><div class="k">Queue depth</div><canvas id="chartQueue"></canvas></div>
     <div class="panel chartp"><div class="k">Busy slots by model</div><canvas id="chartBusy"></canvas></div>
   </section>
@@ -220,6 +221,7 @@
         <thead><tr><th>model</th><th>engine</th><th>where</th><th>state</th><th>prompt</th><th>gen</th><th>tok/s</th><th>elapsed</th></tr></thead>
         <tbody id="livereqs"></tbody>
       </table></div>
+      <div id="liveNote" class="notice" style="display:none">TensorFold exposes only aggregate per-engine counters; live prompt/output are unavailable. Exact completed request values are in Requests.</div>
     </div>
 
     <div class="panel logpanel">
@@ -229,7 +231,7 @@
       </div>
       <div id="tab-requests">
         <div class="log"><table>
-          <thead><tr><th>time</th><th>model</th><th>engine</th><th>prompt</th><th>out</th><th>tok/s</th><th>hit</th><th>finish</th></tr></thead>
+          <thead><tr><th>time</th><th>model</th><th>engine</th><th>prompt</th><th>out</th><th>tok/s</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM logs show &#8212; and the model-level prefix hit is in Models">hit</th><th>finish</th></tr></thead>
           <tbody id="reqlog"></tbody>
         </table></div>
       </div>
@@ -309,14 +311,20 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"
 
 function engineTps(e) {
   const live = e.metrics && e.metrics.live;
-  if (live && typeof live.tok_s === "number") return live.tok_s;
+  const liveTps = live && typeof live.tok_s === "number" ? live.tok_s : 0;
   const slots = (live && live.slots) || [];
-  return slots.reduce((a, s) => a + (typeof s.tok_s === "number" ? s.tok_s : 0), 0);
+  const slotSum = slots.reduce((a, s) => a + (typeof s.tok_s === "number" ? s.tok_s : 0), 0);
+  if (liveTps > 0) return liveTps;
+  if (slotSum > 0) return slotSum;
+  return liveTps;
 }
 function engineHit(e) {
   const rs = (e.metrics && e.metrics.requests) || [];
   const hs = rs.map((r) => r.hit_rate).filter((x) => typeof x === "number").slice(0, 12);
-  if (hs.length) return { value: hs.reduce((a, b) => a + b, 0) / hs.length, n: hs.length, kind: "expert" };
+  if (hs.length) {
+    return { value: hs.reduce((a, b) => a + b, 0) / hs.length, n: hs.length,
+             kind: e.kind === "vllm" ? "prefix" : "expert" };
+  }
   const v = e.metrics && e.metrics.vllm;
   if (v && v.prefix_cache_queries > 0) {
     return { value: v.prefix_cache_hits / v.prefix_cache_queries, n: 1, kind: "prefix" };
@@ -456,6 +464,7 @@ function updateCard(name, e, hb, nowSec) {
   const prefill = activeNow
     ? (live.prefill_tok_s_mean || (m.hardware && m.hardware.prefill_tok_s_mean) || 0)
     : 0;
+  const tpsLabel = tps > 0 ? fmt(tps, 1) : "—";
   const capacity = hb.gate_slots ?? hb.requested ?? live.parallel ?? 0;
   // Strata exposes live.slots only when the engine runs with --batch > 1.
   // With one slot the whole engine state is the single request: synthesize
@@ -548,13 +557,13 @@ function updateCard(name, e, hb, nowSec) {
   const extraLabel = kind === "vllm" ? "MTP" : "PCIe";
   $("#ml-" + name).innerHTML = !enabled
     ? '<span style="color:var(--muted)">disabled · admin can enable this node</span>'
-    : `TPS <b>${fmt(tps, 1)}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
+    : `TPS <b>${tpsLabel}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
       ` · q <b>${waiting}+${over}</b>${solo > 0 ? ` · solo <b>${solo}</b>` : ""}` +
       ` · hit <b>${pct(hit)}</b> ${hitLabel}` +
       ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
       (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "");
   $("#ml-" + name).title = enabled
-    ? "TPS is the latest engine aggregate (about one poll interval); slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node."
+    ? "TPS is the latest engine aggregate (about one poll interval; TensorFold includes speculative draft work). Exact per-request output TPS is in the Requests log. Slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node."
     : "";
 
   const hm = hwMetrics(e);
@@ -650,22 +659,35 @@ function updateModelRows(models, record) {
     const stats = avgTps == null
       ? "avg — · peak — · min —"
       : `avg ${fmt(avgTps, 1)} · peak ${fmt(peakTps, 1)} · min ${fmt(minTps, 1)}`;
-    const isSum = (m.up || 0) > 1;
-    const sumMark = isSum
-      ? `<span class="sumbadge" title="sum of engine TPS for this model; never summed across different models">Σ</span>`
-      : "";
+    const active = (m.busy || 0) > 0 || (m.prefill || 0) > 0
+      || (m.waiting || 0) > 0 || (m.outside || 0) > 0;
+    const tpsText = (m.tps || 0) === 0 ? "—" : fmt(m.tps, 1);
     const hit = m.hit;
     const hitKind = hit ? (hit.kind === "prefix" ? "prefix" : hit.kind === "expert" ? "expert" : "mixed") : "";
+    const kindLabel = (Array.isArray(m.engines) && m.engines.length === 1
+      && /TensorFold/i.test(m.engines[0])) ? m.engines[0] : m.kind;
+    const tpsTitle = (m.tps || 0) > 0
+      ? "sum of engine TPS for this model"
+      : active ? "no decode tokens in the latest poll (prefill or starting); exact per-request rate is in Requests"
+      : "idle in the latest poll; no decode rate to show";
+    const kvTitle = typeof m.kv === "number"
+      ? "KV cache occupancy (maximum across engines)"
+      : (m.kind === "strata" || m.kind === "inference")
+        ? "Strata reports KV dtype and held tokens, not a KV pool percentage"
+        : "engine did not report KV pool occupancy";
+    const hitTitle = hit
+      ? (hit.kind === "prefix" ? "prefix-cache hit ratio reported by the engine" : "expert-cache hit ratio reported for recent requests")
+      : "no cache-hit samples reported by this model";
     rows.push(`<tr>
-      <td><b>${esc(m.label)}</b><span class="kind">${esc(m.kind)}</span>
-        <div class="tpsstats" title="TPS average/peak/min over non-zero 1 s samples in the last 2 min (history persists across reloads); idle time is excluded">${stats}</div></td>
+      <td><b>${esc(m.label)}</b><span class="kind">${esc(kindLabel)}</span>
+        <div class="tpsstats" title="Summed TPS average/peak/min over non-zero 1 s samples in the last 2 min (history persists across reloads); idle time is excluded">${stats}</div></td>
       <td>${m.up}/${m.total} <small>${esc((m.backends || []).join(", "))}</small></td>
-      <td class="big" title="${isSum ? "sum of engine TPS for this model" : "engine TPS for this model"}">${sumMark}${fmt(m.tps, 1)}</td>
+      <td class="big" title="${tpsTitle}">${tpsText}</td>
       <td title="current prefill rate; 0 when the model is idle">${fmt(m.prefill, 0)}</td>
       <td>${m.busy} / ${m.capacity}</td>
       <td>${m.waiting} <small>+${m.outside} over</small>${m.solo ? ` <small>· ${m.solo} solo</small>` : ""}</td>
-      <td>${hit ? pct(hit.value) : "—"} <small>${esc(hitKind)}</small></td>
-      <td>${typeof m.kv === "number" ? pct(m.kv) : "—"}</td>
+      <td title="${hitTitle}">${hit ? pct(hit.value) : "—"} <small>${esc(hitKind)}</small></td>
+      <td title="${kvTitle}">${typeof m.kv === "number" ? pct(m.kv) : "—"}</td>
       <td title="completed requests; includes history from disabled nodes in this model group">${compact(m.served)}</td>
       <td><canvas id="${key}"></canvas></td>
     </tr>`);
@@ -801,12 +823,13 @@ function updateLive(entries, engineModel) {
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td>${esc(where)}${stale ? " · stale" : ""}${synthetic ? " · agg" : ""}</td>
       <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" || r.state === "decoding" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
-      <td>${r.prompt_tokens ?? "—"}</td>
-      <td>${r.generated ?? "—"}</td>
+      <td title="${r.prompt_tokens == null ? "per-slot prompt unavailable; exact completed value is in Requests" : "prompt tokens for this live slot"}">${r.prompt_tokens ?? "—"}</td>
+      <td title="${r.generated == null ? "per-slot output count unavailable; exact completed value is in Requests" : "generated tokens for this live slot"}">${r.generated ?? "—"}</td>
       <td title="${r.approx ? "engine exposes only an aggregate TPS; this is that rate split across active slots" : "per-request decode rate"}">${r.tok_s == null ? "—" : (r.approx ? "~" : "") + fmt(r.tok_s, 1)}</td>
-      <td>${r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s"}</td>
+      <td title="${r.elapsed_s == null ? "per-slot elapsed unavailable; exact duration is in Requests after completion" : "request elapsed time"}">${r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s"}</td>
     </tr>`).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">${missing ? "per-request data unavailable (old Strata server)" : "no live requests"}</td></tr>`;
+  $("#liveNote").style.display = rows.some((row) => row.r.approx) ? "" : "none";
   $("#qProxy").textContent = (lastData && lastData.health && lastData.health.queue_waiting) ?? 0;
   $("#qAdmissionCount").textContent = admission;
   $("#qSlotCount").textContent = slotWait;
@@ -831,8 +854,14 @@ function updateLogs(data, engineModel) {
   const vllmNames = new Set(Object.entries(data.engines || {})
     .filter(([, e]) => e.kind && e.kind !== "strata" && e.kind !== "inference")
     .map(([name]) => name));
+  const engineTelemetry = new Set(Object.entries(data.engines || {})
+    .filter(([, e]) => Array.isArray(e.metrics && e.metrics.requests) && e.metrics.requests.length)
+    .map(([name]) => name));
   for (const r of (data.recent || [])) {
     if (!vllmNames.has(r.backend)) continue;
+    // Engine-log records are authoritative for successful requests; keep
+    // balancer errors (which never produce a TensorFold `done` line).
+    if (engineTelemetry.has(r.backend) && (r.status || 0) < 400) continue;
     const p = (r.path || "").split("?")[0];
     if (p !== "/v1/chat/completions" && p !== "/v1/messages") continue;
     rows.push({
@@ -841,7 +870,7 @@ function updateLogs(data, engineModel) {
            decode_tok_s: r.decode_tok_s ?? null, hit_rate: null, duration_s: (r.ms || 0) / 1000,
            finish: r.finish || (r.status ? "HTTP " + r.status : "—"),
            estimated: r.tokens_estimated === true, prompt_estimated: r.prompt_estimated === true,
-           ttft_s: r.ttft_s ?? null },
+           ttft_s: r.ttft_s ?? null, proxy: true },
     });
   }
   rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
@@ -850,13 +879,17 @@ function updateLogs(data, engineModel) {
     const usageTitle = r.estimated ? "estimated from streamed deltas; the engine did not return usage" : "usage reported by the engine";
     const tpsTitle = (r.ttft_s != null ? `TTFT ${fmt(r.ttft_s, 2)} s; ` : "")
       + (r.estimated ? "decode rate is approximate (stream deltas)" : "decode rate from engine usage");
+    const hitTitle = typeof r.hit_rate === "number"
+      ? "cache hit reported for this request"
+      : r.proxy ? "per-request cache hit is not exposed by this engine; model-level prefix hit is in Models"
+      : "no cache-hit sample for this request";
     return `<tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
       <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td title="${r.prompt_estimated ? "estimated from the request body; the engine did not return usage" : usageTitle}">${r.prompt_tokens == null ? "—" : (r.prompt_estimated ? "~" : "") + r.prompt_tokens}</td>
       <td title="${usageTitle}">${r.output_tokens == null ? "—" : mark + r.output_tokens}</td>
       <td title="${tpsTitle}">${r.decode_tok_s == null ? "—" : mark + fmt(r.decode_tok_s, 1)}</td>
-      <td>${pct(r.hit_rate)}</td>
+      <td title="${hitTitle}">${pct(r.hit_rate)}</td>
       <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`;
   }).join("")
     || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
@@ -899,19 +932,22 @@ function updateSlotModal(data) {
   $("#slotTitle").textContent = `${name} · slot ${slot}`;
   $("#slotSub").textContent = `${e.model || "—"}${e.engine ? " · engine " + e.engine : ""} · ${e.up === false ? "down" : "up"}`;
   const isVllm = (e.kind || "") === "vllm";
-  $("#slotBody").style.display = isVllm ? "none" : "";
-  $("#slotNotice").style.display = isVllm ? "" : "none";
-  if (isVllm) {
+  const hasEngineHistory = engineHistory.length > 0;
+  $("#slotBody").style.display = isVllm && !hasEngineHistory ? "none" : "";
+  $("#slotNotice").style.display = isVllm || (!slotHistory && hasEngineHistory) ? "" : "none";
+  if (isVllm && !hasEngineHistory) {
     const kv = e.metrics && e.metrics.vllm && e.metrics.vllm.kv_cache_usage;
     $("#slotNotice").textContent =
-      `vLLM отдаёт только агрегаты: слот ${slot} синтетический (running под гейтом). ` +
-      `KV-пул ${typeof kv === "number" ? pct(kv) : "—"}, TPS и очередь — на карточке движка.`;
+      `${e.engine || "This engine"} exposes only aggregate telemetry: slot ${slot} is synthetic (running under the gate). ` +
+      `KV pool ${typeof kv === "number" ? pct(kv) : "—"}; per-slot history is unavailable.`;
     $("#slotCurrent").innerHTML = "";
     $("#slotHistory").innerHTML = "";
     return;
   }
-  if (!slotHistory && engineHistory.length) {
-    $("#slotNotice").style.display = "";
+  if (isVllm) {
+    $("#slotNotice").textContent =
+      `${e.engine || "This engine"} has no per-slot attribution; showing the last 12 completed engine requests.`;
+  } else if (!slotHistory && hasEngineHistory) {
     $("#slotNotice").textContent =
       "This engine does not expose per-slot history; showing the last 12 engine requests.";
   }
@@ -1049,7 +1085,7 @@ function renderData(data) {
   }
   updateModelRows(models, true);
   saveModelHist();
-  // Compact charts: TPS per model, queue depth, busy slots per model.
+  // Compact charts: summed TPS per model, queue depth, busy slots per model.
   const modelLabels = models.map((m) => m.label);
   modelLabels.forEach((label) => {
     const m = models.find((x) => x.label === label) || {};

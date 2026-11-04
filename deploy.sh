@@ -24,11 +24,23 @@ scp "$ROOT/deploy/merge_config.py" "$HOST:$TMP/merge_config.py"
 
 echo "[deploy] merge + install"
 ssh "$HOST" "set -e
+  # Serialize deploys: two overlapping restarts (each waiting out its drain)
+  # leave the unit without a listener for minutes, and that is an ECONNREFUSED
+  # for every agent in the swarm. Held for this whole session.
+  exec 9>/run/inference-balancer-deploy.lock
+  if ! flock -n 9; then echo '[deploy] another deploy is running on the target; exiting'; exit 3; fi
   install -m 600 $REMOTE/config.json $TMP/config.json.old
   install -m 755 $REMOTE/inference-balancer $TMP/inference-balancer.old
   python3 $TMP/merge_config.py $TMP/config.json.old $TMP/config.json
   install -m 755 $TMP/inference-balancer $REMOTE/inference-balancer.new
   mv $REMOTE/inference-balancer.new $REMOTE/inference-balancer
+  # Prefer a quiet moment: the drain keeps serving, but a restart at zero
+  # in-flight finishes in seconds instead of waiting out the drain cap.
+  for i in \$(seq 1 30); do
+    n=\$(curl -s -m 2 http://127.0.0.1:20129/balancer/metrics | awk '/^inference_balancer_inflight/{s+=\$2} END{print s+0}')
+    [ \"\${n:-0}\" = 0 ] && break
+    sleep 1
+  done
   systemctl restart $UNIT
   sleep 5
   active=0; systemctl is-active --quiet $UNIT && active=1 || true

@@ -77,6 +77,11 @@ struct BackendCfg {
     /// `/hw/local` route serves the balancer's own host.
     #[serde(default)]
     hw_url: Option<String>,
+    /// Optional JSON array of completed requests from an engine log sidecar.
+    /// Used for per-request values an OpenAI-compatible engine does not return
+    /// (TensorFold cached tokens, engine-side TTFT and finish reason).
+    #[serde(default)]
+    requests_url: Option<String>,
     /// Dashboard model label. Backends with the same label form one per-model
     /// block (e.g. atlant and zeus both serve `qwen3.8-flash-next`). Defaults
     /// to the backend's advertised model id.
@@ -274,6 +279,7 @@ struct Backend {
     default_slots: u32,
     kind: String,
     hw_url: Option<String>,
+    requests_url: Option<String>,
     label: Option<String>,
     api_key: Option<String>,
     max_context_override: Option<u32>,
@@ -299,6 +305,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         default_slots: b.default_slots,
         kind: b.kind.clone(),
         hw_url: b.hw_url.clone(),
+        requests_url: b.requests_url.clone(),
         label: b.label.clone(),
         api_key: b.api_key.as_deref().map(expand_env),
         max_context_override: b.max_context,
@@ -440,8 +447,18 @@ struct RequestTelemetry {
 }
 
 impl RequestTelemetry {
+    fn new(content_type: &str) -> Self {
+        Self {
+            sse: content_type.contains("text/event-stream"),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, chunk: &[u8]) {
-        if !self.sse && chunk.windows(5).any(|window| window == b"data:") {
+        if !self.sse
+            && (chunk.starts_with(b"data:")
+                || chunk.windows(6).any(|window| window == b"\ndata:"))
+        {
             self.sse = true;
             self.json_buf.clear();
         }
@@ -659,6 +676,15 @@ impl Drop for LogGuard {
 }
 
 
+#[derive(Clone, Copy, Default)]
+struct RateSample {
+    gen: f64,
+    prompt: f64,
+    at: Option<Instant>,
+    tok_s: f64,
+    prefill_tok_s: f64,
+}
+
 struct Balancer {
     cfg: Config,
     backends: Vec<Backend>,
@@ -678,9 +704,9 @@ struct Balancer {
     queued_here: AtomicU32,
     /// Wakes queued waiters when a guard releases a slot.
     slot_freed: Arc<Notify>,
-    /// vLLM backends: last `(generation_tokens, prompt_tokens, Instant)` Prometheus
-    /// counters, to turn them into a 2 s-window aggregate rate for the dashboard.
-    vllm_rate: RwLock<HashMap<String, (f64, f64, Instant)>>,
+    /// vLLM/OpenAI backends: last rate sample and a light EMA, so a counter
+    /// that advances in bursts does not render as alternating 0/tok-s values.
+    vllm_rate: RwLock<HashMap<String, RateSample>>,
     /// The proxy's own finished requests, newest first (dashboard log).
     recent: Arc<Mutex<VecDeque<Value>>>,
     client: reqwest::Client,
@@ -912,7 +938,13 @@ impl Balancer {
                 continue;
             }
             if s.models.is_empty() {
-                continue;
+                // Not polled yet (fresh process) or the last poll timed out.
+                // The router treats an empty list as "unknown" and may still
+                // send the request here, so the pre-check must not turn this
+                // backend's models into a 404: a busy spark misses a 3 s poll
+                // and every `qwen3.8-27b` request was rejected with
+                // "no backend serves model" for as long as that lasted.
+                return true;
             }
             known = true;
             if s.models.iter().any(|m| m == model) {
@@ -1500,8 +1532,18 @@ impl Balancer {
         // Aggregate decode/prefill rates from the counter deltas over one poll
         // interval; the first sample after a restart has no predecessor and
         // shows 0 until the next tick. TensorFold's completion counters only
-        // move at request end, so its live scheduler counters drive the rate.
+        // move at request end, so its live scheduler counter drives the
+        // engine TPS. It counts speculative draft work as well, hence it is an
+        // engine-throughput number; the request log uses usage/output timing
+        // for the exact per-request decode rate.
         let is_tensorfold = metrics_available && text.contains("tensorfold:");
+        let engine_label = if is_tensorfold {
+            prom_label_value(&text, "tensorfold:server_info", "version")
+                .map(|v| format!("TensorFold {v}"))
+                .unwrap_or_else(|| "tensorfold".to_string())
+        } else {
+            backend.kind.clone()
+        };
         let rate_gen_now = if is_tensorfold {
             prom_labeled_sum(&text, "tensorfold:scheduler_tokens_total", "mode=\"decode\"")
                 .unwrap_or(gen_now)
@@ -1525,24 +1567,45 @@ impl Balancer {
         };
         let now = Instant::now();
         let (tok_s, prefill_tok_s) = {
-            let mut prev = self.vllm_rate.write().await;
-            match prev.insert(
-                backend.name.clone(),
-                (rate_gen_now, rate_prompt_now, now),
-            ) {
-                Some((g, p, at)) => {
+            let mut rates = self.vllm_rate.write().await;
+            let prev = rates.get(&backend.name).copied().unwrap_or_default();
+            let raw = match prev.at {
+                Some(at) => {
                     let dt = now.duration_since(at).as_secs_f64();
                     if dt >= 0.5 {
                         (
-                            (rate_gen_now - g).max(0.0) / dt,
-                            (rate_prompt_now - p).max(0.0) / dt,
+                            (rate_gen_now - prev.gen).max(0.0) / dt,
+                            (rate_prompt_now - prev.prompt).max(0.0) / dt,
                         )
                     } else {
                         (0.0, 0.0)
                     }
                 }
                 None => (0.0, 0.0),
-            }
+            };
+            // Sparse engine counters can update every 2 s; a 1 s poll would
+            // otherwise alternate between 0 and a doubled burst. A short EMA
+            // keeps the displayed rate readable while still falling to zero
+            // as soon as the engine goes idle.
+            let smoothed = if running > 0.5 {
+                (
+                    0.5 * raw.0 + 0.5 * prev.tok_s,
+                    0.5 * raw.1 + 0.5 * prev.prefill_tok_s,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            rates.insert(
+                backend.name.clone(),
+                RateSample {
+                    gen: rate_gen_now,
+                    prompt: rate_prompt_now,
+                    at: Some(now),
+                    tok_s: smoothed.0,
+                    prefill_tok_s: smoothed.1,
+                },
+            );
+            smoothed
         };
 
         let running_u = running.ceil().max(0.0) as u32;
@@ -1553,10 +1616,10 @@ impl Balancer {
         // "decoding" label showed idle-prefill engines as decoding 0 t/s.
         let slot_state = if tok_s > 0.5 {
             "decoding"
-        } else if prefill_tok_s > 0.5 && running_u > 0 {
-            "reading"
         } else if running_u > 0 {
-            "decoding"
+            // A fresh request with no decode delta yet is prefill/reading, not
+            // decoding at 0 tok/s; the previous fallback mislabelled it.
+            "reading"
         } else {
             "idle"
         };
@@ -1586,6 +1649,23 @@ impl Balancer {
                 hardware = resp.json::<Value>().await.ok();
             }
         }
+        // Optional sidecar with engine-log request records (cached tokens,
+        // engine-side TTFT/decode/finish) for engines that expose none over
+        // their OpenAI API.
+        let mut engine_requests = None;
+        if let Some(url) = backend.requests_url.as_deref() {
+            if let Ok(resp) = self
+                .client
+                .get(url)
+                .timeout(Duration::from_millis(1500))
+                .send()
+                .await
+            {
+                if let Ok(Value::Array(items)) = resp.json::<Value>().await {
+                    engine_requests = Some(items.into_iter().take(100).collect());
+                }
+            }
+        }
         let mut detail = json!({
             "live": {
                 "state": if running_u > 0 { if slot_state == "reading" { "reading" } else { "generating" } } else { "idle" },
@@ -1610,6 +1690,11 @@ impl Balancer {
                 "prefix_cache_hits": pc_hits
             }
         });
+        if let Some(reqs) = engine_requests {
+            if let Some(map) = detail.as_object_mut() {
+                map.insert("requests".to_string(), Value::Array(reqs));
+            }
+        }
         if let Some(hw) = hardware {
             if let Some(map) = detail.as_object_mut() {
                 map.insert("hardware".to_string(), hw);
@@ -1627,7 +1712,7 @@ impl Balancer {
             outside: running_u.saturating_sub(slots),
             busy_slots,
             model: Some(ids[0].clone()),
-            engine: Some(backend.kind.clone()),
+            engine: Some(engine_label),
             max_context: backend
                 .max_context_override
                 .filter(|v| *v > 0)
@@ -1663,6 +1748,7 @@ impl Balancer {
             label: String,
             backends: Vec<String>,
             kinds: Vec<String>,
+            engines: Vec<String>,
             up: u32,
             total: u32,
             tps: f64,
@@ -1683,10 +1769,15 @@ impl Balancer {
         }
         fn backend_tps(s: &BackendState) -> f64 {
             let live = s.detail.get("live");
-            if let Some(v) = live.and_then(|l| l.get("tok_s")).and_then(Value::as_f64) {
-                return v;
+            let live_tps = live
+                .and_then(|l| l.get("tok_s"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if live_tps > 0.0 {
+                return live_tps;
             }
-            live.and_then(|l| l.get("slots"))
+            let slot_sum = live
+                .and_then(|l| l.get("slots"))
                 .and_then(Value::as_array)
                 .map(|slots| {
                     slots
@@ -1694,7 +1785,8 @@ impl Balancer {
                         .filter_map(|x| x.get("tok_s").and_then(Value::as_f64))
                         .sum()
                 })
-                .unwrap_or(0.0)
+                .unwrap_or(0.0);
+            if slot_sum > 0.0 { slot_sum } else { live_tps }
         }
         fn backend_hit(s: &BackendState) -> Option<(f64, f64, &'static str)> {
             if let Some(rs) = s.detail.get("requests").and_then(Value::as_array) {
@@ -1704,7 +1796,12 @@ impl Balancer {
                     .take(12)
                     .collect();
                 if !hs.is_empty() {
-                    return Some((hs.iter().sum::<f64>() / hs.len() as f64, hs.len() as f64, "expert"));
+                    let kind = if s.detail.get("vllm").is_some() {
+                        "prefix"
+                    } else {
+                        "expert"
+                    };
+                    return Some((hs.iter().sum::<f64>() / hs.len() as f64, hs.len() as f64, kind));
                 }
             }
             if let Some(v) = s.detail.get("vllm") {
@@ -1743,6 +1840,11 @@ impl Balancer {
             }
             if !acc.kinds.contains(&cfg.kind) {
                 acc.kinds.push(cfg.kind.clone());
+            }
+            if let Some(engine) = state.engine.as_deref() {
+                if !engine.is_empty() && !acc.engines.iter().any(|e| e == engine) {
+                    acc.engines.push(engine.to_string());
+                }
             }
             for model in &state.models {
                 if !acc.models.contains(model) {
@@ -1849,6 +1951,7 @@ impl Balancer {
                     "backends": a.backends,
                     "kind": if a.kinds.len() == 1 { a.kinds[0].clone() } else { "mixed".to_string() },
                     "kinds": a.kinds,
+                    "engines": a.engines,
                     "up": a.up,
                     "total": a.total,
                     "tps": a.tps,
@@ -2362,6 +2465,13 @@ fn validate_config(cfg: &Config) -> Vec<String> {
                 "node '{name}': endpoint must be http://…, https://…, unix:/abs/path or ipc:/abs/path"
             ));
         }
+        if let Some(url) = b.requests_url.as_deref() {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                errors.push(format!(
+                    "node '{name}': requests_url must be http://… or https://…"
+                ));
+            }
+        }
         match b.kind.as_str() {
             "strata" | "inference" | "vllm" | "lmstudio" | "mlx-vlm" | "hyperqwen"
             | "openai" => {}
@@ -2727,6 +2837,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "api_key_set": b.api_key.is_some(),
             "max_context_override": b.max_context_override,
             "hw_url": b.hw_url,
+            "requests_url": b.requests_url,
             "up": s.up,
             "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
@@ -3376,6 +3487,30 @@ fn kv_full(s: &BackendState) -> bool {
         .is_some_and(|usage| usage >= KV_FULL_USAGE)
 }
 
+/// Read a quoted label from the first sample of a metric family, e.g.
+/// `tensorfold:server_info{...,version="1.2.2",...} 1` -> "1.2.2".
+fn prom_label_value(text: &str, name: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let rest = match line.strip_prefix(name) {
+            Some(rest) if rest.starts_with('{') => rest,
+            _ => continue,
+        };
+        let close = rest.rfind('}')?;
+        let labels = &rest[1..close];
+        let prefix = format!("{key}=\"");
+        for part in labels.split(',') {
+            let part = part.trim();
+            if let Some(value) = part.strip_prefix(&prefix) {
+                return value.strip_suffix('"').map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
 /// Sum all samples of one Prometheus metric family from the `/metrics` text.
 /// Gauges like `vllm:num_requests_running{engine="0",...}` appear once per
 /// label-set; counters like `..._total` also appear once per label-set, and
@@ -3754,8 +3889,15 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         )
             .into_response();
     }
-    let _queued_guard = QueueGuard::enter(Arc::clone(&balancer));
-    let (mut name, mut guard) = match balancer.reserve_for(key.as_deref(), est_tokens, None, req_model.as_deref()).await {
+    let (mut name, mut guard) = match reserve_with_queue(
+        &balancer,
+        key.as_deref(),
+        est_tokens,
+        None,
+        req_model.as_deref(),
+    )
+    .await
+    {
         Some(done) => done,
         None => {
             push_recent(
@@ -3779,7 +3921,6 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 .into_response();
         }
     };
-    drop(_queued_guard);
 
     for attempt in 0..2 {
         let send = forward_reserved(
@@ -3806,7 +3947,15 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 drop(guard); // release the slot of the failing engine
                 if attempt == 0 {
                     balancer.mark_down(&name).await;
-                    match balancer.reserve_for(key.as_deref(), est_tokens, None, req_model.as_deref()).await {
+                    match reserve_with_queue(
+                        &balancer,
+                        key.as_deref(),
+                        est_tokens,
+                        None,
+                        req_model.as_deref(),
+                    )
+                    .await
+                    {
                         Some((next, g)) => {
                             name = next;
                             guard = g;
@@ -3832,10 +3981,14 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 drop(guard); // the rejecting engine must not keep the slot
                 if attempt == 0 {
                     let excluded = name.clone();
-                    let _queued = QueueGuard::enter(Arc::clone(&balancer));
-                    match balancer
-                        .reserve_for(key.as_deref(), est_tokens, Some(excluded.as_str()), req_model.as_deref())
-                        .await
+                    match reserve_with_queue(
+                        &balancer,
+                        key.as_deref(),
+                        est_tokens,
+                        Some(excluded.as_str()),
+                        req_model.as_deref(),
+                    )
+                    .await
                     {
                         Some((next, g2)) => {
                             name = next;
@@ -3865,7 +4018,13 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                     let wait = Duration::from_secs_f64(balancer.cfg.queue_timeout_s.max(0.0));
                     match tokio::time::timeout(
                         wait.min(Duration::from_secs(60)),
-                        balancer.reserve_for(key.as_deref(), est_tokens, None, req_model.as_deref()),
+                        reserve_with_queue(
+                            &balancer,
+                            key.as_deref(),
+                            est_tokens,
+                            None,
+                            req_model.as_deref(),
+                        ),
                     )
                     .await
                     {
@@ -3911,6 +4070,28 @@ impl Drop for QueueGuard {
     fn drop(&mut self) {
         self.balancer.queued_here.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Reserve immediately, or count the request as queued only once the first
+/// attempt actually found no slot. Counting before the attempt made the
+/// dashboard's queue gauge blink for requests that were admitted at once.
+async fn reserve_with_queue(
+    balancer: &Arc<Balancer>,
+    key: Option<&str>,
+    est_tokens: u32,
+    exclude: Option<&str>,
+    model: Option<&str>,
+) -> Option<(String, InflightGuard)> {
+    if let Some(done) = balancer
+        .try_reserve_for(key, est_tokens, exclude, model)
+        .await
+    {
+        return Some(done);
+    }
+    let _queued = QueueGuard::enter(Arc::clone(balancer));
+    balancer
+        .reserve_for(key, est_tokens, exclude, model)
+        .await
 }
 
 enum ForwardResult {
@@ -4162,7 +4343,7 @@ fn relay(
             model: model.map(str::to_string),
             started,
             prompt_est,
-            telemetry: RequestTelemetry::default(),
+            telemetry: RequestTelemetry::new(&content_type),
             recent,
         },
     });
@@ -4284,32 +4465,26 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
         _ = terminate => {},
     }
     println!("[balancer] shutdown signal: draining in-flight requests");
-    // Wait for the requests themselves, not for a fixed short window: a config
-    // restart used to cut every generation longer than 25 s. The future stays
-    // unresolved while draining, so the server keeps accepting new requests
-    // instead of taking the port dark under a long generation. Resolving it
-    // then starts axum's own graceful shutdown, which closes idle keep-alives
-    // and lets main exit on its own. The cap only bounds how long a stop may
-    // take; systemd's TimeoutStopSec must stay above it.
+    // Keep serving (this future stays unresolved, so axum keeps accepting)
+    // until nothing is in flight, then let the process exit on its own. The
+    // cap is a hard stop: resolving the future earlier would close the
+    // listener while requests are still streaming, and under load that leaves
+    // the port dark for minutes — the router turns it into ECONNREFUSED for
+    // every agent. systemd's TimeoutStopSec must stay above the cap.
     let cap = Duration::from_secs_f64(balancer.cfg.shutdown_drain_s.max(0.0));
     let started = Instant::now();
-    // Wait for the requests that were already in flight when the signal
-    // arrived, not for a global zero: under continuous load the fleet never
-    // empties, and waiting for that would just hit the cap. Requests that
-    // arrive meanwhile are served normally and finished by axum's own
-    // graceful shutdown once this future resolves.
-    let target = balancer.completed.load(Ordering::Acquire)
-        + u64::from(balancer.outstanding());
     loop {
-        let done = balancer.completed.load(Ordering::Acquire);
         let left = balancer.outstanding();
-        if done >= target {
-            println!("[balancer] drain complete ({done}/{target}): exiting");
+        if left == 0 {
+            println!(
+                "[balancer] drain complete ({} finished): exiting",
+                balancer.completed.load(Ordering::Acquire)
+            );
             break;
         }
         if started.elapsed() >= cap {
             println!("[balancer] drain window elapsed ({left} request(s) still in flight): exiting");
-            break;
+            std::process::exit(0);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -4779,6 +4954,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unpolled_backend_does_not_404_its_model() {
+        // Fresh process (or a poll that timed out on a busy engine): atlant
+        // has answered with its list, spark has not. A request for spark's
+        // model must still be let through instead of "no backend serves
+        // model" — that 404 was cached by the router for 30-55 s and broke
+        // every 27B role while the balancer churned.
+        let balancer = test_balancer();
+        set(&balancer, "atlant", 3, 0).await;
+        set(&balancer, "zeus", 4, 0).await;
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("atlant").unwrap().models = vec!["qwen3.8-flash-next".into()];
+            states.get_mut("zeus").unwrap().models.clear();
+        }
+        assert!(balancer.model_served("qwen3.8-27b").await);
+        let (name, guard) = balancer
+            .try_reserve_for(None, 1_000, None, Some("qwen3.8-27b"))
+            .await
+            .unwrap();
+        assert_eq!(name, "zeus");
+        drop(guard);
+    }
+
+    #[tokio::test]
     async fn a_display_label_is_not_a_model_alias() {
         let cfg: Config = serde_json::from_str(
             r#"{"backends":[
@@ -5125,6 +5324,20 @@ mod tests {
         assert_eq!(summary["output_tokens"], 2);
         assert_eq!(summary["tokens_estimated"], true);
         assert_eq!(summary["prompt_estimated"], true);
+    }
+
+    #[test]
+    fn prom_label_value_reads_server_info_version() {
+        let text = "tensorfold:server_info{model=\"m\",backend=\"cuda\",version=\"1.2.2\",instance=\"x\"} 1\n";
+        assert_eq!(
+            prom_label_value(text, "tensorfold:server_info", "version"),
+            Some("1.2.2".to_string())
+        );
+        assert_eq!(
+            prom_label_value(text, "tensorfold:server_info", "model"),
+            Some("m".to_string())
+        );
+        assert_eq!(prom_label_value(text, "tensorfold:server_info", "missing"), None);
     }
 
     #[test]

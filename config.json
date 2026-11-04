@@ -33,7 +33,8 @@
       "kind": "vllm",
       "label": "qwen3.8-27b",
       "unified_memory": true,
-      "hw_url": "http://10.0.33.2:8097/hw"
+      "hw_url": "http://10.0.33.2:8097/hw",
+      "requests_url": "http://10.0.33.2:8097/requests"
     }
   ]
 }
