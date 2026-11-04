@@ -3,3 +3,5 @@
 /target-linux-build.log
 Cargo.lock
 .env
+__pycache__/
+*.pyc
