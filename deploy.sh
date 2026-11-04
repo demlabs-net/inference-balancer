@@ -47,7 +47,7 @@ ssh "$HOST" "set -e
   dash=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/dashboard || true)
   admin=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/admin/state || true)
   echo \"[deploy] active=\$active dashboard=\$dash admin_no_auth=\$admin\"
-  if [ \"\$active\" != 1 ] || [ \"\$dash\" != 200 ]; then
+  if [ \"\$active\" != 1 ] || [ \"\$dash\" != 200 ] || [ \"\$admin\" != 401 ]; then
     echo '[deploy] verification failed, rolling back' >&2
     install -m 640 -g inference $TMP/config.json.old $REMOTE/config.json
     install -m 755 $TMP/inference-balancer.old $REMOTE/inference-balancer
