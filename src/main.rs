@@ -419,9 +419,7 @@ impl Stream for GuardedStream {
                 this._log.telemetry.observe(&chunk);
                 std::task::Poll::Ready(Some(Ok(chunk)))
             }
-            std::task::Poll::Ready(Some(Err(err))) => {
-                std::task::Poll::Ready(Some(Err(err)))
-            }
+            std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Some(Err(err))),
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -456,8 +454,7 @@ impl RequestTelemetry {
 
     fn observe(&mut self, chunk: &[u8]) {
         if !self.sse
-            && (chunk.starts_with(b"data:")
-                || chunk.windows(6).any(|window| window == b"\ndata:"))
+            && (chunk.starts_with(b"data:") || chunk.windows(6).any(|window| window == b"\ndata:"))
         {
             self.sse = true;
             self.json_buf.clear();
@@ -604,9 +601,7 @@ fn push_recent(
     ms: u64,
     model: Option<&str>,
 ) {
-    push_recent_with(
-        recent, backend, path, status, ms, model, Value::Null,
-    );
+    push_recent_with(recent, backend, path, status, ms, model, Value::Null);
 }
 
 fn push_recent_with(
@@ -674,7 +669,6 @@ impl Drop for LogGuard {
         );
     }
 }
-
 
 #[derive(Clone, Copy, Default)]
 struct RateSample {
@@ -857,7 +851,6 @@ impl Balancer {
             .clone()
     }
 
-
     /// Hand out a backend with a genuinely free engine slot, CAS-reserving it,
     /// or wait in the proxy's own queue until one opens. Returns (name, guard).
     /// `None` on timeout / no usable backend.
@@ -885,8 +878,7 @@ impl Balancer {
         exclude: Option<&str>,
         model: Option<&str>,
     ) -> Option<(String, InflightGuard)> {
-        let deadline = Instant::now()
-            + Duration::from_secs_f64(self.cfg.queue_timeout_s.max(0.0));
+        let deadline = Instant::now() + Duration::from_secs_f64(self.cfg.queue_timeout_s.max(0.0));
         let poll = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
         loop {
             if let Some(done) = self.try_reserve_for(key, est_tokens, exclude, model).await {
@@ -912,9 +904,10 @@ impl Balancer {
         states
             .iter()
             .filter(|(name, s)| {
-                s.up && self.enabled(name) && !down
-                    .get(name.as_str())
-                    .is_some_and(|until| *until > Instant::now())
+                s.up && self.enabled(name)
+                    && !down
+                        .get(name.as_str())
+                        .is_some_and(|until| *until > Instant::now())
             })
             .count()
     }
@@ -1085,9 +1078,8 @@ impl Balancer {
         // capacity = configured slots; occupancy = engine serving count and
         // our reserved in-flight, whichever is higher (poll lag covers the
         // gap between reserve and the engine seeing the request).
-        let capacity = |name: &str| -> u32 {
-            self.backend(name).map(|b| b.default_slots).unwrap_or(1)
-        };
+        let capacity =
+            |name: &str| -> u32 { self.backend(name).map(|b| b.default_slots).unwrap_or(1) };
         let occupied = |states: &HashMap<String, BackendState>, name: &str| -> u32 {
             let s = states.get(name).cloned().unwrap_or_default();
             s.serving.max(self.inflight(name))
@@ -1203,7 +1195,6 @@ impl Balancer {
         Some((name, guard))
     }
 
-
     // ── load polling ─────────────────────────────────────────────────────
     fn spawn_pollers(self: &Arc<Self>) {
         for backend in &self.backends {
@@ -1284,16 +1275,15 @@ impl Balancer {
                 .method(hyper::Method::GET)
                 .uri(uri);
             if let Some(key) = &backend.api_key {
-                builder = builder.header(
-                    hyper::header::AUTHORIZATION,
-                    format!("Bearer {key}"),
-                );
+                builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {key}"));
             }
             let request = builder.body(Full::new(Bytes::new()))?;
             let response = timeout(dur, client.request(request)).await??;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let body = timeout(dur, response.into_body().collect()).await??.to_bytes();
+            let body = timeout(dur, response.into_body().collect())
+                .await??
+                .to_bytes();
             return Ok((status, headers, body));
         }
         let mut request = self
@@ -1366,9 +1356,7 @@ impl Balancer {
                         if let Some(slots) = live.get("slots").and_then(Value::as_array) {
                             busy_slots = slots
                                 .iter()
-                                .filter(|s| {
-                                    s.get("state").and_then(Value::as_str) != Some("idle")
-                                })
+                                .filter(|s| s.get("state").and_then(Value::as_str) != Some("idle"))
                                 .count() as u32;
                         }
                     }
@@ -1545,8 +1533,12 @@ impl Balancer {
             backend.kind.clone()
         };
         let rate_gen_now = if is_tensorfold {
-            prom_labeled_sum(&text, "tensorfold:scheduler_tokens_total", "mode=\"decode\"")
-                .unwrap_or(gen_now)
+            prom_labeled_sum(
+                &text,
+                "tensorfold:scheduler_tokens_total",
+                "mode=\"decode\"",
+            )
+            .unwrap_or(gen_now)
         } else {
             gen_now
         };
@@ -1561,7 +1553,11 @@ impl Balancer {
                     found = true;
                 }
             }
-            if found { total } else { prompt_now }
+            if found {
+                total
+            } else {
+                prompt_now
+            }
         } else {
             prompt_now
         };
@@ -1623,8 +1619,7 @@ impl Balancer {
         } else {
             "idle"
         };
-        let per_slot_tps = (busy_slots > 0 && tok_s > 0.0)
-            .then_some(tok_s / busy_slots as f64);
+        let per_slot_tps = (busy_slots > 0 && tok_s > 0.0).then_some(tok_s / busy_slots as f64);
         let slot_objs: Vec<Value> = (0..busy_slots)
             .map(|i| {
                 json!({
@@ -1737,8 +1732,6 @@ impl Balancer {
         states.get(name).map(|s| s.up).unwrap_or(false) && !cooling && self.enabled(name)
     }
 
-
-
     /// Per-model aggregates for the dashboard. Backends sharing a label form
     /// one block; only live (up) engines contribute TPS, slots, queue and the
     /// cache metric, so a stale down engine cannot pollute the numbers.
@@ -1786,7 +1779,11 @@ impl Balancer {
                         .sum()
                 })
                 .unwrap_or(0.0);
-            if slot_sum > 0.0 { slot_sum } else { live_tps }
+            if slot_sum > 0.0 {
+                slot_sum
+            } else {
+                live_tps
+            }
         }
         fn backend_hit(s: &BackendState) -> Option<(f64, f64, &'static str)> {
             if let Some(rs) = s.detail.get("requests").and_then(Value::as_array) {
@@ -1801,12 +1798,22 @@ impl Balancer {
                     } else {
                         "expert"
                     };
-                    return Some((hs.iter().sum::<f64>() / hs.len() as f64, hs.len() as f64, kind));
+                    return Some((
+                        hs.iter().sum::<f64>() / hs.len() as f64,
+                        hs.len() as f64,
+                        kind,
+                    ));
                 }
             }
             if let Some(v) = s.detail.get("vllm") {
-                let q = v.get("prefix_cache_queries").and_then(Value::as_f64).unwrap_or(0.0);
-                let h = v.get("prefix_cache_hits").and_then(Value::as_f64).unwrap_or(0.0);
+                let q = v
+                    .get("prefix_cache_queries")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let h = v
+                    .get("prefix_cache_hits")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 if q > 0.0 {
                     return Some((h / q, 1.0, "prefix"));
                 }
@@ -1815,7 +1822,9 @@ impl Balancer {
         }
         let mut accs: Vec<Acc> = Vec::new();
         for (name, state) in snapshots {
-            let Some(cfg) = self.backend(name) else { continue };
+            let Some(cfg) = self.backend(name) else {
+                continue;
+            };
             // Disabled nodes are shown as cards but contribute neither slots
             // nor live load to a model group.
             if !self.enabled(name) {
@@ -1829,7 +1838,10 @@ impl Balancer {
             let idx = match accs.iter().position(|a| a.label == label) {
                 Some(idx) => idx,
                 None => {
-                    accs.push(Acc { label: label.clone(), ..Acc::default() });
+                    accs.push(Acc {
+                        label: label.clone(),
+                        ..Acc::default()
+                    });
                     accs.len() - 1
                 }
             };
@@ -1858,7 +1870,10 @@ impl Balancer {
             // Cumulative counters survive a temporary outage: excluding them
             // would make the dashboard's "done" count go down.
             if let Some(totals) = state.detail.get("totals") {
-                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
+                acc.served += totals
+                    .get("requests")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 acc.output_tokens += totals
                     .get("output_tokens")
                     .and_then(Value::as_f64)
@@ -1897,7 +1912,10 @@ impl Balancer {
                 .map(|v| v as u32)
                 .unwrap_or(state.serving);
             let over = running.saturating_sub(cfg.default_slots);
-            let solo = state.outside.saturating_sub(over).saturating_sub(state.waiting);
+            let solo = state
+                .outside
+                .saturating_sub(over)
+                .saturating_sub(state.waiting);
             acc.waiting += state.waiting;
             acc.outside += over;
             acc.solo += solo;
@@ -1927,7 +1945,9 @@ impl Balancer {
             if self.enabled(name) {
                 continue;
             }
-            let Some(cfg) = self.backend(name) else { continue };
+            let Some(cfg) = self.backend(name) else {
+                continue;
+            };
             let label = cfg
                 .label
                 .clone()
@@ -1937,7 +1957,10 @@ impl Balancer {
                 continue;
             };
             if let Some(totals) = state.detail.get("totals") {
-                acc.served += totals.get("requests").and_then(Value::as_f64).unwrap_or(0.0);
+                acc.served += totals
+                    .get("requests")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 acc.output_tokens += totals
                     .get("output_tokens")
                     .and_then(Value::as_f64)
@@ -2188,12 +2211,21 @@ async fn prometheus_metrics(State(balancer): State<Arc<Balancer>>) -> Response {
             "# HELP {metric} Inference balancer {key} per node.\n# TYPE {metric} gauge\n"
         ));
     }
-    for b in health.get("backends").and_then(Value::as_array).into_iter().flatten() {
+    for b in health
+        .get("backends")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
         out.push_str(&format!(
             "inference_balancer_up{{node=\"{name}\",kind=\"{}\"}} {}\n",
             b.get("kind").and_then(Value::as_str).unwrap_or(""),
-            if b.get("up").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 }
+            if b.get("up").and_then(Value::as_bool).unwrap_or(false) {
+                1
+            } else {
+                0
+            }
         ));
         for (metric, key) in [
             ("inference_balancer_busy_slots", "busy"),
@@ -2202,7 +2234,11 @@ async fn prometheus_metrics(State(balancer): State<Arc<Balancer>>) -> Response {
             ("inference_balancer_draining", "draining"),
         ] {
             let value = if key == "draining" {
-                if balancer.draining(name) { 1.0 } else { 0.0 }
+                if balancer.draining(name) {
+                    1.0
+                } else {
+                    0.0
+                }
             } else {
                 b.get(key).and_then(Value::as_f64).unwrap_or(0.0)
             };
@@ -2244,7 +2280,10 @@ async fn prometheus_metrics(State(balancer): State<Arc<Balancer>>) -> Response {
         ));
     }
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         out,
     )
         .into_response()
@@ -2320,9 +2359,15 @@ async fn dashboard_api(
     for (name, state) in snapshots {
         let backend = balancer.backend(&name);
         let kind = backend.map(|b| b.kind.clone()).unwrap_or_default();
-        let label = backend.and_then(|b| b.label.clone()).or_else(|| state.model.clone());
+        let label = backend
+            .and_then(|b| b.label.clone())
+            .or_else(|| state.model.clone());
         let enabled = balancer.enabled(&name);
-        let gate_slots = if enabled { backend.map(|b| b.default_slots).unwrap_or(1) } else { 0 };
+        let gate_slots = if enabled {
+            backend.map(|b| b.default_slots).unwrap_or(1)
+        } else {
+            0
+        };
         let inflight = balancer.inflight(&name);
         let busy = state.busy_slots.max(inflight);
         let free = gate_slots.saturating_sub(busy.min(gate_slots));
@@ -2487,7 +2532,9 @@ fn validate_config(cfg: &Config) -> Vec<String> {
             }
         }
         if b.priority > 1000 {
-            errors.push(format!("node '{name}': priority must be between 0 and 1000"));
+            errors.push(format!(
+                "node '{name}': priority must be between 0 and 1000"
+            ));
         }
     }
     errors
@@ -2793,10 +2840,7 @@ async fn admin_login(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn admin_logout(
-    State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_logout(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if let Some(sid) = cookie_value(&headers, "inference_admin") {
         balancer.admin_sessions.write().await.remove(&sid);
     }
@@ -2906,22 +2950,21 @@ async fn admin_validate(
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(json!({"ok": false, "errors": [format!("config does not parse: {err}")]})),
+                axum::Json(
+                    json!({"ok": false, "errors": [format!("config does not parse: {err}")]}),
+                ),
             )
                 .into_response()
         }
     };
     let errors = validate_config(&cfg);
-    let warnings = if cfg
-        .dashboard_token
-        .as_deref()
-        .is_none_or(|t| t.is_empty())
-    {
+    let warnings = if cfg.dashboard_token.as_deref().is_none_or(|t| t.is_empty()) {
         vec!["no dashboard_token: the dashboard and admin API are open to the network".to_string()]
     } else {
         Vec::new()
     };
-    axum::Json(json!({"ok": errors.is_empty(), "errors": errors, "warnings": warnings})).into_response()
+    axum::Json(json!({"ok": errors.is_empty(), "errors": errors, "warnings": warnings}))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2944,7 +2987,11 @@ async fn admin_test(
         match balancer.backend(&name) {
             Some(b) => b.clone(),
             None => {
-                return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": format!("unknown node '{name}'")}))).into_response()
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"ok": false, "error": format!("unknown node '{name}'")})),
+                )
+                    .into_response()
             }
         }
     } else if let Some(mut node) = body.node {
@@ -2981,9 +3028,7 @@ async fn admin_test(
                         .and_then(Value::as_array)
                         .map(|rows| {
                             rows.iter()
-                                .filter_map(|m| {
-                                    m.get("max_model_len").and_then(Value::as_u64)
-                                })
+                                .filter_map(|m| m.get("max_model_len").and_then(Value::as_u64))
                                 .min()
                                 .unwrap_or(0) as u32
                         })
@@ -3059,7 +3104,9 @@ async fn admin_put_config(
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(json!({"ok": false, "errors": [format!("config does not parse: {err}")]})),
+                axum::Json(
+                    json!({"ok": false, "errors": [format!("config does not parse: {err}")]}),
+                ),
             )
                 .into_response()
         }
@@ -3106,7 +3153,10 @@ async fn admin_put_config(
         )
             .into_response();
     }
-    balancer.audit("config_saved", json!({"apply": body.apply, "backup": backup}));
+    balancer.audit(
+        "config_saved",
+        json!({"apply": body.apply, "backup": backup}),
+    );
     if body.apply {
         schedule_restart();
     }
@@ -3124,10 +3174,7 @@ async fn admin_put_config(
     .into_response()
 }
 
-async fn admin_restart(
-    State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_restart(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
@@ -3152,7 +3199,11 @@ async fn admin_drain(
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(backend) = balancer.backend(&body.name) else {
-        return (StatusCode::NOT_FOUND, axum::Json(json!({"ok": false, "error": "unknown node"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown node"})),
+        )
+            .into_response();
     };
     backend.draining.store(body.drain, Ordering::Relaxed);
     balancer.audit("drain", json!({"name": body.name, "drain": body.drain}));
@@ -3233,10 +3284,7 @@ async fn admin_pause(
     axum::Json(json!({"ok": true, "paused": body.paused})).into_response()
 }
 
-async fn admin_clear_sticky(
-    State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_clear_sticky(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
@@ -3245,10 +3293,7 @@ async fn admin_clear_sticky(
     axum::Json(json!({"ok": true, "message": "sticky conversations cleared"})).into_response()
 }
 
-async fn admin_backups(
-    State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_backups(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
@@ -3321,10 +3366,7 @@ async fn admin_rollback(
     axum::Json(json!({"ok": true, "restarting": true, "restored": name})).into_response()
 }
 
-async fn admin_diagnostics(
-    State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_diagnostics(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
@@ -3374,7 +3416,9 @@ fn read_cpu_percent() -> f64 {
     let Ok(text) = std::fs::read_to_string("/proc/stat") else {
         return 0.0;
     };
-    let Some(line) = text.lines().next() else { return 0.0 };
+    let Some(line) = text.lines().next() else {
+        return 0.0;
+    };
     let values: Vec<u64> = line
         .split_whitespace()
         .skip(1)
@@ -3386,7 +3430,9 @@ fn read_cpu_percent() -> f64 {
     let idle = values[3] + values.get(4).copied().unwrap_or(0);
     let total: u64 = values.iter().sum();
     let now = Instant::now();
-    let Ok(mut prev) = HW_CPU.lock() else { return 0.0 };
+    let Ok(mut prev) = HW_CPU.lock() else {
+        return 0.0;
+    };
     let pct = match *prev {
         Some((at, old_total, old_idle)) if total > old_total && now > at => {
             let dt = (total - old_total) as f64;
@@ -3406,8 +3452,14 @@ fn read_memory() -> (u64, u64) {
     let mut total = 0u64;
     let mut available = 0u64;
     for line in text.lines() {
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let kb = value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let kb = value
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
         match key {
             "MemTotal" => total = kb,
             "MemAvailable" => available = kb,
@@ -3424,7 +3476,9 @@ fn read_gpus() -> Vec<Value> {
             "--format=csv,noheader,nounits",
         ])
         .output();
-    let Ok(output) = output else { return Vec::new() };
+    let Ok(output) = output else {
+        return Vec::new();
+    };
     if !output.status.success() {
         return Vec::new();
     }
@@ -3452,11 +3506,26 @@ fn read_local_hw() -> Value {
     let (ram_used, ram_total) = read_memory();
     let cpu = read_cpu_percent();
     let gpus = read_gpus();
-    let util: Vec<f64> = gpus.iter().filter_map(|g| g.get("util").and_then(Value::as_f64)).collect();
-    let temps: Vec<f64> = gpus.iter().filter_map(|g| g.get("temp").and_then(Value::as_f64)).collect();
-    let powers: Vec<f64> = gpus.iter().filter_map(|g| g.get("power").and_then(Value::as_f64)).collect();
-    let mem_used: u64 = gpus.iter().filter_map(|g| g.get("mem_used").and_then(Value::as_u64)).sum();
-    let mem_total: u64 = gpus.iter().filter_map(|g| g.get("mem_total").and_then(Value::as_u64)).sum();
+    let util: Vec<f64> = gpus
+        .iter()
+        .filter_map(|g| g.get("util").and_then(Value::as_f64))
+        .collect();
+    let temps: Vec<f64> = gpus
+        .iter()
+        .filter_map(|g| g.get("temp").and_then(Value::as_f64))
+        .collect();
+    let powers: Vec<f64> = gpus
+        .iter()
+        .filter_map(|g| g.get("power").and_then(Value::as_f64))
+        .collect();
+    let mem_used: u64 = gpus
+        .iter()
+        .filter_map(|g| g.get("mem_used").and_then(Value::as_u64))
+        .sum();
+    let mem_total: u64 = gpus
+        .iter()
+        .filter_map(|g| g.get("mem_total").and_then(Value::as_u64))
+        .sum();
     json!({
         "cpu": cpu,
         "ram_used": ram_used,
@@ -3524,7 +3593,11 @@ fn prom_sum(text: &str, name: &str) -> Option<f64> {
         }
         // `name` may be followed by `{labels}` or whitespace + value.
         let rest = match line.strip_prefix(name) {
-            Some(rest) if rest.starts_with('{') || rest.starts_with(' ') || rest.starts_with('\t') => rest,
+            Some(rest)
+                if rest.starts_with('{') || rest.starts_with(' ') || rest.starts_with('\t') =>
+            {
+                rest
+            }
             _ => continue,
         };
         // The value is the last whitespace-separated field; labels may
@@ -3559,7 +3632,11 @@ fn prom_max(text: &str, name: &str) -> Option<f64> {
             continue;
         }
         let rest = match line.strip_prefix(name) {
-            Some(rest) if rest.starts_with('{') || rest.starts_with(' ') || rest.starts_with('\t') => rest,
+            Some(rest)
+                if rest.starts_with('{') || rest.starts_with(' ') || rest.starts_with('\t') =>
+            {
+                rest
+            }
             _ => continue,
         };
         let after_labels = match rest.rfind('}') {
@@ -3770,9 +3847,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
     let (parts, body) = req.into_parts();
     let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(err) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, format!("body: {err}")).into_response()
-        }
+        Err(err) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("body: {err}")).into_response(),
     };
     let key = conversation_key(&parts.headers, &body);
     let req_model = body_model(&body);
@@ -3814,7 +3889,9 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         }
         return (
             StatusCode::BAD_GATEWAY,
-            axum::Json(json!({ "error": { "message": format!("all backends failed ({last_error})") } })),
+            axum::Json(
+                json!({ "error": { "message": format!("all backends failed ({last_error})") } }),
+            ),
         )
             .into_response();
     }
@@ -3935,7 +4012,10 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         )
         .await;
         match send {
-            ForwardResult::Sent { response, status: _status } => {
+            ForwardResult::Sent {
+                response,
+                status: _status,
+            } => {
                 // The guard/log bookkeeping lives in relay's LogGuard.
                 return response;
             }
@@ -3976,7 +4056,11 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 )
                     .into_response();
             }
-            ForwardResult::ContextOverflow { status, body: err_body, guard: g } => {
+            ForwardResult::ContextOverflow {
+                status,
+                body: err_body,
+                guard: g,
+            } => {
                 guard = g;
                 drop(guard); // the rejecting engine must not keep the slot
                 if attempt == 0 {
@@ -4033,16 +4117,22 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                             guard = g2;
                             continue;
                         }
-                        Ok(None) => return (
-                            StatusCode::BAD_GATEWAY,
-                            axum::Json(json!({ "error": { "message": err } })),
-                        )
-                            .into_response(),
-                        Err(_) => return (
-                            StatusCode::GATEWAY_TIMEOUT,
-                            axum::Json(json!({ "error": { "message": "no backend reachable" } })),
-                        )
-                            .into_response(),
+                        Ok(None) => {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                axum::Json(json!({ "error": { "message": err } })),
+                            )
+                                .into_response()
+                        }
+                        Err(_) => {
+                            return (
+                                StatusCode::GATEWAY_TIMEOUT,
+                                axum::Json(
+                                    json!({ "error": { "message": "no backend reachable" } }),
+                                ),
+                            )
+                                .into_response()
+                        }
                     }
                 }
                 return (
@@ -4089,14 +4179,18 @@ async fn reserve_with_queue(
         return Some(done);
     }
     let _queued = QueueGuard::enter(Arc::clone(balancer));
-    balancer
-        .reserve_for(key, est_tokens, exclude, model)
-        .await
+    balancer.reserve_for(key, est_tokens, exclude, model).await
 }
 
 enum ForwardResult {
-    Sent { response: Response, status: u16 },
-    ServerError { status: u16, guard: InflightGuard },
+    Sent {
+        response: Response,
+        status: u16,
+    },
+    ServerError {
+        status: u16,
+        guard: InflightGuard,
+    },
     /// The engine rejected the prompt as longer than its served window (vLLM
     /// answers 400 "maximum context length is N"). The slot is released and
     /// the request is re-issued on a backend with a larger window; the
@@ -4106,7 +4200,10 @@ enum ForwardResult {
         body: Vec<u8>,
         guard: InflightGuard,
     },
-    ConnectError { err: String, guard: InflightGuard },
+    ConnectError {
+        err: String,
+        guard: InflightGuard,
+    },
 }
 
 /// Send a reserved request; the guard returns back to the caller on retry
@@ -4150,10 +4247,7 @@ async fn forward_reserved(
                     Ok(bytes) => Bytes::from(bytes),
                     Err(err) => {
                         return ForwardResult::Sent {
-                            response: (
-                                StatusCode::BAD_GATEWAY,
-                                format!("backend {name}: {err}"),
-                            )
+                            response: (StatusCode::BAD_GATEWAY, format!("backend {name}: {err}"))
                                 .into_response(),
                             status: 502,
                         };
@@ -4192,9 +4286,15 @@ async fn forward_reserved(
                 model,
                 Some(est_prompt_tokens(body)),
             );
-            ForwardResult::Sent { response: relayed, status }
+            ForwardResult::Sent {
+                response: relayed,
+                status,
+            }
         }
-        Err(err) => ForwardResult::ConnectError { err: err.to_string(), guard },
+        Err(err) => ForwardResult::ConnectError {
+            err: err.to_string(),
+            guard,
+        },
     }
 }
 
@@ -4282,7 +4382,11 @@ async fn forward_inner(
             .into_data_stream()
             .map(|chunk| chunk.map_err(|e| Box::new(e) as BoxError))
             .boxed();
-        return Ok(ProxyResponse { status, headers, stream });
+        return Ok(ProxyResponse {
+            status,
+            headers,
+            stream,
+        });
     }
     let url = format!("{}{}", backend.http_base(), path);
     let mut request = balancer
@@ -4302,7 +4406,11 @@ async fn forward_inner(
         .bytes_stream()
         .map(|chunk| chunk.map_err(|e| Box::new(e) as BoxError))
         .boxed();
-    Ok(ProxyResponse { status, headers, stream })
+    Ok(ProxyResponse {
+        status,
+        headers,
+        stream,
+    })
 }
 
 fn relay(
@@ -4483,7 +4591,9 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
             break;
         }
         if started.elapsed() >= cap {
-            println!("[balancer] drain window elapsed ({left} request(s) still in flight): exiting");
+            println!(
+                "[balancer] drain window elapsed ({left} request(s) still in flight): exiting"
+            );
             std::process::exit(0);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -4558,7 +4668,7 @@ mod tests {
         // the proxy queue instead of joining an engine-side outside queue.
         let balancer = test_balancer();
         set(&balancer, "atlant", 0, 0).await; // 3/3 serving
-        set(&balancer, "zeus", 0, 0).await;   // 4/4 serving
+        set(&balancer, "zeus", 0, 0).await; // 4/4 serving
         assert_eq!(pick(&balancer, None).await, None);
     }
 
@@ -4584,7 +4694,10 @@ mod tests {
             })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!waiting.is_finished(), "request must wait in the proxy queue");
+        assert!(
+            !waiting.is_finished(),
+            "request must wait in the proxy queue"
+        );
 
         drop(guard);
         let picked = tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -4884,7 +4997,9 @@ mod tests {
             b.up = false;
             b.model = Some("flash".into());
             // A down engine keeps its last metrics: they must not count.
-            b.detail = Arc::new(json!({"live": {"tok_s": 999.0}, "totals": {"requests": 5.0, "output_tokens": 50.0}}));
+            b.detail = Arc::new(
+                json!({"live": {"tok_s": 999.0}, "totals": {"requests": 5.0, "output_tokens": 50.0}}),
+            );
             let c = states.get_mut("c").unwrap();
             c.up = true;
             c.busy_slots = 3;
@@ -4950,7 +5065,10 @@ mod tests {
             .is_none());
         assert!(balancer.model_served("qwen3.8-27b").await);
         assert!(!balancer.model_served("qwen3.8-2.4T").await);
-        assert!(balancer.served_models().await.contains(&"qwen3.8-27b".to_string()));
+        assert!(balancer
+            .served_models()
+            .await
+            .contains(&"qwen3.8-27b".to_string()));
     }
 
     #[tokio::test]
@@ -5099,7 +5217,7 @@ mod tests {
         // drops — no request can ever reach the engine over its slots.
         let balancer = test_balancer();
         set(&balancer, "atlant", 3, 0).await; // empty (3 slots)
-        set(&balancer, "zeus", 0, 0).await;   // full
+        set(&balancer, "zeus", 0, 0).await; // full
         let mut held = Vec::new();
         for _ in 0..3 {
             let (name, guard) = balancer.try_reserve(None, 0, None).await.unwrap();
@@ -5123,7 +5241,7 @@ mod tests {
         set(&balancer, "zeus", 0, 0).await;
         let first = pick(&balancer, Some("k9")).await.unwrap();
         assert_eq!(first, "atlant"); // only atlant had room
-        // atlant fills up completely; zeus gets a free slot.
+                                     // atlant fills up completely; zeus gets a free slot.
         {
             let mut states = balancer.states.write().await;
             let a = states.get_mut("atlant").unwrap();
@@ -5172,10 +5290,7 @@ mod tests {
     fn explicit_session_header_wins() {
         let mut headers = HeaderMap::new();
         headers.insert("x-session-id", "s1".parse().unwrap());
-        assert_eq!(
-            conversation_key(&headers, b"{}"),
-            Some("h:s1".to_string())
-        );
+        assert_eq!(conversation_key(&headers, b"{}"), Some("h:s1".to_string()));
     }
 
     #[test]
@@ -5236,7 +5351,10 @@ mod tests {
                     vllm:spec_decode_num_draft_tokens_total{engine=\"0\"} 100\n";
         assert_eq!(prom_sum(text, "vllm:num_requests_running"), Some(4.0));
         assert_eq!(prom_sum(text, "vllm:num_requests_waiting"), Some(2.0));
-        assert_eq!(prom_sum(text, "vllm:spec_decode_num_draft_tokens_total"), Some(100.0));
+        assert_eq!(
+            prom_sum(text, "vllm:spec_decode_num_draft_tokens_total"),
+            Some(100.0)
+        );
         assert_eq!(prom_sum(text, "vllm:not_a_metric"), None);
     }
 
@@ -5255,7 +5373,10 @@ mod tests {
         let text = "tensorfold:kv_cache_usage_ratio{pool=\"0\"} 0.375797\n\
                     tensorfold:kv_cache_usage_ratio{pool=\"1\"} 0.913865\n\
                     tensorfold:kv_cache_usage_ratio{pool=\"2\"} 0.159245\n";
-        assert_eq!(prom_max(text, "tensorfold:kv_cache_usage_ratio"), Some(0.913865));
+        assert_eq!(
+            prom_max(text, "tensorfold:kv_cache_usage_ratio"),
+            Some(0.913865)
+        );
         assert_eq!(prom_max(text, "tensorfold:not_a_metric"), None);
     }
 
@@ -5269,7 +5390,11 @@ mod tests {
             Some(766.0)
         );
         assert_eq!(
-            prom_labeled_sum(text, "tensorfold:scheduler_tokens_total", "mode=\"prefill\""),
+            prom_labeled_sum(
+                text,
+                "tensorfold:scheduler_tokens_total",
+                "mode=\"prefill\""
+            ),
             None
         );
     }
@@ -5337,7 +5462,10 @@ mod tests {
             prom_label_value(text, "tensorfold:server_info", "model"),
             Some("m".to_string())
         );
-        assert_eq!(prom_label_value(text, "tensorfold:server_info", "missing"), None);
+        assert_eq!(
+            prom_label_value(text, "tensorfold:server_info", "missing"),
+            None
+        );
     }
 
     #[test]
