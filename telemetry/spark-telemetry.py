@@ -12,6 +12,7 @@ Runs from the existing @reboot cron loop on spark-0:
 """
 import argparse
 import datetime as dt
+import hmac
 import json
 import os
 import re
@@ -206,7 +207,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if self.token and path != "/health":
-            if self.headers.get("Authorization", "") != f"Bearer {self.token}":
+            expected = f"Bearer {self.token}"
+            if not hmac.compare_digest(self.headers.get("Authorization", ""), expected):
                 body = b'{"error":"unauthorized"}'
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json")

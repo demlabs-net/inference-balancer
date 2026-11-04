@@ -5175,6 +5175,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_checked_empty_backend_does_not_advertise_every_model() {
+        let balancer = test_balancer();
+        set(&balancer, "atlant", 3, 0).await;
+        set(&balancer, "zeus", 4, 0).await;
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("atlant").unwrap().models = vec!["qwen3.8-flash-next".into()];
+            let zeus = states.get_mut("zeus").unwrap();
+            zeus.models.clear();
+            zeus.checked_at = Some(Instant::now());
+        }
+        assert!(!balancer.model_served("qwen3.8-27b").await);
+        assert!(balancer.model_served("qwen3.8-flash-next").await);
+    }
+
+    #[tokio::test]
     async fn a_display_label_is_not_a_model_alias() {
         let cfg: Config = serde_json::from_str(
             r#"{"backends":[
@@ -5246,6 +5262,30 @@ mod tests {
         assert_eq!(expand_env_with("${KEY}-${KEY}", lookup), "secret-secret");
         assert_eq!(expand_env_with("${MISSING}", lookup), "${MISSING}");
         assert_eq!(expand_env_with("plain", lookup), "plain");
+    }
+
+    #[test]
+    fn telemetry_token_is_redacted_and_restored() {
+        let mut current = json!({
+            "backends": [{"name": "spark", "telemetry_token": "s3cret"}]
+        });
+        let mut redacted = current.clone();
+        redact_config(&mut redacted);
+        assert_eq!(redacted["backends"][0]["telemetry_token"], "***");
+
+        let mut incoming = json!({
+            "backends": [{"name": "spark", "telemetry_token": "***"}]
+        });
+        restore_secrets(&mut incoming, &current);
+        assert_eq!(incoming["backends"][0]["telemetry_token"], "s3cret");
+
+        current["backends"][0]["telemetry_token"] = json!("${SPARK_TELEMETRY_TOKEN}");
+        let mut placeholder = current.clone();
+        redact_config(&mut placeholder);
+        assert_eq!(
+            placeholder["backends"][0]["telemetry_token"],
+            "${SPARK_TELEMETRY_TOKEN}"
+        );
     }
 
     #[test]
