@@ -4560,6 +4560,7 @@ fn forwarded_headers(parts: &axum::http::request::Parts) -> HeaderMap {
                 | "accept-encoding"
                 | "transfer-encoding"
                 | "expect"
+                | "authorization"
         ) {
             continue;
         }
@@ -5485,6 +5486,19 @@ mod tests {
         assert_eq!(balancer.backend("auto").unwrap().unified_memory, None);
         assert_eq!(balancer.backend("on").unwrap().unified_memory, Some(true));
         assert_eq!(balancer.backend("off").unwrap().unified_memory, Some(false));
+    }
+
+    #[test]
+    fn incoming_authorization_is_not_forwarded() {
+        let request = axum::http::Request::builder()
+            .header(header::AUTHORIZATION, "Bearer client-key")
+            .header("x-conversation-id", "c1")
+            .body(())
+            .unwrap();
+        let (parts, _) = request.into_parts();
+        let headers = forwarded_headers(&parts);
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert_eq!(headers.get("x-conversation-id").unwrap(), "c1");
     }
 
     #[test]
