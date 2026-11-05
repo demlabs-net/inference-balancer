@@ -26,6 +26,7 @@
       "api_key": "${INFERNIX_API_KEY}",
       "enabled": true,
       "priority": 100,
+      "hw_url": "http://10.0.33.2:8098/hw",
       "requests_url": "http://10.0.33.2:8098/requests",
       "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}"
     },

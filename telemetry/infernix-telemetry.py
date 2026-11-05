@@ -35,6 +35,102 @@ DONE_RE = re.compile(
 STAMP_RE = re.compile(r"^(?P<stamp>\S+)\s")
 
 
+def read(path: str) -> str:
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except Exception:
+        return ""
+
+
+def cpu_sample() -> tuple[int, int]:
+    fields = read("/proc/stat").splitlines()[0].split()[1:]
+    idle = int(fields[3]) + int(fields[4])
+    total = sum(map(int, fields[:8]))
+    return total, idle
+
+
+def meminfo() -> tuple[int, int]:
+    values = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, raw = line.split(":", 1)
+        values[key] = int(raw.split()[0]) * 1024
+    total = values.get("MemTotal", 0)
+    return total, total - values.get("MemAvailable", 0)
+
+
+def thermal() -> int | None:
+    best = None
+    base = "/sys/class/thermal"
+    for zone in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        raw = read(os.path.join(base, zone, "temp")).strip()
+        if not raw:
+            continue
+        try:
+            value = round(int(raw) / 1000)
+        except ValueError:
+            continue
+        if re.search(r"(gpu|soc|tj|skin)", zone, re.I):
+            best = max(best or 0, value)
+    return best
+
+
+def gpu_info() -> list[dict]:
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        rows = []
+        for line in out.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) != 7:
+                continue
+            index, name, util, used, total, temp, power = parts
+            rows.append({
+                "index": int(index),
+                "name": name,
+                "util": float(util),
+                "mem_used": int(used) * 1024 * 1024,
+                "mem_total": int(total) * 1024 * 1024,
+                "temp": float(temp),
+                "power": float(power),
+            })
+        return rows
+    except Exception:
+        return []
+
+
+def hardware_payload(previous: tuple[int, int] | None) -> tuple[dict, tuple[int, int]]:
+    current = cpu_sample()
+    cpu = 0.0
+    if previous:
+        dt_total = current[0] - previous[0]
+        dt_idle = current[1] - previous[1]
+        cpu = round(100 * (1 - dt_idle / dt_total), 1) if dt_total > 0 else 0.0
+    total, used = meminfo()
+    gpus = gpu_info()
+    return ({
+        "cpu": cpu,
+        "ram_used": used,
+        "ram_total": total,
+        "gpu_util": (sum(g["util"] for g in gpus) / len(gpus)) if gpus else 0.0,
+        "gpu_temp": max((g["temp"] for g in gpus), default=None),
+        "gpu_power": sum(g["power"] for g in gpus),
+        "gpu_mem_used": sum(g["mem_used"] for g in gpus),
+        "gpu_mem_total": sum(g["mem_total"] for g in gpus),
+        "gpus": gpus,
+        "skin_temp": thermal(),
+    }, current)
+
+
+
 def parse_stamp(line: str) -> float:
     match = STAMP_RE.match(line)
     if not match:
@@ -146,6 +242,8 @@ def follow(container: str, store: Store) -> None:
 class Handler(BaseHTTPRequestHandler):
     store: Store
     token: str = ""
+    prev: tuple[int, int] | None = None
+    lock = threading.Lock()
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
@@ -158,6 +256,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "requests": len(self.store.snapshot())}).encode())
         elif path == "/requests":
             self._send(200, json.dumps(self.store.snapshot(), ensure_ascii=False).encode())
+        elif path == "/hw":
+            with self.lock:
+                previous = Handler.prev
+            body, current = hardware_payload(previous)
+            with self.lock:
+                Handler.prev = current
+            self._send(200, json.dumps(body).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 

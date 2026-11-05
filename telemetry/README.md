@@ -59,8 +59,9 @@ proxy-observed completion log.
 
 `infernix-telemetry.py` does the same for `docker logs infernix-zeus` on port
 8098. It parses the `req#N done ...` line: prompt/output, cache hit, TTFT,
-queue, prefill/decode rate and finish reason. The system service runs as
-`naeper` with the docker group:
+queue, prefill/decode rate and finish reason, and serves `/hw` with CPU, RAM,
+GPU, temperature and power. The system service runs as `naeper` with the
+docker group:
 
 ```sh
 install -m 755 infernix-telemetry.py /home/naeper/infernix-telemetry.py
@@ -73,6 +74,7 @@ systemctl enable --now infernix-telemetry
 Configure the Zeus node with:
 
 ```json
+"hw_url": "http://10.0.33.2:8098/hw",
 "requests_url": "http://10.0.33.2:8098/requests",
 "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}"
 ```
