@@ -1,0 +1,22 @@
+[Unit]
+Description=Reverse tunnel: expose demlabs inference endpoints to the ai-router VPS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Publishes on the VPS docker bridge (172.17.0.1, GatewayPorts clientspecified
+# is set there), reachable only from VPS containers:
+#   172.17.0.1:24896 -> inference-balancer (this host, :20129) — least-loaded
+#     across atlant + zeus, sticky per conversation. The ai-router demlabs
+#     lane uses ONLY this path; the Stratas are never addressed directly
+#     (the direct forwards 24881/24895 were retired on 2026-10-21).
+ExecStart=/usr/bin/ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=25 \
+  -o ServerAliveCountMax=4 -o StrictHostKeyChecking=accept-new -N \
+  -R 172.17.0.1:24896:127.0.0.1:20129 \
+  root@70.34.251.127
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

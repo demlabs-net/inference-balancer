@@ -1,0 +1,10 @@
+# /etc/systemd/system/inference-health.timer
+[Unit]
+Description=Probe the inference server every 2 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

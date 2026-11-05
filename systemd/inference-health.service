@@ -1,0 +1,7 @@
+# /etc/systemd/system/inference-health.service
+[Unit]
+Description=Inference server health probe (Strata on :48081)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/inference-health.sh strata.service 48081 600

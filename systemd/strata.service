@@ -1,0 +1,18 @@
+# /etc/systemd/system/strata.service
+[Unit]
+Description=Strata inference server (Qwen3.8-Flash-Next abliterated IQ3_S on :48081)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/Strata
+ExecStart=/usr/bin/python3 -m serve.server --engine strata --config /opt/Strata/strata-abliterated-iq3s.json --port 48081
+Restart=always
+RestartSec=15
+# GGUF load is spread across both GPUs; give it time
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
