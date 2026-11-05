@@ -448,6 +448,7 @@ struct RequestTelemetry {
     sse: bool,
     sse_buf: String,
     json_buf: Vec<u8>,
+    live: Option<Arc<LiveRequest>>,
 }
 
 impl RequestTelemetry {
@@ -499,6 +500,9 @@ impl RequestTelemetry {
             }
             if let Some(n) = usage.get("completion_tokens").and_then(Value::as_u64) {
                 self.output_tokens = Some(n);
+                if let Some(live) = &self.live {
+                    live.set_usage(n);
+                }
             }
         }
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
@@ -514,9 +518,12 @@ impl RequestTelemetry {
                 continue;
             };
             let mut emitted = false;
+            let mut emitted_chars = 0usize;
             for key in ["content", "reasoning_content", "reasoning"] {
                 if let Some(text) = delta.get(key).and_then(Value::as_str) {
-                    self.output_chars += text.chars().count();
+                    let chars = text.chars().count();
+                    self.output_chars += chars;
+                    emitted_chars += chars;
                     emitted |= !text.is_empty();
                 }
             }
@@ -525,6 +532,9 @@ impl RequestTelemetry {
                 self.first_token.get_or_insert(now);
                 self.last_token = Some(now);
                 self.chunks += 1;
+                if let Some(live) = &self.live {
+                    live.touch(emitted_chars);
+                }
             }
         }
     }
@@ -586,6 +596,7 @@ struct LogGuard {
     started: Instant,
     prompt_est: Option<u32>,
     telemetry: RequestTelemetry,
+    _live: Option<LiveHandle>,
     recent: Arc<Mutex<VecDeque<Value>>>,
 }
 
@@ -684,6 +695,125 @@ struct RateSample {
     prefill_tok_s: f64,
 }
 
+/// Proxy-side live record for an OpenAI-compatible backend. The engine only
+/// reports aggregate counters; this tracks the request while its SSE chunks
+/// pass through the balancer, so Live requests can show prompt/output/elapsed
+/// and an observed decode rate before the engine writes its final log line.
+struct LiveRequest {
+    id: u64,
+    model: Option<String>,
+    prompt_tokens: Option<u32>,
+    started: Instant,
+    first_token: Mutex<Option<Instant>>,
+    chunks: AtomicU64,
+    output_chars: AtomicU64,
+    output_tokens: AtomicU64,
+}
+
+impl LiveRequest {
+    fn touch(&self, chars: usize) {
+        if chars == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut first) = self.first_token.lock() {
+            first.get_or_insert(now);
+        }
+        self.chunks.fetch_add(1, Ordering::Relaxed);
+        self.output_chars.fetch_add(chars as u64, Ordering::Relaxed);
+    }
+
+    fn set_usage(&self, tokens: u64) {
+        self.output_tokens.fetch_max(tokens, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> Value {
+        let first = self.first_token.lock().ok().and_then(|v| *v);
+        let chunks = self.chunks.load(Ordering::Relaxed);
+        let usage = self.output_tokens.load(Ordering::Relaxed);
+        let chars = self.output_chars.load(Ordering::Relaxed);
+        let generated = usage.max(chunks).max(chars / 4);
+        let elapsed_s = self.started.elapsed().as_secs_f64();
+        // Proxy-observed chunks arrive in bursts (and elapsed includes prefill),
+        // so a first/last delta can show 400+ tok/s. Use the end-to-end proxy
+        // rate for the live row; the exact decode rate is in the completed
+        // request/sidecar record.
+        let tok_s = (generated > 0 && elapsed_s > 0.0).then_some(generated as f64 / elapsed_s);
+        json!({
+            "request_id": format!("proxy-{}", self.id),
+            "state": if first.is_some() { "decoding" } else { "reading" },
+            "model": self.model,
+            "prompt_tokens": self.prompt_tokens,
+            "generated": generated,
+            "tok_s": tok_s,
+            "elapsed_s": elapsed_s,
+            "approx": true,
+        })
+    }
+}
+
+#[derive(Default)]
+struct LiveStore {
+    seq: AtomicU64,
+    by_backend: Mutex<HashMap<String, Vec<Arc<LiveRequest>>>>,
+}
+
+impl LiveStore {
+    fn register(
+        self: &Arc<Self>,
+        backend: String,
+        model: Option<String>,
+        prompt_tokens: Option<u32>,
+        started: Instant,
+    ) -> LiveHandle {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let request = Arc::new(LiveRequest {
+            id,
+            model,
+            prompt_tokens,
+            started,
+            first_token: Mutex::new(None),
+            chunks: AtomicU64::new(0),
+            output_chars: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+        });
+        if let Ok(mut map) = self.by_backend.lock() {
+            map.entry(backend).or_default().push(Arc::clone(&request));
+        }
+        LiveHandle {
+            store: Arc::clone(self),
+            id,
+            request,
+        }
+    }
+
+    fn snapshot(&self, backend: &str) -> Vec<Value> {
+        let Ok(map) = self.by_backend.lock() else {
+            return Vec::new();
+        };
+        map.get(backend)
+            .map(|rows| rows.iter().map(|row| row.snapshot()).collect())
+            .unwrap_or_default()
+    }
+}
+
+struct LiveHandle {
+    store: Arc<LiveStore>,
+    id: u64,
+    request: Arc<LiveRequest>,
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.store.by_backend.lock() {
+            for rows in map.values_mut() {
+                rows.retain(|row| row.id != self.id);
+            }
+            map.retain(|_, rows| !rows.is_empty());
+        }
+    }
+}
+
 struct Balancer {
     cfg: Config,
     backends: Vec<Backend>,
@@ -708,6 +838,8 @@ struct Balancer {
     vllm_rate: RwLock<HashMap<String, RateSample>>,
     /// The proxy's own finished requests, newest first (dashboard log).
     recent: Arc<Mutex<VecDeque<Value>>>,
+    /// Live requests currently being relayed, per backend.
+    live_store: Arc<LiveStore>,
     client: reqwest::Client,
     started: Instant,
     /// Where the admin saves config changes (empty in unit tests).
@@ -762,6 +894,7 @@ impl Balancer {
             slot_freed: Arc::new(Notify::new()),
             vllm_rate: RwLock::new(HashMap::new()),
             recent: Arc::new(Mutex::new(VecDeque::new())),
+            live_store: Arc::new(LiveStore::default()),
             client,
             started: Instant::now(),
             config_path,
@@ -1373,6 +1506,33 @@ impl Balancer {
                 }
             }
         }
+        // Strata exposes vLLM-compatible Prometheus series when asked for
+        // text/plain (or ?format=prometheus). The JSON /metrics has no KV
+        // occupancy, but vllm:kv_cache_usage_perc is the running request's
+        // share of context, so scrape it and store it on the same 0..1 scale
+        // the dashboard uses for vLLM.
+        if let Ok((code, _, body)) = self
+            .fetch_bytes(backend, "/metrics?format=prometheus", 3.0)
+            .await
+        {
+            if (200..300).contains(&code) {
+                if let Ok(text) = String::from_utf8(body.to_vec()) {
+                    if let (Some(kv), Some(detail)) =
+                        (prom_sum(&text, "vllm:kv_cache_usage_perc"), detail.as_mut())
+                    {
+                        if let Some(map) = detail.as_object_mut() {
+                            if !map.contains_key("vllm") {
+                                map.insert("vllm".to_string(), json!({}));
+                            }
+                            if let Some(vllm) = map.get_mut("vllm").and_then(Value::as_object_mut) {
+                                vllm.insert("kv_cache_usage".to_string(), json!(kv));
+                                vllm.insert("metrics_available".to_string(), json!(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let active = in_flight.max(running);
         if let Some(detail) = detail.as_mut() {
             if let Some(url) = backend.hw_url.as_deref() {
@@ -1505,7 +1665,9 @@ impl Balancer {
             .or_else(|| {
                 let used = prom_sum(&text, "infernix_device_kv_used_pages")?;
                 let capacity = prom_sum(&text, "infernix_device_kv_capacity_pages")?;
-                (capacity > 0.0).then(|| used / capacity * 100.0)
+                // Keep the same 0..1 scale as vLLM/TensorFold. Multiplying by
+                // 100 here made 0.96% look like 96% and tripped KV_FULL_USAGE.
+                (capacity > 0.0).then(|| used / capacity)
             })
             .or_else(|| prom_max(&text, "tensorfold:kv_cache_usage_ratio"))
             .unwrap_or(0.0);
@@ -1532,10 +1694,13 @@ impl Balancer {
         // engine-throughput number; the request log uses usage/output timing
         // for the exact per-request decode rate.
         let is_tensorfold = metrics_available && text.contains("tensorfold:");
+        let is_infernix = metrics_available && text.contains("infernix_");
         let engine_label = if is_tensorfold {
             prom_label_value(&text, "tensorfold:server_info", "version")
                 .map(|v| format!("TensorFold {v}"))
                 .unwrap_or_else(|| "tensorfold".to_string())
+        } else if is_infernix {
+            "Infernix".to_string()
         } else {
             backend.kind.clone()
         };
@@ -1664,6 +1829,7 @@ impl Balancer {
                 }
             }
         }
+        let live_requests = self.live_store.snapshot(&backend.name);
         let mut detail = json!({
             "live": {
                 "state": if running_u > 0 { if slot_state == "reading" { "reading" } else { "generating" } } else { "idle" },
@@ -1675,7 +1841,7 @@ impl Balancer {
                 "tok_s": tok_s,
                 "prefill_tok_s_mean": prefill_tok_s,
                 "slots": slot_objs,
-                "requests": []
+                "requests": live_requests
             },
             "totals": { "requests": done, "output_tokens": gen_now },
             "vllm_model_ids": ids.clone(),
@@ -2177,6 +2343,7 @@ async fn node_proxy(
             Instant::now(),
             None,
             Arc::clone(&balancer.recent),
+            None,
             None,
             None,
         ),
@@ -4338,6 +4505,7 @@ async fn forward_reserved(
                 started,
                 Some(guard),
                 Arc::clone(&balancer.recent),
+                Some(Arc::clone(&balancer.live_store)),
                 model,
                 Some(est_prompt_tokens(body)),
             );
@@ -4371,6 +4539,7 @@ async fn forward(
         started,
         None,
         Arc::clone(&balancer.recent),
+        None,
         None,
         None,
     );
@@ -4476,6 +4645,7 @@ fn relay(
     started: Instant,
     guard: Option<InflightGuard>,
     recent: Arc<Mutex<VecDeque<Value>>>,
+    live_store: Option<Arc<LiveStore>>,
     model: Option<&str>,
     prompt_est: Option<u32>,
 ) -> Response {
@@ -4497,6 +4667,18 @@ fn relay(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let live = live_store.map(|store| {
+        store.register(
+            name.to_string(),
+            model.map(str::to_string),
+            prompt_est,
+            started,
+        )
+    });
+    let live_request = live.as_ref().map(|handle| Arc::clone(&handle.request));
+    let mut telemetry = RequestTelemetry::new(&content_type);
+    telemetry.live = live_request;
+
     let body = Body::from_stream(GuardedStream {
         inner: response.stream,
         _inflight: guard,
@@ -4507,7 +4689,8 @@ fn relay(
             model: model.map(str::to_string),
             started,
             prompt_est,
-            telemetry: RequestTelemetry::new(&content_type),
+            telemetry,
+            _live: live,
             recent,
         },
     });
@@ -5443,6 +5626,25 @@ mod tests {
     fn open_dashboard_needs_no_token() {
         let balancer = test_balancer();
         assert!(dashboard_allowed(&balancer, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn live_request_tracks_proxy_output_and_removes_itself() {
+        let store = Arc::new(LiveStore::default());
+        let handle = store.register(
+            "mera".to_string(),
+            Some("m".to_string()),
+            Some(42),
+            Instant::now(),
+        );
+        handle.request.touch(8);
+        let rows = store.snapshot("mera");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prompt_tokens"], 42);
+        assert_eq!(rows[0]["generated"], 2);
+        assert_eq!(rows[0]["model"], "m");
+        drop(handle);
+        assert!(store.snapshot("mera").is_empty());
     }
 
     #[test]

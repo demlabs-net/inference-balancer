@@ -1,0 +1,24 @@
+[
+ {
+  "tag": "balancer-zeus-69k",
+  "tokens": 40000,
+  "clients": 1,
+  "prompt_tokens": 70059,
+  "decode_med": 86.4,
+  "ttft_med": 10.79,
+  "aggregate_med": 1.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     86.4
+    ],
+    "ttft": [
+     10.79
+    ],
+    "aggregate": 1.5,
+    "prompt_tokens": 70059
+   }
+  ]
+ }
+]

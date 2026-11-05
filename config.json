@@ -24,7 +24,8 @@
       "kind": "vllm",
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
-      "enabled": false
+      "enabled": true,
+      "priority": 100
     },
     {
       "name": "spark",

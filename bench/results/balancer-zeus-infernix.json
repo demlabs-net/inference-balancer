@@ -1,0 +1,94 @@
+[
+ {
+  "tag": "balancer-zeus-infernix",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4878,
+  "decode_med": 155.9,
+  "ttft_med": 1.67,
+  "aggregate_med": 51.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     155.9
+    ],
+    "ttft": [
+     1.67
+    ],
+    "aggregate": 51.4,
+    "prompt_tokens": 4878
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-infernix",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4801,
+  "decode_med": 21.8,
+  "ttft_med": 7.8,
+  "aggregate_med": 17.7,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     14.3,
+     29.3
+    ],
+    "ttft": [
+     5.52,
+     10.09
+    ],
+    "aggregate": 17.7,
+    "prompt_tokens": 4801
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-infernix",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19377,
+  "decode_med": 52.9,
+  "ttft_med": 12.5,
+  "aggregate_med": 8.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     52.9
+    ],
+    "ttft": [
+     12.5
+    ],
+    "aggregate": 8.6,
+    "prompt_tokens": 19377
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-infernix",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19277,
+  "decode_med": 33.9,
+  "ttft_med": 18.66,
+  "aggregate_med": 9.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     58.7,
+     9.0
+    ],
+    "ttft": [
+     24.68,
+     12.65
+    ],
+    "aggregate": 9.5,
+    "prompt_tokens": 19277
+   }
+  ]
+ }
+]

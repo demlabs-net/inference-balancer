@@ -1,0 +1,94 @@
+[
+ {
+  "tag": "balancer-zeus-after-kvfix",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4822,
+  "decode_med": 194.0,
+  "ttft_med": 1.8,
+  "aggregate_med": 52.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     194.0
+    ],
+    "ttft": [
+     1.8
+    ],
+    "aggregate": 52.2,
+    "prompt_tokens": 4822
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-after-kvfix",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4760,
+  "decode_med": 104.7,
+  "ttft_med": 2.43,
+  "aggregate_med": 62.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     50.9,
+     158.4
+    ],
+    "ttft": [
+     1.56,
+     3.3
+    ],
+    "aggregate": 62.4,
+    "prompt_tokens": 4760
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-after-kvfix",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19151,
+  "decode_med": 49.5,
+  "ttft_med": 12.7,
+  "aggregate_med": 8.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     49.5
+    ],
+    "ttft": [
+     12.7
+    ],
+    "aggregate": 8.4,
+    "prompt_tokens": 19151
+   }
+  ]
+ },
+ {
+  "tag": "balancer-zeus-after-kvfix",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19359,
+  "decode_med": 79.7,
+  "ttft_med": 5.08,
+  "aggregate_med": 33.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     128.8,
+     30.6
+    ],
+    "ttft": [
+     6.65,
+     3.51
+    ],
+    "aggregate": 33.4,
+    "prompt_tokens": 19359
+   }
+  ]
+ }
+]

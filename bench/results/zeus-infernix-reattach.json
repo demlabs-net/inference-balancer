@@ -1,0 +1,94 @@
+[
+ {
+  "tag": "zeus-infernix-reattach",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4796,
+  "decode_med": 163.7,
+  "ttft_med": 1.54,
+  "aggregate_med": 55.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     163.7
+    ],
+    "ttft": [
+     1.54
+    ],
+    "aggregate": 55.2,
+    "prompt_tokens": 4796
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-reattach",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4773,
+  "decode_med": 88.5,
+  "ttft_med": 1.84,
+  "aggregate_med": 69.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     46.5,
+     130.6
+    ],
+    "ttft": [
+     0.96,
+     2.73
+    ],
+    "aggregate": 69.0,
+    "prompt_tokens": 4773
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-reattach",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19360,
+  "decode_med": 159.8,
+  "ttft_med": 2.7,
+  "aggregate_med": 36.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     159.8
+    ],
+    "ttft": [
+     2.7
+    ],
+    "aggregate": 36.6,
+    "prompt_tokens": 19360
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-reattach",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19334,
+  "decode_med": 75.2,
+  "ttft_med": 4.2,
+  "aggregate_med": 36.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     29.4,
+     121.0
+    ],
+    "ttft": [
+     2.61,
+     5.79
+    ],
+    "aggregate": 36.9,
+    "prompt_tokens": 19334
+   }
+  ]
+ }
+]

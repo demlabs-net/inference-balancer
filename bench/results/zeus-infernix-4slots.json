@@ -1,0 +1,202 @@
+[
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 2700,
+  "clients": 1,
+  "prompt_tokens": 4827,
+  "decode_med": 132.8,
+  "ttft_med": 1.04,
+  "aggregate_med": 64.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     132.8
+    ],
+    "ttft": [
+     1.04
+    ],
+    "aggregate": 64.1,
+    "prompt_tokens": 4827
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 2700,
+  "clients": 2,
+  "prompt_tokens": 4780,
+  "decode_med": 91.5,
+  "ttft_med": 1.92,
+  "aggregate_med": 73.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     120.0,
+     62.9
+    ],
+    "ttft": [
+     2.45,
+     1.39
+    ],
+    "aggregate": 73.0,
+    "prompt_tokens": 4780
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 2700,
+  "clients": 3,
+  "prompt_tokens": 4894,
+  "decode_med": 54.1,
+  "ttft_med": 2.49,
+  "aggregate_med": 79.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     91.8,
+     54.1,
+     37.2
+    ],
+    "ttft": [
+     3.48,
+     2.49,
+     1.36
+    ],
+    "aggregate": 79.0,
+    "prompt_tokens": 4894
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 2700,
+  "clients": 4,
+  "prompt_tokens": 4835,
+  "decode_med": 38.9,
+  "ttft_med": 3.13,
+  "aggregate_med": 78.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     31.8,
+     24.7,
+     45.9,
+     87.0
+    ],
+    "ttft": [
+     2.49,
+     1.29,
+     3.77,
+     5.08
+    ],
+    "aggregate": 78.2,
+    "prompt_tokens": 4835
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19412,
+  "decode_med": 204.1,
+  "ttft_med": 2.68,
+  "aggregate_med": 38.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     204.1
+    ],
+    "ttft": [
+     2.68
+    ],
+    "aggregate": 38.8,
+    "prompt_tokens": 19412
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19446,
+  "decode_med": 72.0,
+  "ttft_med": 4.2,
+  "aggregate_med": 36.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     114.2,
+     29.8
+    ],
+    "ttft": [
+     5.81,
+     2.59
+    ],
+    "aggregate": 36.9,
+    "prompt_tokens": 19446
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 11000,
+  "clients": 3,
+  "prompt_tokens": 19416,
+  "decode_med": 29.2,
+  "ttft_med": 5.35,
+  "aggregate_med": 39.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     83.9,
+     18.2,
+     29.2
+    ],
+    "ttft": [
+     8.26,
+     2.68,
+     5.35
+    ],
+    "aggregate": 39.2,
+    "prompt_tokens": 19416
+   }
+  ]
+ },
+ {
+  "tag": "zeus-infernix-4slots",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19159,
+  "decode_med": 19.1,
+  "ttft_med": 8.26,
+  "aggregate_med": 34.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     10.5,
+     45.1,
+     19.0,
+     19.3
+    ],
+    "ttft": [
+     2.59,
+     12.13,
+     8.19,
+     8.33
+    ],
+    "aggregate": 34.2,
+    "prompt_tokens": 19159
+   }
+  ]
+ }
+]

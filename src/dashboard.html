@@ -181,7 +181,7 @@
     <h2>Models — Summed TPS across engines</h2>
     <table class="modeltable">
       <thead><tr><th>model</th><th>engines</th><th title="sum of engine TPS for this model; engines are never summed across different models">Summed TPS</th><th>prefill</th><th>slots</th>
-        <th title="engine-side queue; +over is actual over-capacity, ·solo is Strata's solo path (within capacity)">engine queue / solo</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM request logs show &#8212; and the model-level prefix hit is above">hit</th><th title="KV-cache occupancy; Strata does not expose a pool ratio">KV pool</th><th title="completed requests; includes history from disabled nodes in this model group">done</th><th>Summed TPS history</th></tr></thead>
+        <th title="engine-side queue; +over is actual over-capacity, ·solo is Strata's solo path (within capacity)">engine queue / solo</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM request logs show &#8212; and the model-level prefix hit is above">hit</th><th title="KV-cache usage; Strata reports the running request's share of context">KV usage</th><th title="completed requests; includes history from disabled nodes in this model group">done</th><th>Summed TPS history</th></tr></thead>
       <tbody id="modelRows"></tbody>
     </table>
     <div style="color:var(--muted);font-size:8px;letter-spacing:.02em;padding:2px 4px">— means the engine does not expose that metric; hover the cell for context.</div>
@@ -221,7 +221,7 @@
         <thead><tr><th>model</th><th>engine</th><th>where</th><th>state</th><th>prompt</th><th>gen</th><th>tok/s</th><th>elapsed</th></tr></thead>
         <tbody id="livereqs"></tbody>
       </table></div>
-      <div id="liveNote" class="notice" style="display:none">TensorFold exposes only aggregate per-engine counters; live prompt/output are unavailable. Exact completed request values are in Requests.</div>
+      <div id="liveNote" class="notice" style="display:none">Live rows for OpenAI engines are proxy-observed: prompt/output are estimated from the stream, so exact completed values appear in Requests.</div>
     </div>
 
     <div class="panel logpanel">
@@ -671,10 +671,10 @@ function updateModelRows(models, record) {
       : active ? "no decode tokens in the latest poll (prefill or starting); exact per-request rate is in Requests"
       : "idle in the latest poll; no decode rate to show";
     const kvTitle = typeof m.kv === "number"
-      ? "KV cache occupancy (maximum across engines)"
+      ? "KV-cache usage (maximum across engines)"
       : (m.kind === "strata" || m.kind === "inference")
-        ? "Strata reports KV dtype and held tokens, not a KV pool percentage"
-        : "engine did not report KV pool occupancy";
+        ? "Strata reports the running request's share of context as vllm:kv_cache_usage_perc"
+        : "engine did not report KV cache usage";
     const hitTitle = hit
       ? (hit.kind === "prefix" ? "prefix-cache hit ratio reported by the engine" : "expert-cache hit ratio reported for recent requests")
       : "no cache-hit samples reported by this model";
@@ -753,7 +753,9 @@ function updateLive(entries, engineModel) {
       const waiting = r.waiting === true || r.slot_waiting === true;
       const where = fromLive ? (kind === "vllm" ? "aggregate" : (liveSlots.length ? "slot 0" : "solo"))
         : r.waiting === true ? "admission" : r.slot_waiting === true ? "slot wait"
-        : slot != null ? "slot " + slot : (r.state === "generating" ? "solo" : "outside");
+        : slot != null ? "slot " + slot
+        : (r.state === "generating" || r.state === "decoding")
+          ? (kind === "vllm" ? "engine" : "solo") : "outside";
       rows.push({ name, model, r, where, stale: !up, waiting });
       if (r.waiting === true) { admRows++; admission++; qItems.push({ name, model, r });
         return; }
@@ -761,20 +763,23 @@ function updateLive(entries, engineModel) {
     });
     // Strata batch 2 exposes live.slots but not live.requests. Show every
     // active slot with its own prompt/generated/tok_s instead of inventing a
-    // single aggregate request.
-    for (let i = 0; i < liveSlots.length; i++) {
-      const s = liveSlots[i];
-      if (!s || s.state === "idle") continue;
-      const slotNo = typeof s.slot === "number" ? s.slot : i;
-      if (matchedSlots.has(slotNo)) continue;
-      rows.push({
-        name, model, where: "slot " + slotNo + (s.approximate ? " · avg" : ""), stale: !up, waiting: false,
-        r: {
-          state: s.state, phase: s.phase, prompt_tokens: s.prompt_tokens,
-          generated: s.generated, tok_s: s.tok_s, elapsed_s: s.elapsed_s,
-          approx: s.approximate === true,
+    // single aggregate request. For an OpenAI backend the proxy tracker
+    // already provides exact live rows; synthetic slot rows would duplicate.
+    if (!(kind === "vllm" && (reqs || []).length > 0)) {
+      for (let i = 0; i < liveSlots.length; i++) {
+        const s = liveSlots[i];
+        if (!s || s.state === "idle") continue;
+        const slotNo = typeof s.slot === "number" ? s.slot : i;
+        if (matchedSlots.has(slotNo)) continue;
+        rows.push({
+          name, model, where: "slot " + slotNo + (s.approximate ? " · avg" : ""), stale: !up, waiting: false,
+          r: {
+            state: s.state, phase: s.phase, prompt_tokens: s.prompt_tokens,
+            generated: s.generated, tok_s: s.tok_s, elapsed_s: s.elapsed_s,
+            approx: s.approximate === true,
         },
-      });
+        });
+      }
     }
     const aggWait = (typeof live.waiting === "number" ? live.waiting : 0) - admRows;
     for (let i = 0; i < Math.max(0, aggWait); i++) {
@@ -823,8 +828,8 @@ function updateLive(entries, engineModel) {
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
       <td>${esc(where)}${stale ? " · stale" : ""}${synthetic ? " · agg" : ""}</td>
       <td class="${stale ? "live-stale" : waiting ? "live-wait" : r.state === "generating" || r.state === "decoding" ? "live-ok" : r.state === "reading" ? "live-read" : "live-wait"}">${esc(waiting ? "waiting" : r.state)}</td>
-      <td title="${r.prompt_tokens == null ? "per-slot prompt unavailable; exact completed value is in Requests" : "prompt tokens for this live slot"}">${esc(r.prompt_tokens ?? "—")}</td>
-      <td title="${r.generated == null ? "per-slot output count unavailable; exact completed value is in Requests" : "generated tokens for this live slot"}">${esc(r.generated ?? "—")}</td>
+      <td title="${r.prompt_tokens == null ? "per-slot prompt unavailable; exact completed value is in Requests" : "prompt tokens observed by the proxy"}">${esc(r.prompt_tokens == null ? "—" : (r.approx ? "~" : "") + r.prompt_tokens)}</td>
+      <td title="${r.generated == null ? "per-slot output count unavailable; exact completed value is in Requests" : "generated tokens observed by the proxy"}">${esc(r.generated == null ? "—" : (r.approx ? "~" : "") + r.generated)}</td>
       <td title="${r.approx ? "engine exposes only an aggregate TPS; this is that rate split across active slots" : "per-request decode rate"}">${esc(r.tok_s == null ? "—" : (r.approx ? "~" : "") + fmt(r.tok_s, 1))}</td>
       <td title="${r.elapsed_s == null ? "per-slot elapsed unavailable; exact duration is in Requests after completion" : "request elapsed time"}">${esc(r.elapsed_s == null ? "—" : fmt(r.elapsed_s, 1) + "s")}</td>
     </tr>`).join("")
