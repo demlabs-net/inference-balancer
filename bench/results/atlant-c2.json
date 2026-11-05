@@ -1,0 +1,50 @@
+[
+ {
+  "tag": "atlant-c2",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19315,
+  "decode_med": 28.5,
+  "ttft_med": 18.21,
+  "aggregate_med": 9.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     48.2,
+     8.7
+    ],
+    "ttft": [
+     24.21,
+     12.22
+    ],
+    "aggregate": 9.5,
+    "prompt_tokens": 19315
+   }
+  ]
+ },
+ {
+  "tag": "atlant-c2",
+  "tokens": 22000,
+  "clients": 2,
+  "prompt_tokens": 38530,
+  "decode_med": 32.5,
+  "ttft_med": 33.66,
+  "aggregate_med": 5.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     5.2,
+     59.9
+    ],
+    "ttft": [
+     22.55,
+     44.78
+    ],
+    "aggregate": 5.5,
+    "prompt_tokens": 38530
+   }
+  ]
+ }
+]
