@@ -1,0 +1,94 @@
+[
+ {
+  "tag": "atlant-dflash2-prefill32k",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19340,
+  "decode_med": 80.1,
+  "ttft_med": 8.23,
+  "aggregate_med": 13.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     80.1
+    ],
+    "ttft": [
+     8.23
+    ],
+    "aggregate": 13.0,
+    "prompt_tokens": 19340
+   }
+  ]
+ },
+ {
+  "tag": "atlant-dflash2-prefill32k",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19184,
+  "decode_med": 38.0,
+  "ttft_med": 11.98,
+  "aggregate_med": 14.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     13.1,
+     62.9
+    ],
+    "ttft": [
+     8.13,
+     15.83
+    ],
+    "aggregate": 14.3,
+    "prompt_tokens": 19184
+   }
+  ]
+ },
+ {
+  "tag": "atlant-dflash2-prefill32k",
+  "tokens": 22000,
+  "clients": 1,
+  "prompt_tokens": 38819,
+  "decode_med": 115.0,
+  "ttft_med": 12.54,
+  "aggregate_med": 9.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     115.0
+    ],
+    "ttft": [
+     12.54
+    ],
+    "aggregate": 9.4,
+    "prompt_tokens": 38819
+   }
+  ]
+ },
+ {
+  "tag": "atlant-dflash2-prefill32k",
+  "tokens": 22000,
+  "clients": 2,
+  "prompt_tokens": 38414,
+  "decode_med": 34.8,
+  "ttft_med": 18.98,
+  "aggregate_med": 9.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     60.6,
+     9.0
+    ],
+    "ttft": [
+     25.02,
+     12.94
+    ],
+    "aggregate": 9.4,
+    "prompt_tokens": 38414
+   }
+  ]
+ }
+]

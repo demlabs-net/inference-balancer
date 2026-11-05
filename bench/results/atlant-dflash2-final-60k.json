@@ -1,0 +1,48 @@
+[
+ {
+  "tag": "atlant-dflash2-final-60k",
+  "tokens": 34000,
+  "clients": 1,
+  "prompt_tokens": 59648,
+  "decode_med": 72.0,
+  "ttft_med": 20.93,
+  "aggregate_med": 5.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     72.0
+    ],
+    "ttft": [
+     20.93
+    ],
+    "aggregate": 5.6,
+    "prompt_tokens": 59648
+   }
+  ]
+ },
+ {
+  "tag": "atlant-dflash2-final-60k",
+  "tokens": 34000,
+  "clients": 2,
+  "prompt_tokens": 59430,
+  "decode_med": 35.2,
+  "ttft_med": 24.96,
+  "aggregate_med": 7.3,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     7.1,
+     63.3
+    ],
+    "ttft": [
+     17.0,
+     32.93
+    ],
+    "aggregate": 7.3,
+    "prompt_tokens": 59430
+   }
+  ]
+ }
+]
