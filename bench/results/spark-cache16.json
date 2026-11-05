@@ -1,0 +1,106 @@
+[
+ {
+  "tag": "spark-cache16",
+  "tokens": 4800,
+  "clients": 2,
+  "prompt_tokens": 8480,
+  "decode_med": 19.4,
+  "ttft_med": 10.99,
+  "aggregate_med": 13.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     11.4,
+     27.5
+    ],
+    "ttft": [
+     7.2,
+     14.78
+    ],
+    "aggregate": 13.2,
+    "prompt_tokens": 8480
+   }
+  ]
+ },
+ {
+  "tag": "spark-cache16",
+  "tokens": 4800,
+  "clients": 4,
+  "prompt_tokens": 8404,
+  "decode_med": 8.6,
+  "ttft_med": 18.43,
+  "aggregate_med": 14.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     6.8,
+     4.8,
+     30.1,
+     10.4
+    ],
+    "ttft": [
+     14.6,
+     7.1,
+     29.98,
+     22.26
+    ],
+    "aggregate": 14.9,
+    "prompt_tokens": 8404
+   }
+  ]
+ },
+ {
+  "tag": "spark-cache16",
+  "tokens": 19000,
+  "clients": 2,
+  "prompt_tokens": 33404,
+  "decode_med": 15.8,
+  "ttft_med": 47.45,
+  "aggregate_med": 3.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     3.5,
+     28.2
+    ],
+    "ttft": [
+     31.25,
+     63.66
+    ],
+    "aggregate": 3.8,
+    "prompt_tokens": 33404
+   }
+  ]
+ },
+ {
+  "tag": "spark-cache16",
+  "tokens": 19000,
+  "clients": 4,
+  "prompt_tokens": 33477,
+  "decode_med": 3.5,
+  "ttft_med": 92.69,
+  "aggregate_med": 3.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     1.3,
+     2.3,
+     25.2,
+     4.8
+    ],
+    "ttft": [
+     31.4,
+     78.02,
+     129.56,
+     107.35
+    ],
+    "aggregate": 3.8,
+    "prompt_tokens": 33477
+   }
+  ]
+ }
+]

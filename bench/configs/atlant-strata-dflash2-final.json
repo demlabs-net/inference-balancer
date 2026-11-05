@@ -38,7 +38,7 @@
     "--kv-resident",
     "262144",
     "--resident-budget-gib",
-    "48",
+    "56",
     "--prompt-cache",
     "24",
     "--batch",

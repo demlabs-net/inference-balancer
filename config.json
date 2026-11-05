@@ -33,7 +33,7 @@
     {
       "name": "spark",
       "base_url": "http://10.0.33.2:8096",
-      "default_slots": 4,
+      "default_slots": 8,
       "kind": "vllm",
       "label": "qwen3.8-27b",
       "unified_memory": true,
