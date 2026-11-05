@@ -146,6 +146,17 @@
   .slot-chart{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin-bottom:10px}
   .slot-chart .k{font-size:8px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;margin-bottom:2px}
   .slot-chart canvas{width:100%;height:90px;display:block}
+  .chartp canvas{cursor:pointer}
+  #modelRows canvas{cursor:pointer}
+  .chart-modal .modal-card{width:min(1280px,96vw)}
+  .chart-big{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin-bottom:8px}
+  .chart-big canvas{width:100%;height:min(42vh,360px);display:block}
+  .chart-legend{display:flex;flex-wrap:wrap;gap:8px 14px;margin:0 0 8px;font-size:10px}
+  .chart-legend .swatch{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+  .chart-legend .nums{color:var(--muted)}
+  .chart-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:6px;margin-bottom:8px}
+  .chart-stats .m .v{font-size:12px}
+  .chart-history{max-height:190px;overflow:auto}
   .notice{color:var(--muted);font-size:11px;padding:10px 2px}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
   @keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
@@ -190,16 +201,16 @@
   <section class="engines" id="engines"></section>
 
   <section class="charts3">
-    <div class="panel chartp"><div class="k">Summed TPS by model</div><canvas id="chartTps"></canvas></div>
-    <div class="panel chartp" title="balancer = requests parked in the hard-gate queue; engine = engine-side waiting plus over-capacity"><div class="k">Queue depth</div><canvas id="chartQueue"></canvas></div>
-    <div class="panel chartp"><div class="k">Busy slots by model</div><canvas id="chartBusy"></canvas></div>
+    <div class="panel chartp"><div class="k">Summed TPS by model</div><canvas id="chartTps" data-chart="tps" title="click to expand history"></canvas></div>
+    <div class="panel chartp" title="balancer = requests parked in the hard-gate queue; engine = engine-side waiting plus over-capacity"><div class="k">Queue depth</div><canvas id="chartQueue" data-chart="queue" title="click to expand history"></canvas></div>
+    <div class="panel chartp"><div class="k">Busy slots by model</div><canvas id="chartBusy" data-chart="busy" title="click to expand history"></canvas></div>
   </section>
 
   <section class="charts4">
-    <div class="panel chartp"><div class="k">Temperature °C · per node</div><canvas id="chartTemp"></canvas></div>
-    <div class="panel chartp"><div class="k">CPU load % · per node</div><canvas id="chartCpu"></canvas></div>
-    <div class="panel chartp"><div class="k">GPU load % · per node</div><canvas id="chartGpu"></canvas></div>
-    <div class="panel chartp"><div class="k">Memory % · VRAM or unified</div><canvas id="chartMem"></canvas></div>
+    <div class="panel chartp"><div class="k">Temperature °C · per node</div><canvas id="chartTemp" data-chart="temp" title="click to expand history"></canvas></div>
+    <div class="panel chartp"><div class="k">CPU load % · per node</div><canvas id="chartCpu" data-chart="cpu" title="click to expand history"></canvas></div>
+    <div class="panel chartp"><div class="k">GPU load % · per node</div><canvas id="chartGpu" data-chart="gpu" title="click to expand history"></canvas></div>
+    <div class="panel chartp"><div class="k">Memory % · VRAM or unified</div><canvas id="chartMem" data-chart="mem" title="click to expand history"></canvas></div>
   </section>
 
   <section class="bottom">
@@ -262,6 +273,22 @@
   </div>
 </div>
 
+<div id="chartModal" class="modal chart-modal" aria-hidden="true">
+  <div class="modal-card" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div><div class="modal-title" id="chartTitle">chart</div><div class="modal-sub" id="chartSub"></div></div>
+      <button id="chartClose" class="ctl" style="margin-left:auto">close</button>
+    </div>
+    <div class="chart-stats" id="chartStats"></div>
+    <div class="chart-big"><div class="k" id="chartUnit">history</div><canvas id="chartBig"></canvas></div>
+    <div class="chart-legend" id="chartLegend"></div>
+    <div class="log chart-history"><table>
+      <thead><tr><th>age</th><th>series</th><th>value</th></tr></thead>
+      <tbody id="chartHistory"></tbody>
+    </table></div>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -299,6 +326,7 @@ let paused = false;
 let fetching = false;
 let lastData = null;
 let openSlot = null;
+let openChart = null;
 let serverStartedAt = null;
 
 const fmt = (n, d = 0) => (typeof n === "number" && isFinite(n) ? n.toFixed(d) : "—");
@@ -689,7 +717,7 @@ function updateModelRows(models, record) {
       <td title="${hitTitle}">${hit ? pct(hit.value) : "—"} <small>${esc(hitKind)}</small></td>
       <td title="${kvTitle}">${typeof m.kv === "number" ? pct(m.kv) : "—"}</td>
       <td title="completed requests; includes history from disabled nodes in this model group">${compact(m.served)}</td>
-      <td><canvas id="${key}"></canvas></td>
+      <td><canvas id="${key}" data-chart="model" data-model="${esc(m.label)}" title="click to expand history"></canvas></td>
     </tr>`);
   }
   $("#modelRows").innerHTML = rows.join("") ||
@@ -1060,6 +1088,155 @@ function drawMulti(canvas, series, legend) {
   }
 }
 
+function chartSeriesFor(kind, arg) {
+  const data = lastData || {};
+  if (kind === "model") {
+    return [{ label: arg, color: PALETTE[0], values: (modelHist[arg] || []).slice(-120) }];
+  }
+  if (kind === "queue") {
+    return [
+      { label: "balancer", color: "#ffc857", values: chartHist.queue.map((q) => q.balancer) },
+      { label: "engine", color: "#8b7bff", values: chartHist.queue.map((q) => q.engine) },
+    ];
+  }
+  const models = (data.models || []).map((m) => m.label);
+  if (kind === "tps" || kind === "busy") {
+    return models.map((label, i) => ({
+      label, color: PALETTE[i % PALETTE.length],
+      values: (chartHist[kind][label] || []).slice(-120),
+    }));
+  }
+  const key = kind === "temp" ? "temp" : kind === "cpu" ? "cpu" : kind === "gpu" ? "gpu" : "mem";
+  return Object.entries(data.engines || {})
+    .filter(([, e]) => e.metrics && e.metrics.hardware)
+    .map(([name]) => ({
+      name, color: nodeColor(name),
+      values: ((hwHist[name] || {})[key] || []).slice(-120),
+    }))
+    .filter((s) => s.values.length > 0)
+    .map((s) => ({ label: s.name, color: s.color, values: s.values }));
+}
+
+function chartMeta(kind, arg) {
+  if (kind === "model") return { title: `${arg} · TPS history`, unit: "tok/s", dec: 1 };
+  if (kind === "tps") return { title: "Summed TPS by model", unit: "tok/s", dec: 1 };
+  if (kind === "queue") return { title: "Queue depth", unit: "requests", dec: 0 };
+  if (kind === "busy") return { title: "Busy slots by model", unit: "slots", dec: 0 };
+  if (kind === "temp") return { title: "Temperature · per node", unit: "°C", dec: 0 };
+  if (kind === "cpu") return { title: "CPU load · per node", unit: "%", dec: 0 };
+  if (kind === "gpu") return { title: "GPU load · per node", unit: "%", dec: 0 };
+  return { title: "Memory · per node", unit: "%", dec: 0 };
+}
+
+function chartStats(values) {
+  const xs = values.filter((v) => typeof v === "number" && isFinite(v));
+  if (!xs.length) return { current: null, min: null, max: null, avg: null, n: 0 };
+  return {
+    current: xs[xs.length - 1],
+    min: Math.min(...xs), max: Math.max(...xs),
+    avg: xs.reduce((a, v) => a + v, 0) / xs.length,
+    n: xs.length,
+  };
+}
+
+function drawChartBig(canvas, series, unit, dec) {
+  if (!canvas || !canvas.clientWidth) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(canvas.clientWidth * dpr);
+  canvas.height = Math.floor(canvas.clientHeight * dpr);
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const padL = 46 * dpr, padR = 8 * dpr, padT = 8 * dpr, padB = 22 * dpr;
+  const plotW = Math.max(1, w - padL - padR), plotH = Math.max(1, h - padT - padB);
+  ctx.clearRect(0, 0, w, h);
+  const all = series.flatMap((s) => s.values).filter((v) => typeof v === "number" && isFinite(v));
+  if (!all.length) {
+    ctx.fillStyle = "rgba(125,142,168,.8)";
+    ctx.font = `${10 * dpr}px ui-monospace, monospace`;
+    ctx.fillText("collecting samples…", padL, padT + 14 * dpr);
+    return;
+  }
+  const max = unit === "%" ? 100 : Math.max(1, ...all) * 1.15;
+  ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const value = max * i / 4;
+    const y = padT + plotH * (1 - i / 4);
+    ctx.strokeStyle = "rgba(30,42,61,.75)";
+    ctx.lineWidth = dpr;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    ctx.fillStyle = "rgba(125,142,168,.9)";
+    ctx.fillText(fmt(value, dec), 4 * dpr, y);
+  }
+  const maxLen = Math.max(...series.map((s) => s.values.length), 1);
+  for (let i = 0; i < series.length; i++) {
+    const s = series[i];
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.7 * dpr;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    s.values.forEach((v, j) => {
+      const x = padL + plotW * (j / Math.max(1, maxLen - 1));
+      const y = padT + plotH * (1 - Math.min(1, (v || 0) / max));
+      j ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    if (s.values.length === 1) {
+      const x = padL, y = padT + plotH * (1 - Math.min(1, (s.values[0] || 0) / max));
+      ctx.fillStyle = s.color;
+      ctx.beginPath(); ctx.arc(x, y, 2.5 * dpr, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.stroke();
+    }
+  }
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "rgba(125,142,168,.9)";
+  ctx.fillText(`-${Math.max(0, maxLen - 1)}s`, padL, h - 5 * dpr);
+  const nowLabel = "now";
+  ctx.fillText(nowLabel, w - padR - ctx.measureText(nowLabel).width, h - 5 * dpr);
+  ctx.fillText(unit, padL + 2 * dpr, h - 5 * dpr);
+}
+
+function updateChartModal() {
+  if (!openChart || !lastData) return;
+  const meta = chartMeta(openChart.kind, openChart.arg);
+  const series = chartSeriesFor(openChart.kind, openChart.arg);
+  const stats = series.map((s) => ({ ...s, st: chartStats(s.values) }));
+  $("#chartTitle").textContent = meta.title;
+  $("#chartSub").textContent = `${meta.unit} · ${stats.length} series · ${Math.max(0, ...stats.map((s) => s.st.n))} history samples`;
+  $("#chartUnit").textContent = `${meta.unit} · auto scale`;
+  $("#chartStats").innerHTML = stats.map((s) => `
+    <div class="m"><div class="k">${esc(s.label)}</div>
+      <div class="v">${fmt(s.st.current, meta.dec)} <small>${esc(meta.unit)}</small></div>
+      <div class="k">min ${fmt(s.st.min, meta.dec)} · max ${fmt(s.st.max, meta.dec)} · avg ${fmt(s.st.avg, meta.dec)} · ${s.st.n} samples</div>
+    </div>`).join("") || `<div class="notice">no samples yet</div>`;
+  $("#chartLegend").innerHTML = stats.map((s) => `
+    <span><span class="swatch" style="background:${s.color}"></span>${esc(s.label)}
+      <span class="nums">min ${fmt(s.st.min, meta.dec)} · max ${fmt(s.st.max, meta.dec)} · avg ${fmt(s.st.avg, meta.dec)}</span></span>`).join("");
+  const rows = [];
+  for (const s of stats) {
+    const values = s.values.filter((v) => typeof v === "number" && isFinite(v));
+    const start = Math.max(0, values.length - 24);
+    for (let i = start; i < values.length; i++) {
+      rows.push(`<tr><td>-${values.length - 1 - i}s</td><td>${esc(s.label)}</td><td>${fmt(values[i], meta.dec)} ${esc(meta.unit)}</td></tr>`);
+    }
+  }
+  $("#chartHistory").innerHTML = rows.join("") || `<tr><td colspan="3" style="color:var(--muted)">no samples yet</td></tr>`;
+  drawChartBig($("#chartBig"), series, meta.unit, meta.dec);
+}
+
+function openChartModal(kind, arg) {
+  openChart = { kind, arg };
+  $("#chartModal").classList.add("open");
+  $("#chartModal").setAttribute("aria-hidden", "false");
+  requestAnimationFrame(updateChartModal);
+}
+
+function closeChartModal() {
+  openChart = null;
+  $("#chartModal").classList.remove("open");
+  $("#chartModal").setAttribute("aria-hidden", "true");
+}
+
 function renderData(data) {
   // The HTML/JS is embedded in the binary. When the balancer restarts with a
   // new build, reload the page so the open dashboard picks up the new code.
@@ -1150,6 +1327,7 @@ function renderData(data) {
   $("#updated").textContent = new Date((data.now || Date.now() / 1000) * 1000).toLocaleTimeString();
   $("#err").style.display = "none";
   if (openSlot) updateSlotModal(data);
+  if (openChart) updateChartModal();
 }
 
 async function refresh() {
@@ -1203,8 +1381,18 @@ $("#slotClose").addEventListener("click", closeSlotModal);
 $("#slotModal").addEventListener("click", (ev) => {
   if (ev.target.id === "slotModal") closeSlotModal();
 });
+document.addEventListener("click", (ev) => {
+  const canvas = ev.target.closest && ev.target.closest("canvas[data-chart]");
+  if (!canvas) return;
+  const kind = canvas.dataset.chart;
+  openChartModal(kind, kind === "model" ? canvas.dataset.model : null);
+});
+$("#chartClose").addEventListener("click", closeChartModal);
+$("#chartModal").addEventListener("click", (ev) => {
+  if (ev.target.id === "chartModal") closeChartModal();
+});
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") closeSlotModal();
+  if (ev.key === "Escape") { closeSlotModal(); closeChartModal(); }
 });
 
 refresh();

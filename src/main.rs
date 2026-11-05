@@ -1857,6 +1857,7 @@ impl Balancer {
         if let Some(reqs) = engine_requests {
             if let Some(map) = detail.as_object_mut() {
                 map.insert("requests".to_string(), Value::Array(reqs));
+                map.insert("request_hit_kind".to_string(), json!("prefix"));
             }
         }
         if let Some(hw) = hardware {
@@ -1954,7 +1955,7 @@ impl Balancer {
                 live_tps
             }
         }
-        fn backend_hit(s: &BackendState) -> Option<(f64, f64, &'static str)> {
+        fn backend_hit(s: &BackendState) -> Option<(f64, f64, String)> {
             if let Some(rs) = s.detail.get("requests").and_then(Value::as_array) {
                 let hs: Vec<f64> = rs
                     .iter()
@@ -1962,15 +1963,15 @@ impl Balancer {
                     .take(12)
                     .collect();
                 if !hs.is_empty() {
-                    let kind = if s.detail.get("vllm").is_some() {
-                        "prefix"
-                    } else {
-                        "expert"
-                    };
+                    let kind = s
+                        .detail
+                        .get("request_hit_kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("expert");
                     return Some((
                         hs.iter().sum::<f64>() / hs.len() as f64,
                         hs.len() as f64,
-                        kind,
+                        kind.to_string(),
                     ));
                 }
             }
@@ -1984,7 +1985,7 @@ impl Balancer {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 if q > 0.0 {
-                    return Some((h / q, 1.0, "prefix"));
+                    return Some((h / q, 1.0, "prefix".to_string()));
                 }
             }
             None
@@ -5254,6 +5255,7 @@ mod tests {
             a.detail = Arc::new(json!({
                 "live": {"tok_s": 100.0, "prefill_tok_s_mean": 1000.0},
                 "requests": [{"hit_rate": 0.9}, {"hit_rate": 0.8}],
+                "vllm": {"kv_cache_usage": 0.2},
                 "totals": {"requests": 10.0, "output_tokens": 1000.0}
             }));
             let b = states.get_mut("b").unwrap();
