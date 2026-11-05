@@ -1,0 +1,117 @@
+[
+ {
+  "tag": "mac-omlx-256k-19k",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19344,
+  "decode_med": 45.0,
+  "ttft_med": 40.3,
+  "aggregate_med": 3.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     41.7
+    ],
+    "ttft": [
+     40.01
+    ],
+    "aggregate": 3.0,
+    "prompt_tokens": 19344
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     48.2
+    ],
+    "ttft": [
+     40.59
+    ],
+    "aggregate": 3.0,
+    "prompt_tokens": 19413
+   }
+  ]
+ },
+ {
+  "tag": "mac-omlx-256k-19k",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19158,
+  "decode_med": 35.2,
+  "ttft_med": 63.95,
+  "aggregate_med": 2.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     52.5,
+     15.3
+    ],
+    "ttft": [
+     87.28,
+     40.03
+    ],
+    "aggregate": 2.9,
+    "prompt_tokens": 19158
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     56.2,
+     17.0
+    ],
+    "ttft": [
+     86.45,
+     42.05
+    ],
+    "aggregate": 2.9,
+    "prompt_tokens": 19407
+   }
+  ]
+ },
+ {
+  "tag": "mac-omlx-256k-19k",
+  "tokens": 11000,
+  "clients": 4,
+  "prompt_tokens": 19302,
+  "decode_med": 14.2,
+  "ttft_med": 179.64,
+  "aggregate_med": 2.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     20.2,
+     55.2,
+     11.8,
+     17.8
+    ],
+    "ttft": [
+     40.6,
+     189.82,
+     165.97,
+     180.87
+    ],
+    "aggregate": 2.7,
+    "prompt_tokens": 19302
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     8.4,
+     10.3,
+     17.9,
+     4.0
+    ],
+    "ttft": [
+     182.97,
+     188.74,
+     40.36,
+     198.06
+    ],
+    "aggregate": 2.0,
+    "prompt_tokens": 19368
+   }
+  ]
+ }
+]

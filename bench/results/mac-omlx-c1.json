@@ -1,0 +1,35 @@
+[
+ {
+  "tag": "mac-omlx-c1",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19220,
+  "decode_med": 57.9,
+  "ttft_med": 44.57,
+  "aggregate_med": 2.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     55.2
+    ],
+    "ttft": [
+     52.6
+    ],
+    "aggregate": 2.3,
+    "prompt_tokens": 19220
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     60.5
+    ],
+    "ttft": [
+     36.54
+    ],
+    "aggregate": 3.3,
+    "prompt_tokens": 19382
+   }
+  ]
+ }
+]

@@ -40,6 +40,17 @@
       "hw_url": "http://10.0.33.2:8097/hw",
       "requests_url": "http://10.0.33.2:8097/requests",
       "telemetry_token": "${SPARK_TELEMETRY_TOKEN}"
+    },
+    {
+      "name": "mac",
+      "base_url": "http://10.0.33.4:8001",
+      "default_slots": 2,
+      "kind": "mlx-vlm",
+      "label": "qwen3.8-flash-next",
+      "api_key": "${MAC_OMLX_API_KEY}",
+      "max_context": 262144,
+      "unified_memory": true,
+      "priority": 10
     }
   ]
 }
