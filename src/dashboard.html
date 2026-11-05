@@ -754,8 +754,8 @@ function updateLive(entries, engineModel) {
       const where = fromLive ? (kind === "vllm" ? "aggregate" : (liveSlots.length ? "slot 0" : "solo"))
         : r.waiting === true ? "admission" : r.slot_waiting === true ? "slot wait"
         : slot != null ? "slot " + slot
-        : (r.state === "generating" || r.state === "decoding")
-          ? (kind === "vllm" ? "engine" : "solo") : "outside";
+        : kind === "vllm" ? "engine"
+        : (r.state === "generating" || r.state === "decoding") ? "solo" : "outside";
       rows.push({ name, model, r, where, stale: !up, waiting });
       if (r.waiting === true) { admRows++; admission++; qItems.push({ name, model, r });
         return; }
