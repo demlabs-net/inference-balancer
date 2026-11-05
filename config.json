@@ -25,7 +25,9 @@
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
       "enabled": true,
-      "priority": 100
+      "priority": 100,
+      "requests_url": "http://10.0.33.2:8098/requests",
+      "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}"
     },
     {
       "name": "spark",

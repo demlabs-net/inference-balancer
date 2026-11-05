@@ -1,0 +1,16 @@
+[Unit]
+Description=Infernix per-request telemetry (docker log parser, port 8098)
+After=docker.service
+Requires=docker.service
+
+[Service]
+User=naeper
+SupplementaryGroups=docker
+EnvironmentFile=/etc/infernix-telemetry.env
+ExecStart=/usr/bin/python3 /home/naeper/infernix-telemetry.py --port 8098 --container infernix-zeus
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
