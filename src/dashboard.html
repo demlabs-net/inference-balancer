@@ -292,6 +292,9 @@
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
+// Node names may contain spaces ("Mira Mac Studio"); a CSS id selector
+// cannot match those, so per-card lookups go through getElementById.
+const byId = (id) => document.getElementById(id);
 const modelHist = {};
 const historyStorageKey = "inference-model-history-v1";
 try {
@@ -528,13 +531,13 @@ function updateCard(name, e, hb, nowSec) {
   const cooling = up && hb.usable === false;
   const kvFull = up && hb.kv_full === true;
   const drained = up && hb.draining === true;
-  const badge = $("#state-" + name);
+  const badge = byId("state-" + name);
   badge.textContent = !enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
   badge.className = "badge " + (!enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
-  $("#sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;
-  $("#err-" + name).textContent = up || !enabled ? "" : (e.error || hb.error || "backend unreachable");
+  byId("sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;
+  byId("err-" + name).textContent = up || !enabled ? "" : (e.error || hb.error || "backend unreachable");
 
   // Slots as compact chips: one line for 8 vLLM slots instead of eight cards.
   const reqs = Array.isArray(live.requests) ? live.requests.slice() : [];
@@ -569,7 +572,7 @@ function updateCard(name, e, hb, nowSec) {
     const shown = ss === "idle" ? "free" : (curTps != null ? (s.approximate ? "~" : "") + fmt(curTps, 1) : ss);
     chips.push(`<span class="slotchip ${ss}" data-engine="${esc(name)}" data-slot="${i}" title="slot ${i}: ${esc(ss)} — ${s.approximate ? "engine TPS split across active slots (engine has no per-slot rate)" : "per-request instantaneous tok/s"}; the card TPS is the engine aggregate">S${i} ${shown}</span>`);
   }
-  $("#chips-" + name).innerHTML = enabled
+  byId("chips-" + name).innerHTML = enabled
     ? (chips.join("")
         + (over > 0
           ? `<span class="slotchip reading" title="engine runs more requests than its configured slots">+${over} outside</span>`
@@ -583,21 +586,22 @@ function updateCard(name, e, hb, nowSec) {
 
   const hitLabel = kind === "vllm" ? "prefix" : "expert";
   const extraLabel = kind === "vllm" ? "MTP" : "PCIe";
-  $("#ml-" + name).innerHTML = !enabled
+  byId("ml-" + name).innerHTML = !enabled
     ? '<span style="color:var(--muted)">disabled · admin can enable this node</span>'
     : `TPS <b>${tpsLabel}</b> · prefill <b>${fmt(prefill, 0)}</b> · slots <b>${busy}/${capacity}</b>` +
       ` · q <b>${waiting}+${over}</b>${solo > 0 ? ` · solo <b>${solo}</b>` : ""}` +
       ` · hit <b>${pct(hit)}</b> ${hitLabel}` +
       ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
-      (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "");
-  $("#ml-" + name).title = enabled
-    ? "TPS is the latest engine aggregate (about one poll interval; TensorFold includes speculative draft work). Exact per-request output TPS is in the Requests log. Slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node."
+      (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "") +
+      ((hb.context_slots || []).map(r => ` · ≥${compact(r.min_tokens)}tok <b>${r.busy}/${r.slots}</b>`).join(""));
+  byId("ml-" + name).title = enabled
+    ? "TPS is the latest engine aggregate (about one poll interval; TensorFold includes speculative draft work). Exact per-request output TPS is in the Requests log. Slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node. ≥Ntok k/n: requests with an estimated context of N tokens or more share only n of this node's slots (a context_slots rule)."
     : "";
 
   const hm = hwMetrics(e);
   const showHw = up && enabled && hm.present;
   const gauges = cards[name];
-  const gaugeBox = $("#gauges-" + name);
+  const gaugeBox = byId("gauges-" + name);
   if (gaugeBox) gaugeBox.style.display = showHw ? "" : "none";
   const showGauge = (key, available) => {
     const g = gauges.querySelector(`[data-g="${key}"]`);
@@ -643,7 +647,7 @@ function updateCard(name, e, hb, nowSec) {
   }
   const hwShort = String(hm.gpuName || "GPU").replace(/^NVIDIA\s+(GeForce\s+)?/i, "");
   const gpuTemps = hm.gpus.map((g) => g.temp).filter((v) => typeof v === "number");
-  const hwLine = $("#hw-" + name);
+  const hwLine = byId("hw-" + name);
   hwLine.title = showHw
     ? "hardware telemetry reported by the engine; it can lag between requests"
     : "";

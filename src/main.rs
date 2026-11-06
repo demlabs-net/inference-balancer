@@ -28,7 +28,7 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{any, get, post, put},
     Router,
 };
@@ -112,6 +112,22 @@ struct BackendCfg {
     /// receive work. Persisted; toggled from the admin without a restart.
     #[serde(default = "default_true")]
     enabled: bool,
+    /// Context-class caps: a request whose estimated context reaches
+    /// `min_tokens` competes for at most `slots` of this backend's gate slots
+    /// (first matching rule wins); the remaining slots stay open for short
+    /// work. Long prefills serialize a many-stream node (GB10), so capping
+    /// them keeps short requests streaming while the long ones wait here.
+    #[serde(default)]
+    context_slots: Vec<ContextSlotRule>,
+}
+
+/// One `context_slots` entry of a backend config.
+#[derive(Debug, Clone, Deserialize)]
+struct ContextSlotRule {
+    /// Estimated context (prompt + max_tokens) at or above which the rule applies.
+    min_tokens: u32,
+    /// How many of the backend's gate slots long requests may hold at once.
+    slots: u32,
 }
 
 fn one() -> u32 {
@@ -295,6 +311,8 @@ struct Backend {
     /// Runtime admin switch: a drained backend keeps being polled (the
     /// dashboard stays live) but the gate never admits new work to it.
     draining: Arc<AtomicBool>,
+    /// Context-class caps from the config; see `BackendCfg::context_slots`.
+    context_rules: Vec<ContextSlotRule>,
 }
 
 fn backend_from_cfg(b: &BackendCfg) -> Backend {
@@ -319,6 +337,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         unified_memory: b.unified_memory,
         enabled: Arc::new(AtomicBool::new(b.enabled)),
         draining: Arc::new(AtomicBool::new(false)),
+        context_rules: b.context_slots.clone(),
     }
 }
 
@@ -391,6 +410,9 @@ struct ProxyResponse {
 
 struct InflightGuard {
     counter: Arc<AtomicU32>,
+    /// Set for requests that entered through a `context_slots` rule: the side
+    /// pool's slot goes back with the general one.
+    long_counter: Option<Arc<AtomicU32>>,
     completed: Arc<AtomicU64>,
     freed: Arc<Notify>,
 }
@@ -398,6 +420,9 @@ struct InflightGuard {
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        if let Some(long) = self.long_counter.take() {
+            long.fetch_sub(1, Ordering::AcqRel);
+        }
         self.completed.fetch_add(1, Ordering::AcqRel);
         // Hand the freed slot to a waiter in the proxy queue (the waiter
         // re-checks capacity itself, so a spurious/absent wake-up only costs
@@ -825,6 +850,9 @@ struct Balancer {
     /// backend while `inflight < slots`, so a strata/vllm engine never sees
     /// more concurrent requests than it has slots (no outside-slot wait).
     inflight: HashMap<String, Arc<AtomicU32>>,
+    /// In-flight requests above a `context_slots` threshold, per backend: the
+    /// second CAS of the gate, so long contexts share a capped side pool.
+    long_inflight: HashMap<String, Arc<AtomicU32>>,
     /// Global count of requests that finished a response. Shutdown uses it to
     /// wait for the requests that existed at signal time without also waiting
     /// for every request that keeps arriving under continuous load.
@@ -882,6 +910,10 @@ impl Balancer {
             .iter()
             .map(|b| (b.name.clone(), Arc::new(AtomicU32::new(0))))
             .collect();
+        let long_inflight = backends
+            .iter()
+            .map(|b| (b.name.clone(), Arc::new(AtomicU32::new(0))))
+            .collect();
         Ok(Arc::new(Self {
             cfg,
             backends,
@@ -889,6 +921,7 @@ impl Balancer {
             sticky: RwLock::new(HashMap::new()),
             down_until: RwLock::new(HashMap::new()),
             inflight,
+            long_inflight,
             completed: Arc::new(AtomicU64::new(0)),
             queued_here: AtomicU32::new(0),
             slot_freed: Arc::new(Notify::new()),
@@ -1245,8 +1278,28 @@ impl Balancer {
                 .and_then(Value::as_f64)
                 .is_some_and(|usage| usage >= KV_FULL_USAGE)
         };
+        // The first `context_slots` rule this request's estimate reaches, if
+        // any: such requests share a capped side pool of the backend's slots.
+        let ctx_rule = |name: &str| -> Option<ContextSlotRule> {
+            self.backend(name).and_then(|b| {
+                b.context_rules
+                    .iter()
+                    .find(|r| est_tokens >= r.min_tokens)
+                    .cloned()
+            })
+        };
+        let long_busy = |name: &str| -> u32 {
+            self.long_inflight
+                .get(name)
+                .map(|c| c.load(Ordering::Acquire))
+                .unwrap_or(0)
+        };
         let has_room = |states: &HashMap<String, BackendState>, name: &str| -> bool {
-            occupied(states, name) < capacity(name) && !kv_full(states, name)
+            occupied(states, name) < capacity(name)
+                && !kv_full(states, name)
+                && ctx_rule(name)
+                    .map(|rule| long_busy(name) < rule.slots)
+                    .unwrap_or(true)
         };
 
         let mut candidate: Option<String> = None;
@@ -1311,8 +1364,35 @@ impl Balancer {
                 break;
             }
         }
+        // Second CAS for a `context_slots` rule: long requests also take a
+        // slot from the capped side pool. Losing that race returns the general
+        // slot and the request waits in the queue like any other full gate.
+        let mut long_counter = None;
+        if let Some(rule) = ctx_rule(&name) {
+            let long = self.long_inflight.get(&name)?.clone();
+            let mut taken = false;
+            loop {
+                let cur = long.load(Ordering::Acquire);
+                if cur >= rule.slots {
+                    break;
+                }
+                if long
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    taken = true;
+                    break;
+                }
+            }
+            if !taken {
+                counter.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            long_counter = Some(long);
+        }
         let guard = InflightGuard {
             counter,
+            long_counter,
             completed: Arc::clone(&self.completed),
             freed: Arc::clone(&self.slot_freed),
         };
@@ -1649,7 +1729,7 @@ impl Balancer {
             .or_else(|| prom_sum(&text, "infernix_requests_waiting"))
             .or_else(|| prom_sum(&text, "tensorfold:requests_waiting"))
             .unwrap_or(0.0);
-        let gen_now = prom_sum(&text, "vllm:generation_tokens_total")
+        let mut gen_now = prom_sum(&text, "vllm:generation_tokens_total")
             .or_else(|| prom_sum(&text, "infernix_generation_tokens_total"))
             .or_else(|| prom_sum(&text, "tensorfold:generation_tokens_total"))
             .unwrap_or(0.0);
@@ -1657,7 +1737,7 @@ impl Balancer {
             .or_else(|| prom_sum(&text, "infernix_prefill_tokens_total"))
             .or_else(|| prom_sum(&text, "tensorfold:prompt_tokens_total"))
             .unwrap_or(0.0);
-        let done = prom_sum(&text, "vllm:request_success_total")
+        let mut done = prom_sum(&text, "vllm:request_success_total")
             .or_else(|| prom_sum(&text, "infernix_requests_total"))
             .or_else(|| prom_sum(&text, "tensorfold:request_latency_seconds_count"))
             .unwrap_or(0.0);
@@ -1816,18 +1896,28 @@ impl Balancer {
         }
         // Optional sidecar with engine-log request records (cached tokens,
         // engine-side TTFT/decode/finish) for engines that expose none over
-        // their OpenAI API.
+        // their OpenAI API. A bare array is the original shape; an object may
+        // also carry cumulative counts for engines without a metrics
+        // endpoint (oMLX), so the dashboard's "done" does not stay at zero.
         let mut engine_requests = None;
+        let mut engine_totals: Option<(f64, f64)> = None;
         if let Some(url) = backend.requests_url.as_deref() {
             let mut request = self.client.get(url).timeout(Duration::from_millis(800));
             if let Some(token) = backend.telemetry_token.as_deref() {
                 request = request.bearer_auth(token);
             }
             if let Ok(resp) = request.send().await {
-                if let Ok(Value::Array(items)) = resp.json::<Value>().await {
-                    engine_requests = Some(items.into_iter().take(100).collect());
+                if let Ok(value) = resp.json::<Value>().await {
+                    let (items, totals) = parse_sidecar_payload(value);
+                    engine_requests = items;
+                    engine_totals = totals;
                 }
             }
+        }
+        if let Some((calls, out)) = engine_totals {
+            // Only fill what the engine could not report itself.
+            done = done.max(calls);
+            gen_now = gen_now.max(out);
         }
         let live_requests = self.live_store.snapshot(&backend.name);
         let mut detail = json!({
@@ -2219,6 +2309,19 @@ impl Balancer {
                 "draining": self.draining(&b.name),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
+                "context_slots": b
+                    .context_rules
+                    .iter()
+                    .map(|r| json!({
+                        "min_tokens": r.min_tokens,
+                        "slots": r.slots,
+                        "busy": self
+                            .long_inflight
+                            .get(&b.name)
+                            .map(|c| c.load(Ordering::Acquire))
+                            .unwrap_or(0),
+                    }))
+                    .collect::<Vec<_>>(),
             }));
         }
         json!({
@@ -2665,6 +2768,24 @@ fn validate_config(cfg: &Config) -> Vec<String> {
         }
         if b.default_slots > 64 {
             errors.push(format!("node '{name}': slots must be between 0 and 64"));
+        }
+        for (i, rule) in b.context_slots.iter().enumerate() {
+            if rule.min_tokens == 0 {
+                errors.push(format!(
+                    "node '{name}': context_slots[{i}].min_tokens must be at least 1"
+                ));
+            }
+            if rule.slots == 0 {
+                errors.push(format!(
+                    "node '{name}': context_slots[{i}].slots must be at least 1"
+                ));
+            }
+            if rule.slots > b.default_slots {
+                errors.push(format!(
+                    "node '{name}': context_slots[{i}].slots ({}) must not exceed the node's slots ({})",
+                    rule.slots, b.default_slots
+                ));
+            }
         }
         let base = b.base_url.trim();
         if let Some(sock) = base
@@ -3763,6 +3884,34 @@ fn kv_full(s: &BackendState) -> bool {
         .is_some_and(|usage| usage >= KV_FULL_USAGE)
 }
 
+/// A telemetry sidecar answers either with a bare array of request records
+/// (Spark, Zeus) or with `{"requests": [...], "totals": {...}}` for engines
+/// whose own metrics endpoint is missing (oMLX). Returns the newest records
+/// capped to 100 and, when the sidecar reports them, cumulative
+/// (requests, output tokens) counts.
+fn parse_sidecar_payload(value: Value) -> (Option<Vec<Value>>, Option<(f64, f64)>) {
+    let records = |items: Vec<Value>| Some(items.into_iter().take(100).collect::<Vec<_>>());
+    match value {
+        Value::Array(items) => (records(items), None),
+        Value::Object(map) => {
+            let items = match map.get("requests").and_then(Value::as_array) {
+                Some(list) => records(list.clone()),
+                None => None,
+            };
+            let totals = map.get("totals").map(|t| {
+                (
+                    t.get("requests").and_then(Value::as_f64).unwrap_or(0.0),
+                    t.get("output_tokens")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                )
+            });
+            (items, totals)
+        }
+        _ => (None, None),
+    }
+}
+
 /// Read a quoted label from the first sample of a metric family, e.g.
 /// `tensorfold:server_info{...,version="1.2.2",...} 1` -> "1.2.2".
 fn prom_label_value(text: &str, name: &str, key: &str) -> Option<String> {
@@ -4757,6 +4906,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(health_handler))
         .route("/health", get(health_handler))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        // Without this the catch-all proxy owns "/" and a browser that opens
+        // the balancer's root gets an engine's own chat page instead of the
+        // dashboard (a GET "/" reserves a slot and forwards to a backend).
+        .route("/", get(|| async { Redirect::to("/dashboard") }))
+        .route("/index.html", get(|| async { Redirect::to("/dashboard") }))
         .route("/dashboard", get(dashboard_page))
         .route("/api/dashboard", get(dashboard_api))
         .route("/balancer/metrics", get(prometheus_metrics))
@@ -4969,6 +5123,88 @@ mod tests {
         assert!(balancer.try_reserve(None, 0, None).await.is_none());
         balancer.shutting_down.store(false, Ordering::Release);
         assert!(balancer.try_reserve(None, 0, None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn long_requests_share_a_capped_side_pool() {
+        // A context_slots rule gives long contexts only part of the node:
+        // the third long request waits although general slots remain, while
+        // short work keeps streaming through the rest of the gate.
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"only","base_url":"http://only.test","default_slots":4,
+                "context_slots":[{"min_tokens":20000,"slots":2}]}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "only", 4, 0).await;
+
+        let first = balancer.try_reserve(None, 30000, None).await.unwrap();
+        let second = balancer.try_reserve(None, 30000, None).await.unwrap();
+        assert!(
+            balancer.try_reserve(None, 30000, None).await.is_none(),
+            "the side pool is full; the third long request must wait"
+        );
+        let short = balancer.try_reserve(None, 5000, None).await;
+        assert!(short.is_some(), "short work still passes the gate");
+
+        drop(second);
+        assert!(
+            balancer.try_reserve(None, 30000, None).await.is_some(),
+            "releasing a long slot reopens the side pool"
+        );
+        drop(first);
+        drop(short);
+    }
+
+    #[tokio::test]
+    async fn a_long_request_falls_through_to_an_open_node() {
+        // The rule shapes one node, not the fleet: with the gated node's side
+        // pool full, a long request lands on the open node of the same model.
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"gated","base_url":"http://gated.test","default_slots":4,
+                 "context_slots":[{"min_tokens":20000,"slots":1}]},
+                {"name":"open","base_url":"http://open.test","default_slots":4}
+            ]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        // Nodes start `up` before their first poll; park the open node so the
+        // first long request lands on the gated one deterministically.
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("open").unwrap().up = false;
+        }
+        set(&balancer, "gated", 4, 0).await;
+
+        let (name, guard) = balancer.try_reserve(None, 30000, None).await.unwrap();
+        assert_eq!(name, "gated");
+        // A second node appears; the gated node still has general slots, but
+        // its side pool is full, so long work must spill to the open node.
+        set(&balancer, "open", 4, 0).await;
+        let (name, _spill) = balancer.try_reserve(None, 30000, None).await.unwrap();
+        assert_eq!(name, "open", "long work spills to the open node");
+        drop(guard);
+    }
+
+    #[test]
+    fn context_slot_rules_are_validated() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"x","base_url":"http://x.test","default_slots":4,
+                "context_slots":[{"min_tokens":0,"slots":2},{"min_tokens":100,"slots":9}]}]}"#,
+        )
+        .unwrap();
+        let errors = validate_config(&cfg);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("min_tokens must be at least 1")),
+            "errors: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("must not exceed")),
+            "errors: {errors:?}"
+        );
     }
 
     #[tokio::test]
@@ -5860,5 +6096,25 @@ mod tests {
         // A restart must treat queued work as work too, or it cuts a request
         // that has not even reached an engine yet.
         assert_eq!(balancer.outstanding(), 3);
+    }
+
+    #[test]
+    fn sidecar_payload_accepts_an_array_and_an_object_with_totals() {
+        let (records, totals) =
+            parse_sidecar_payload(json!([{"prompt_tokens": 10}, {"prompt_tokens": 20}]));
+        assert_eq!(records.map(|r| r.len()), Some(2));
+        assert_eq!(totals, None);
+
+        let (records, totals) = parse_sidecar_payload(json!({
+            "requests": [{"prompt_tokens": 10}],
+            "totals": {"requests": 1234.0, "output_tokens": 56789.0}
+        }));
+        assert_eq!(records.map(|r| r.len()), Some(1));
+        assert_eq!(totals, Some((1234.0, 56789.0)));
+
+        // Unknown shapes must not panic and must not pretend to have data.
+        let (records, totals) = parse_sidecar_payload(json!({"detail": "nope"}));
+        assert_eq!(records, None);
+        assert_eq!(totals, None);
     }
 }

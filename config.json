@@ -34,6 +34,12 @@
       "name": "spark",
       "base_url": "http://10.0.33.2:8096",
       "default_slots": 8,
+      "context_slots": [
+        {
+          "min_tokens": 20000,
+          "slots": 2
+        }
+      ],
       "kind": "vllm",
       "label": "qwen3.8-27b",
       "unified_memory": true,
@@ -42,7 +48,7 @@
       "telemetry_token": "${SPARK_TELEMETRY_TOKEN}"
     },
     {
-      "name": "mac",
+      "name": "Mira Mac Studio",
       "base_url": "http://10.0.33.4:8001",
       "default_slots": 2,
       "kind": "mlx-vlm",
@@ -50,7 +56,10 @@
       "api_key": "${MAC_OMLX_API_KEY}",
       "max_context": 262144,
       "unified_memory": true,
-      "priority": 10
+      "priority": 10,
+      "hw_url": "http://10.0.33.4:8099/hw",
+      "requests_url": "http://10.0.33.4:8099/requests",
+      "telemetry_token": "${MAC_TELEMETRY_TOKEN}"
     }
   ]
 }
