@@ -54,12 +54,18 @@
       "kind": "mlx-vlm",
       "label": "qwen3.8-flash-next",
       "api_key": "${MAC_OMLX_API_KEY}",
-      "max_context": 262144,
+      "max_context": 65536,
       "unified_memory": true,
       "priority": 10,
       "hw_url": "http://10.0.33.4:8099/hw",
       "requests_url": "http://10.0.33.4:8099/requests",
-      "telemetry_token": "${MAC_TELEMETRY_TOKEN}"
+      "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
+      "context_slots": [
+        {
+          "min_tokens": 32768,
+          "slots": 1
+        }
+      ]
     }
   ]
 }
