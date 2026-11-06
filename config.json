@@ -50,7 +50,7 @@
     {
       "name": "Mira Mac Studio",
       "base_url": "http://10.0.33.4:8001",
-      "default_slots": 2,
+      "default_slots": 1,
       "kind": "mlx-vlm",
       "label": "qwen3.8-flash-next",
       "api_key": "${MAC_OMLX_API_KEY}",
