@@ -203,21 +203,35 @@ def follow(log_path: str, store: Store) -> None:
 
 
 def cpu_busy() -> float:
-    """Busy share of all cores from `top`'s CPU usage line (no root needed)."""
+    """Busy share of all cores from one `ps` snapshot (~20 ms).
+
+    `top -l 2` costs about two seconds here and the balancer gives /hw only
+    1.5 s, so the hardware payload used to time out and the dashboard showed
+    no memory gauge at all. ps reports each process's recent CPU as a share of
+    one core, so the sum divided by the core count is the same 0..100 scale
+    the other nodes report.
+    """
     try:
         out = subprocess.run(
-            ["top", "-l", "2", "-n", "0", "-s", "1"],
-            capture_output=True, text=True, timeout=6,
+            ["ps", "-A", "-o", "%cpu="], capture_output=True, text=True, timeout=3
         ).stdout
-        match = None
-        for match in re.finditer(r"CPU usage: ([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle", out):
-            pass
-        if match:
-            user, sys, _idle = (float(x) for x in match.groups())
-            return round(min(100.0, user + sys), 1)
+        # A Russian locale prints ps as "393,2": float() rejects the comma and
+        # the gauge silently read 0% all day.
+        total = sum(float(x.replace(",", ".")) for x in out.split() if x)
+        cores = os.cpu_count() or 1
+        return round(min(100.0, total / cores), 1)
     except Exception:
-        pass
-    return 0.0
+        return 0.0
+
+
+def chip_name() -> str:
+    try:
+        return subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip() or "Apple silicon"
+    except Exception:
+        return "Apple silicon"
 
 
 def memory() -> tuple[int, int]:
@@ -261,7 +275,7 @@ def hardware_sample() -> tuple[float, int, int]:
     """CPU and memory, cached for five seconds: `top` costs 1-2 s here."""
     with _HW_LOCK:
         now = time.time()
-        if now - _HW_CACHE["at"] > 5.0:
+        if now - _HW_CACHE["at"] > 2.0:
             total, used = memory()
             _HW_CACHE.update({"at": now, "cpu": cpu_busy(), "total": total, "used": used})
         return _HW_CACHE["cpu"], _HW_CACHE["total"], _HW_CACHE["used"]
@@ -282,6 +296,7 @@ def hardware_payload(store: Store) -> dict:
         "gpu_mem_used": int(model_gb * 1024 ** 3),
         "gpu_mem_total": total,
         "gpus": [],
+        "gpu_name": chip_name(),
         "skin_temp": None,
         "unified": True,
     }
@@ -304,7 +319,9 @@ class Handler(BaseHTTPRequestHandler):
                     "totals": self.store.totals()}
             self._send(200, json.dumps(body).encode())
         elif path == "/requests":
-            body = {"totals": self.store.totals(), "requests": self.store.snapshot()}
+            # Newest first and capped: the balancer keeps 100 and aborts the
+            # read after 800 ms, so a 500-record body only risks timeouts.
+            body = {"totals": self.store.totals(), "requests": self.store.snapshot()[:100]}
             self._send(200, json.dumps(body, ensure_ascii=False).encode())
         elif path == "/hw":
             self._send(200, json.dumps(hardware_payload(self.store)).encode())

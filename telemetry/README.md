@@ -55,6 +55,47 @@ The balancer node then uses:
 `requests_url` is optional: without it the balancer falls back to its own
 proxy-observed completion log.
 
+## Mac Studio / oMLX
+
+`mac-telemetry.py` reads `~/.omlx/logs/launchd.err.log` on port **8099**. It
+pairs each `Chat completion:` line with the `Prefix cache restore for <uuid>`
+line whose `cached + suffix` equals that request's prompt size, which is where
+the hit rate comes from; a cold prompt legitimately stays at 0%. `/requests`
+answers `{"totals": {...}, "requests": [...]}` (newest 100) so the dashboard's
+"done" works on an engine without a metrics endpoint, and `/hw` reports the
+Mac's unified memory plus the model footprint from the engine's own
+`model_memory=` line.
+
+Two details that broke the first version:
+
+- `/hw` must answer well inside the balancer's **1500 ms** timeout. `top -l 2`
+  costs ~2 s here, so the hardware payload arrived only now and then and the
+  dashboard showed no memory gauge; one `ps -A -o %cpu=` snapshot takes ~20 ms.
+- The host locale prints `ps` values as `393,2`; `float()` throws on the comma
+  and the CPU gauge silently read 0%.
+
+Install and keep alive (a GUI-domain LaunchAgent cannot be bootstrapped over
+SSH — macOS answers `125: Domain does not support specified action`):
+
+```sh
+install -m 755 mac-telemetry.py ~/telemetry/mac-telemetry.py
+printf '%s' "$TOKEN" > ~/.omlx/telemetry_token && chmod 600 ~/.omlx/telemetry_token
+crontab -l | { cat; echo "@reboot $HOME/telemetry/keepalive.sh"; \
+  echo "*/5 * * * * $HOME/telemetry/keepalive.sh"; } | crontab -
+```
+
+`keepalive.sh` starts the sidecar only when it is not already running.
+`com.naeper.omlx.telemetry.plist` is kept for a console login, where launchd
+can load it normally.
+
+Node config:
+
+```json
+"hw_url": "http://10.0.33.4:8099/hw",
+"requests_url": "http://10.0.33.4:8099/requests",
+"telemetry_token": "${MAC_TELEMETRY_TOKEN}"
+```
+
 ## Zeus / Infernix
 
 `infernix-telemetry.py` does the same for `docker logs infernix-zeus` on port
