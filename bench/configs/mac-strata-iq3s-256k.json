@@ -1,0 +1,35 @@
+{
+ "exe": "/Users/naeper/.local/share/strata/components/engine/0.1.58-macos-arm64-metal/strata",
+ "args": [
+  "--pack",
+  "/Users/naeper/models/qwen38-iq3s-abliterated/pack",
+  "--native",
+  "/Users/naeper/models/qwen38-iq3s-abliterated/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf",
+  "--ple-gguf",
+  "/Users/naeper/models/qwen38-iq3s-abliterated/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00002-of-00002.gguf",
+  "--expert-profile",
+  "/Users/naeper/.local/share/strata/components/engine/0.1.58-macos-arm64-metal/metal/data/expert-profile.bin",
+  "--prefill",
+  "auto",
+  "--max-context",
+  "262144",
+  "--mmap-experts",
+  "--expert-cache",
+  "64",
+  "--mtp",
+  "/Users/naeper/models/qwen38-iq3s-abliterated/mtp-rt",
+  "--spec",
+  "2",
+  "--spec-min-p",
+  "0.7"
+ ],
+ "cwd": "/Users/naeper/.local/share/strata/components/engine/0.1.58-macos-arm64-metal",
+ "tokenizer": "/Users/naeper/models/qwen38-iq3s-abliterated/pack/tokenizer",
+ "model_name": "qwen3.8-flash-next-abliterated-iq3s",
+ "log": "/Users/naeper/models/qwen38-iq3s-abliterated/strata-engine.log",
+ "port": 8010,
+ "host": "0.0.0.0",
+ "aliases": [
+  "qwen3.8-flash-next"
+ ]
+}
