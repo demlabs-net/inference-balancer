@@ -531,13 +531,18 @@ function updateCard(name, e, hb, nowSec) {
   const cooling = up && hb.usable === false;
   const kvFull = up && hb.kv_full === true;
   const drained = up && hb.draining === true;
+  // This balancer lost its own path to the node, but a fresh peer /health
+  // still sees it alive: report the real busy state instead of "down".
+  const viaPeer = !up && hb.up_via_peer === true;
   const badge = byId("state-" + name);
-  badge.textContent = !enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
-  badge.className = "badge " + (!enabled ? "disabled" : !up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
+  badge.textContent = !enabled ? "disabled" : viaPeer ? `via peer · busy ${hb.via_peer_busy ?? 0}/${hb.gate_slots ?? "?"}` : !up ? "down" : cooling ? "cooldown" : drained ? "drained" : kvFull ? "kv full" : state;
+  badge.className = "badge " + (!enabled ? "disabled" : viaPeer ? "reading" : !up ? "down" : cooling ? "cooldown" : drained ? "kvfull" : kvFull ? "kvfull"
     : state === "generating" || state === "decoding" ? "decoding"
     : state === "reading" ? "reading" : "idle");
   byId("sub-" + name).textContent = `${hb.label || e.label || e.model || hb.model || "—"} · ${e.engine || hb.engine || "—"} · ${ctxLabel(hb.max_context)}`;
-  byId("err-" + name).textContent = up || !enabled ? "" : (e.error || hb.error || "backend unreachable");
+  byId("err-" + name).textContent = up || !enabled ? "" : viaPeer
+    ? "этот балансер не достучался до ноды (путь); жива и занята по данным пира"
+    : (e.error || hb.error || "backend unreachable");
 
   // Slots as compact chips: one line for 8 vLLM slots instead of eight cards.
   const reqs = Array.isArray(live.requests) ? live.requests.slice() : [];

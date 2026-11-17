@@ -46,6 +46,9 @@ use tokio::{
     time::timeout,
 };
 
+/// A peer's /health view is trusted for this long after it was fetched.
+const PEER_FRESH_S: u64 = 30;
+
 const MAX_STICKY: usize = 4096;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// A vLLM backend is treated as full for admission once its KV pool reaches
@@ -155,6 +158,13 @@ struct Config {
     port: u16,
     #[serde(default = "default_poll")]
     poll_interval_s: f64,
+    /// Other balancers of the cluster. Their /health is polled so a node this
+    /// balancer cannot reach (a degraded network path, not a dead node) is
+    /// still reported with its real busy/serving state — dashboards stay
+    /// consistent across the fleet. Display only: routing follows what this
+    /// balancer can reach itself, because forwarding needs its own path.
+    #[serde(default)]
+    peers: Vec<String>,
     #[serde(default = "default_stick_ttl")]
     stick_ttl_s: f64,
     #[serde(default = "default_connect_timeout")]
@@ -414,6 +424,59 @@ struct ProxyResponse {
     status: u16,
     headers: HeaderMap,
     stream: ByteStream,
+}
+
+/// One backend as a peer balancer last saw it. `serving`/`gate_slots`/
+/// `max_context`/`models` are kept for the dashboard's via-peer line and
+/// future routing merges, though only `up`/`busy` are read today.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct PeerBackend {
+    up: bool,
+    busy: u32,
+    serving: u32,
+    gate_slots: u32,
+    max_context: u32,
+    models: Vec<String>,
+    at: Instant,
+}
+
+/// A peer balancer's view of the fleet: its /health backends by name.
+type PeerView = HashMap<String, PeerBackend>;
+
+/// Parse a peer's /health payload into a view. Public function for tests.
+fn parse_peer_health(health: &Value, at: Instant) -> PeerView {
+    let mut view = PeerView::new();
+    let Some(items) = health.get("backends").and_then(Value::as_array) else {
+        return view;
+    };
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        view.insert(
+            name.to_string(),
+            PeerBackend {
+                up: item.get("up").and_then(Value::as_bool).unwrap_or(false),
+                busy: item.get("busy").and_then(Value::as_u64).unwrap_or(0) as u32,
+                serving: item.get("serving").and_then(Value::as_u64).unwrap_or(0) as u32,
+                gate_slots: item.get("gate_slots").and_then(Value::as_u64).unwrap_or(0) as u32,
+                max_context: item.get("max_context").and_then(Value::as_u64).unwrap_or(0) as u32,
+                models: item
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                at,
+            },
+        );
+    }
+    view
 }
 
 struct InflightGuard {
@@ -888,6 +951,10 @@ struct Balancer {
     unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
     /// Admin login sessions: cookie id -> creation time (in-memory, 8h TTL).
     admin_sessions: RwLock<HashMap<String, Instant>>,
+    /// Peer balancer URLs from the config.
+    peers: Vec<String>,
+    /// The freshest /health view of every peer, by peer URL.
+    peer_views: std::sync::Mutex<HashMap<String, PeerView>>,
     /// Recent administrative actions (newest first, bounded).
     admin_log: Mutex<VecDeque<Value>>,
 }
@@ -922,7 +989,8 @@ impl Balancer {
             .iter()
             .map(|b| (b.name.clone(), Arc::new(AtomicU32::new(0))))
             .collect();
-        Ok(Arc::new(Self {
+        let peers = cfg.peers.clone();
+        let mut balancer = Arc::new(Self {
             cfg,
             backends,
             states: RwLock::new(states),
@@ -943,8 +1011,17 @@ impl Balancer {
             shutting_down: AtomicBool::new(false),
             unix_clients: Mutex::new(HashMap::new()),
             admin_sessions: RwLock::new(HashMap::new()),
+            peers: Vec::new(),
+            peer_views: std::sync::Mutex::new(HashMap::new()),
             admin_log: Mutex::new(VecDeque::new()),
-        }))
+        });
+        // `peers` can't move out of cfg inside the Self literal above (cfg is
+        // consumed whole), so it is patched in after the fact.
+        {
+            let strong = Arc::get_mut(&mut balancer).expect("fresh balancer has one owner");
+            strong.peers = peers;
+        }
+        Ok(balancer)
     }
 
     fn backend(&self, name: &str) -> Option<&Backend> {
@@ -1171,6 +1248,30 @@ impl Balancer {
 
     fn vision_capable(&self, name: &str) -> bool {
         self.backend(name).is_some_and(|b| b.vision)
+    }
+
+    /// True when this balancer cannot reach the node itself but a fresh peer
+    /// view reports it up: a path problem here, not a dead node.
+    async fn up_via_peer(&self, name: &str) -> bool {
+        let states = self.states.read().await;
+        let local_down = match states.get(name) {
+            Some(s) => !s.up,
+            None => true,
+        };
+        drop(states);
+        if !local_down {
+            return false;
+        }
+        self.peer_backend(name).is_some_and(|pb| pb.up)
+    }
+
+    /// The peer-reported busy count, when the local view is down and a peer
+    /// still sees the node alive.
+    async fn via_peer_busy(&self, name: &str) -> Option<u32> {
+        if !self.up_via_peer(name).await {
+            return None;
+        }
+        self.peer_backend(name).map(|pb| pb.busy)
     }
 
     /// True when at least one backend is up but none can hold the prompt.
@@ -1512,6 +1613,70 @@ impl Balancer {
                 }
             });
         }
+    }
+
+    /// Poll every configured peer balancer's /health so this fleet's
+    /// dashboard stays truthful about nodes this balancer cannot reach
+    /// itself (a degraded network path reads as "down" locally while the
+    /// node is alive and busy). Freshness window: PEER_FRESH_S seconds.
+    fn spawn_peer_pollers(self: &Arc<Self>) {
+        for url in self.peers.clone() {
+            let balancer = Arc::clone(self);
+            let interval = Duration::from_secs_f64(self.cfg.poll_interval_s.max(1.0));
+            tokio::spawn(async move {
+                loop {
+                    let request = balancer
+                        .client
+                        .get(format!("{url}/health"))
+                        .timeout(Duration::from_secs(5));
+                    let parsed = match request.send().await {
+                        Ok(response) => match response.json::<Value>().await {
+                            Ok(health) => {
+                                let view = parse_peer_health(&health, Instant::now());
+                                let with_url = (url.clone(), view);
+                                Some(with_url)
+                            }
+                            Err(_) => None,
+                        },
+                        Err(_) => None,
+                    };
+                    {
+                        let mut views = balancer
+                            .peer_views
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        match parsed {
+                            Some((url, view)) => {
+                                views.insert(url, view);
+                            }
+                            None => {
+                                // A peer that stopped answering leaves its
+                                // last view to age out of the freshness
+                                // window; nothing reads stale entries.
+                            }
+                        }
+                    }
+                    tokio::time::sleep(interval).await;
+                }
+            });
+        }
+    }
+
+    /// The freshest peer view of one backend, within the freshness window.
+    fn peer_backend(&self, name: &str) -> Option<PeerBackend> {
+        let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<&PeerBackend> = None;
+        for view in views.values() {
+            if let Some(pb) = view.get(name) {
+                if pb.at.elapsed() > Duration::from_secs(PEER_FRESH_S) {
+                    continue;
+                }
+                if best.is_none_or(|b| pb.at > b.at) {
+                    best = Some(pb);
+                }
+            }
+        }
+        best.cloned()
     }
 
     /// One GET over the backend's transport (TCP or Unix socket), with the
@@ -2344,6 +2509,8 @@ impl Balancer {
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
                 "vision": b.vision,
+                "up_via_peer": self.up_via_peer(&b.name).await,
+                "via_peer_busy": self.via_peer_busy(&b.name).await,
                 "context_slots": b
                     .context_rules
                     .iter()
@@ -5002,6 +5169,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     balancer.spawn_pollers();
+    balancer.spawn_peer_pollers();
 
     let app = Router::new()
         .route("/healthz", get(health_handler))
@@ -5286,6 +5454,66 @@ mod tests {
         let (name, _spill) = balancer.try_reserve(None, 30000, None).await.unwrap();
         assert_eq!(name, "open", "long work spills to the open node");
         drop(guard);
+    }
+
+    #[test]
+    fn peer_health_is_parsed_into_a_fresh_view() {
+        let health: Value = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"atlant","up":true,"busy":2,"serving":2,"gate_slots":2,"max_context":262144,
+                 "models":["qwen3.8-flash-next"]},
+                {"name":"spark","up":false,"busy":0,"serving":0,"gate_slots":8,"max_context":196608,
+                 "models":["qwen3.8-27b"]}
+            ]}"#,
+        )
+        .unwrap();
+        let view = parse_peer_health(&health, Instant::now());
+        assert_eq!(view.len(), 2);
+        let atlant = view.get("atlant").unwrap();
+        assert!(atlant.up);
+        assert_eq!(atlant.busy, 2);
+        assert_eq!(atlant.gate_slots, 2);
+        assert_eq!(atlant.models, vec!["qwen3.8-flash-next".to_string()]);
+        assert!(!view.get("spark").unwrap().up);
+        // An empty/garbage payload yields an empty view, not an error.
+        assert!(parse_peer_health(&json!({}), Instant::now()).is_empty());
+        assert!(parse_peer_health(&json!(null), Instant::now()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_locally_down_node_with_a_fresh_peer_view_reports_via_peer() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"poll_interval_s":0.05,"peers":["http://peer.test"],
+                "backends":[{"name":"n","base_url":"http://n.test","default_slots":2,"vision":true}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        // Nodes start `up` before their first poll; the peer path only
+        // matters when our own view is down.
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("n").unwrap().up = false;
+        }
+        assert!(!balancer.up_via_peer("n").await, "no peer view yet");
+        // Inject a fresh peer view.
+        let view = parse_peer_health(
+            &serde_json::json!({"backends":[{"name":"n","up":true,"busy":2,"serving":2,
+                                             "gate_slots":2,"max_context":262144,"models":[]}]}),
+            Instant::now(),
+        );
+        balancer
+            .peer_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert("http://peer.test".to_string(), view);
+        assert!(balancer.up_via_peer("n").await);
+        assert_eq!(balancer.via_peer_busy("n").await, Some(2));
+        // Once the node answers locally again, the peer view is irrelevant.
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("n").unwrap().up = true;
+        }
+        assert!(!balancer.up_via_peer("n").await);
     }
 
     #[test]
