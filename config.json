@@ -20,21 +20,21 @@
     },
     {
       "name": "zeus",
-      "base_url": "http://127.0.0.1:8095",
+      "base_url": "http://10.0.44.10:8095",
       "default_slots": 2,
       "kind": "vllm",
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
       "enabled": true,
       "priority": 100,
-      "hw_url": "http://127.0.0.1:8098/hw",
-      "requests_url": "http://127.0.0.1:8098/requests",
+      "hw_url": "http://10.0.44.10:8098/hw",
+      "requests_url": "http://10.0.44.10:8098/requests",
       "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}",
       "vision": true
     },
     {
       "name": "spark",
-      "base_url": "http://10.0.33.2:8096",
+      "base_url": "http://10.0.44.10:8096",
       "default_slots": 8,
       "context_slots": [
         {
@@ -45,8 +45,8 @@
       "kind": "vllm",
       "label": "qwen3.8-27b",
       "unified_memory": true,
-      "hw_url": "http://10.0.33.2:8097/hw",
-      "requests_url": "http://10.0.33.2:8097/requests",
+      "hw_url": "http://10.0.44.10:8097/hw",
+      "requests_url": "http://10.0.44.10:8097/requests",
       "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
       "vision": false
     },
@@ -67,7 +67,7 @@
     }
   ],
   "peers": [
-    "http://127.0.0.1:24899",
+    "http://10.0.44.10:20129",
     "http://10.0.44.4:20129"
   ]
 }
