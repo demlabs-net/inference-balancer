@@ -65,5 +65,9 @@
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
       "vision": false
     }
+  ],
+  "peers": [
+    "http://127.0.0.1:24899",
+    "http://10.0.44.4:20129"
   ]
 }
