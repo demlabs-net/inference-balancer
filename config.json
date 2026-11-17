@@ -30,7 +30,7 @@
       "hw_url": "http://127.0.0.1:8098/hw",
       "requests_url": "http://127.0.0.1:8098/requests",
       "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}",
-      "vision": false
+      "vision": true
     },
     {
       "name": "spark",
