@@ -112,6 +112,11 @@ struct BackendCfg {
     /// receive work. Persisted; toggled from the admin without a restart.
     #[serde(default = "default_true")]
     enabled: bool,
+    /// The node accepts requests that carry images or video. A media request
+    /// is routed only to vision-capable backends; text keeps flowing to every
+    /// node regardless.
+    #[serde(default)]
+    vision: bool,
     /// Context-class caps: a request whose estimated context reaches
     /// `min_tokens` competes for at most `slots` of this backend's gate slots
     /// (first matching rule wins); the remaining slots stay open for short
@@ -311,6 +316,8 @@ struct Backend {
     /// Runtime admin switch: a drained backend keeps being polled (the
     /// dashboard stays live) but the gate never admits new work to it.
     draining: Arc<AtomicBool>,
+    /// Vision capability from the config; media requests route only here.
+    vision: bool,
     /// Context-class caps from the config; see `BackendCfg::context_slots`.
     context_rules: Vec<ContextSlotRule>,
 }
@@ -337,6 +344,7 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         unified_memory: b.unified_memory,
         enabled: Arc::new(AtomicBool::new(b.enabled)),
         draining: Arc::new(AtomicBool::new(false)),
+        vision: b.vision,
         context_rules: b.context_slots.clone(),
     }
 }
@@ -1039,13 +1047,16 @@ impl Balancer {
     /// measured 26.10). Queuing happens here, where a waiting request costs
     /// nothing, instead of inside the batch where it slows everyone down.
     ///
-    /// Restricted to backends that advertise `model`.
+    /// Restricted to backends that advertise `model`; `vision` restricts to
+    /// vision-capable ones (a media request must never land on a text-only
+    /// node that would answer 400).
     async fn reserve_for(
         &self,
         key: Option<&str>,
         est_tokens: u32,
         exclude: Option<&str>,
         model: Option<&str>,
+        vision: bool,
     ) -> Option<(String, InflightGuard)> {
         let deadline = Instant::now() + Duration::from_secs_f64(self.cfg.queue_timeout_s.max(0.0));
         let poll = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
@@ -1053,7 +1064,10 @@ impl Balancer {
             if self.shutting_down() {
                 return None;
             }
-            if let Some(done) = self.try_reserve_for(key, est_tokens, exclude, model).await {
+            if let Some(done) = self
+                .try_reserve_for(key, est_tokens, exclude, model, vision)
+                .await
+            {
                 return Some(done);
             }
             if self.usable_count().await == 0 {
@@ -1146,6 +1160,19 @@ impl Balancer {
         out
     }
 
+    /// True when at least one enabled backend declares vision capability.
+    /// A media request with no such backend fails fast instead of waiting in
+    /// the queue for a slot that can never take it.
+    async fn any_vision_backend(&self) -> bool {
+        self.backends
+            .iter()
+            .any(|b| b.vision && self.enabled(&b.name))
+    }
+
+    fn vision_capable(&self, name: &str) -> bool {
+        self.backend(name).is_some_and(|b| b.vision)
+    }
+
     /// True when at least one backend is up but none can hold the prompt.
     /// Such a request can never be served by waiting: answer 413 at once
     /// instead of parking it in the queue until the timeout. (After the
@@ -1194,7 +1221,8 @@ impl Balancer {
         est_tokens: u32,
         exclude: Option<&str>,
     ) -> Option<(String, InflightGuard)> {
-        self.try_reserve_for(key, est_tokens, exclude, None).await
+        self.try_reserve_for(key, est_tokens, exclude, None, false)
+            .await
     }
 
     async fn try_reserve_for(
@@ -1203,6 +1231,7 @@ impl Balancer {
         est_tokens: u32,
         exclude: Option<&str>,
         model: Option<&str>,
+        vision: bool,
     ) -> Option<(String, InflightGuard)> {
         // A global pause must also hold retries/failovers, not only new
         // requests entering through proxy_handler. A shutdown must not admit
@@ -1231,6 +1260,10 @@ impl Balancer {
                 _ => true,
             }
         };
+        // Media requests land only on nodes whose config declares vision;
+        // the flag mirrors what the engine can actually do (a text-only
+        // engine answers 400 "vision disabled" and burns a slot for nothing).
+        let vision_ok = |name: &str| -> bool { !vision || self.vision_capable(name) };
         let usable: Vec<String> = states
             .iter()
             .filter(|(name, s)| {
@@ -1242,6 +1275,7 @@ impl Balancer {
                     && serves(&states, name)
                     && !self.draining(name)
                     && self.enabled(name)
+                    && vision_ok(name)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2309,6 +2343,7 @@ impl Balancer {
                 "draining": self.draining(&b.name),
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
+                "vision": b.vision,
                 "context_slots": b
                     .context_rules
                     .iter()
@@ -3213,6 +3248,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "up": s.up,
             "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
+            "vision": b.vision,
             "unified_memory": b.unified_memory,
             "models": s.models,
             "model": s.model,
@@ -4128,6 +4164,41 @@ fn body_model(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// True when the request carries images or video. Walks the content blocks of
+/// `messages` (OpenAI/Anthropic chat) and `input` (Responses) looking for
+/// media-typed blocks: a `type` that names image/video, or an object holding
+/// the media payload keys (`image_url`, `image`, `source`, `video_url`).
+fn body_needs_vision(body: &[u8]) -> bool {
+    fn block_has_media(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                if let Some(t) = map.get("type").and_then(Value::as_str) {
+                    let t = t.to_ascii_lowercase();
+                    if t.contains("image") || t.contains("video") {
+                        return true;
+                    }
+                }
+                for key in ["image_url", "image", "video_url", "video", "source"] {
+                    if map.contains_key(key) {
+                        return true;
+                    }
+                }
+                map.values().any(block_has_media)
+            }
+            Value::Array(items) => items.iter().any(block_has_media),
+            _ => false,
+        }
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    ["messages", "input"].iter().any(|field| {
+        v.get(*field)
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(block_has_media))
+    })
+}
+
 fn conversation_key(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     for header in STICKY_HEADERS {
         if let Some(value) = headers.get(header).and_then(|v| v.to_str().ok()) {
@@ -4318,6 +4389,29 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
             .into_response();
     }
     let est_tokens = est_prompt_tokens(&body);
+    // Media requests route only to vision-capable backends; fail fast when
+    // the whole fleet is text-only (a queue wait could never end well).
+    let need_vision = body_needs_vision(&body);
+    if need_vision && !balancer.any_vision_backend().await {
+        push_recent(
+            &balancer.recent,
+            "vision",
+            &path,
+            StatusCode::BAD_REQUEST.as_u16(),
+            started.elapsed().as_millis() as u64,
+            req_model.as_deref(),
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": {
+                    "type": "no_vision_backend",
+                    "message": "the request carries images/video but no enabled backend accepts media"
+                }
+            })),
+        )
+            .into_response();
+    }
     if balancer.no_backend_fits(est_tokens).await {
         push_recent(
             &balancer.recent,
@@ -4346,6 +4440,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         est_tokens,
         None,
         req_model.as_deref(),
+        need_vision,
     )
     .await
     {
@@ -4407,6 +4502,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                         est_tokens,
                         None,
                         req_model.as_deref(),
+                        need_vision,
                     )
                     .await
                     {
@@ -4445,6 +4541,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                         est_tokens,
                         Some(excluded.as_str()),
                         req_model.as_deref(),
+                        need_vision,
                     )
                     .await
                     {
@@ -4479,6 +4576,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                             est_tokens,
                             None,
                             req_model.as_deref(),
+                            need_vision,
                         ),
                     )
                     .await
@@ -4542,15 +4640,18 @@ async fn reserve_with_queue(
     est_tokens: u32,
     exclude: Option<&str>,
     model: Option<&str>,
+    vision: bool,
 ) -> Option<(String, InflightGuard)> {
     if let Some(done) = balancer
-        .try_reserve_for(key, est_tokens, exclude, model)
+        .try_reserve_for(key, est_tokens, exclude, model, vision)
         .await
     {
         return Some(done);
     }
     let _queued = QueueGuard::enter(Arc::clone(balancer));
-    balancer.reserve_for(key, est_tokens, exclude, model).await
+    balancer
+        .reserve_for(key, est_tokens, exclude, model, vision)
+        .await
 }
 
 enum ForwardResult {
@@ -5095,7 +5196,7 @@ mod tests {
             let balancer = Arc::clone(&balancer);
             tokio::spawn(async move {
                 balancer
-                    .reserve_for(None, 0, None, None)
+                    .reserve_for(None, 0, None, None, false)
                     .await
                     .map(|(name, _guard)| name)
             })
@@ -5188,6 +5289,79 @@ mod tests {
     }
 
     #[test]
+    fn media_requests_are_detected_across_api_shapes() {
+        // OpenAI chat: image_url part.
+        assert!(body_needs_vision(
+            br#"{"model":"m","messages":[{"role":"user","content":[
+                {"type":"text","text":"look"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}]}"#
+        ));
+        // Anthropic: source block inside an image part.
+        assert!(body_needs_vision(
+            br#"{"model":"m","messages":[{"role":"user","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}]}]}"#
+        ));
+        // Responses API: input_image typed part.
+        assert!(body_needs_vision(
+            br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"..."}]}]}"#
+        ));
+        // Plain text stays on every node.
+        assert!(!body_needs_vision(
+            br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#
+        ));
+        // A tool-result echo that merely mentions media keys is not media.
+        assert!(!body_needs_vision(
+            br#"{"model":"m","messages":[
+                {"role":"user","content":"text"},
+                {"role":"tool","content":[{"type":"text","text":"image_url data"}]}]}"#
+        ));
+        assert!(!body_needs_vision(br#"not json"#));
+    }
+
+    #[tokio::test]
+    async fn media_requests_land_only_on_vision_backends() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"vision","base_url":"http://v.test","default_slots":4,"vision":true},
+                {"name":"textonly","base_url":"http://t.test","default_slots":4}
+            ]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        set(&balancer, "vision", 4, 0).await;
+        set(&balancer, "textonly", 4, 0).await;
+
+        let (name, guard) = balancer
+            .try_reserve_for(None, 100, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(name, "vision", "media goes to the vision-capable node");
+        drop(guard);
+
+        let (name, _g) = balancer
+            .try_reserve_for(None, 100, None, None, false)
+            .await
+            .unwrap();
+        // Text keeps flowing to whichever node is emptiest — the vision flag
+        // never narrows plain requests.
+        assert!(name == "vision" || name == "textonly");
+        assert!(balancer.any_vision_backend().await);
+    }
+
+    #[test]
+    fn vision_flag_round_trips_through_the_config() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[
+                {"name":"a","base_url":"http://a.test","default_slots":2,"vision":true},
+                {"name":"b","base_url":"http://b.test","default_slots":2}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(cfg.backends[0].vision);
+        assert!(!cfg.backends[1].vision, "default is text-only");
+    }
+
+    #[test]
     fn context_slot_rules_are_validated() {
         let cfg: Config = serde_json::from_str(
             r#"{"backends":[{"name":"x","base_url":"http://x.test","default_slots":4,
@@ -5227,7 +5401,7 @@ mod tests {
         }
 
         let (name, guard) = balancer
-            .try_reserve_for(None, 0, None, Some("model-a"))
+            .try_reserve_for(None, 0, None, Some("model-a"), false)
             .await
             .unwrap();
         assert_eq!(name, "a");
@@ -5235,7 +5409,7 @@ mod tests {
             let balancer = Arc::clone(&balancer);
             tokio::spawn(async move {
                 balancer
-                    .reserve_for(None, 0, None, Some("model-a"))
+                    .reserve_for(None, 0, None, Some("model-a"), false)
                     .await
                     .map(|(name, _guard)| name)
             })
@@ -5549,19 +5723,19 @@ mod tests {
             states.get_mut("zeus").unwrap().models = vec!["qwen3.8-27b".into()];
         }
         let (name, guard) = balancer
-            .try_reserve_for(None, 1_000, None, Some("qwen3.8-27b"))
+            .try_reserve_for(None, 1_000, None, Some("qwen3.8-27b"), false)
             .await
             .unwrap();
         assert_eq!(name, "zeus");
         drop(guard);
         let (name, guard) = balancer
-            .try_reserve_for(None, 1_000, None, Some("qwen3.8-flash-next"))
+            .try_reserve_for(None, 1_000, None, Some("qwen3.8-flash-next"), false)
             .await
             .unwrap();
         assert_eq!(name, "atlant");
         drop(guard);
         assert!(balancer
-            .try_reserve_for(None, 1_000, None, Some("qwen3.8-2.4T"))
+            .try_reserve_for(None, 1_000, None, Some("qwen3.8-2.4T"), false)
             .await
             .is_none());
         assert!(balancer.model_served("qwen3.8-27b").await);
@@ -5589,7 +5763,7 @@ mod tests {
         }
         assert!(balancer.model_served("qwen3.8-27b").await);
         let (name, guard) = balancer
-            .try_reserve_for(None, 1_000, None, Some("qwen3.8-27b"))
+            .try_reserve_for(None, 1_000, None, Some("qwen3.8-27b"), false)
             .await
             .unwrap();
         assert_eq!(name, "zeus");
@@ -5632,11 +5806,11 @@ mod tests {
         // The label only groups the dashboard; it must not make a backend
         // eligible for a model it does not advertise.
         assert!(balancer
-            .try_reserve_for(None, 1_000, None, Some("shared"))
+            .try_reserve_for(None, 1_000, None, Some("shared"), false)
             .await
             .is_none());
         let (name, guard) = balancer
-            .try_reserve_for(None, 1_000, None, Some("real-a"))
+            .try_reserve_for(None, 1_000, None, Some("real-a"), false)
             .await
             .unwrap();
         assert_eq!(name, "a");
@@ -5666,7 +5840,7 @@ mod tests {
         assert!(served.contains(&"atlant-model".to_string()));
         assert!(!served.contains(&"zeus-model".to_string()));
         assert!(balancer
-            .try_reserve_for(None, 1_000, None, Some("zeus-model"))
+            .try_reserve_for(None, 1_000, None, Some("zeus-model"), false)
             .await
             .is_none());
         // A disabled node neither keeps the fleet "usable" nor makes a prompt

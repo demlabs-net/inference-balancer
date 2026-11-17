@@ -593,9 +593,10 @@ function updateCard(name, e, hb, nowSec) {
       ` · hit <b>${pct(hit)}</b> ${hitLabel}` +
       ` · ${extraLabel} <b>${pct(pcie)}</b> · done <b>${compact(served)}</b>` +
       (typeof kv === "number" ? ` · KV <b>${pct(kv)}</b>` : "") +
+      (hb.vision ? ` · vision` : "") +
       ((hb.context_slots || []).map(r => ` · ≥${compact(r.min_tokens)}tok <b>${r.busy}/${r.slots}</b>`).join(""));
   byId("ml-" + name).title = enabled
-    ? "TPS is the latest engine aggregate (about one poll interval; TensorFold includes speculative draft work). Exact per-request output TPS is in the Requests log. Slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node. ≥Ntok k/n: requests with an estimated context of N tokens or more share only n of this node's slots (a context_slots rule)."
+    ? "TPS is the latest engine aggregate (about one poll interval; TensorFold includes speculative draft work). Exact per-request output TPS is in the Requests log. Slot chips show per-request rates, or an aggregate split when the engine exposes only per-slot state. Prefill is 0 while idle. q = waiting + actual over-capacity; solo = Strata's solo path (within capacity). done counts only this node. vision marks a node that accepts image/video requests. ≥Ntok k/n: requests with an estimated context of N tokens or more share only n of this node's slots (a context_slots rule)."
     : "";
 
   const hm = hwMetrics(e);

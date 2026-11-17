@@ -1,0 +1,46 @@
+[
+ {
+  "tag": "mac-strata-256k",
+  "tokens": 4800,
+  "clients": 1,
+  "prompt_tokens": 4800,
+  "decode_med": NaN,
+  "ttft_med": NaN,
+  "aggregate_med": 0.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     NaN
+    ],
+    "ttft": [
+     NaN
+    ],
+    "aggregate": 0.0,
+    "prompt_tokens": 4800
+   }
+  ]
+ },
+ {
+  "tag": "mac-strata-256k",
+  "tokens": 19000,
+  "clients": 1,
+  "prompt_tokens": 19000,
+  "decode_med": NaN,
+  "ttft_med": NaN,
+  "aggregate_med": 0.0,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     NaN
+    ],
+    "ttft": [
+     NaN
+    ],
+    "aggregate": 0.0,
+    "prompt_tokens": 19000
+   }
+  ]
+ }
+]

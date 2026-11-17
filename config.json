@@ -1,4 +1,5 @@
 {
+  "admin_password": "KotoLyzator@3000",
   "listen": "0.0.0.0",
   "port": 20129,
   "poll_interval_s": 1.0,
@@ -15,20 +16,21 @@
       "default_slots": 2,
       "kind": "strata",
       "label": "qwen3.8-flash-next",
-      "hw_url": "http://127.0.0.1:20129/hw/local"
+      "vision": true
     },
     {
       "name": "zeus",
-      "base_url": "http://10.0.33.2:8095",
+      "base_url": "http://127.0.0.1:8095",
       "default_slots": 2,
       "kind": "vllm",
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
       "enabled": true,
       "priority": 100,
-      "hw_url": "http://10.0.33.2:8098/hw",
-      "requests_url": "http://10.0.33.2:8098/requests",
-      "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}"
+      "hw_url": "http://127.0.0.1:8098/hw",
+      "requests_url": "http://127.0.0.1:8098/requests",
+      "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}",
+      "vision": false
     },
     {
       "name": "spark",
@@ -45,27 +47,23 @@
       "unified_memory": true,
       "hw_url": "http://10.0.33.2:8097/hw",
       "requests_url": "http://10.0.33.2:8097/requests",
-      "telemetry_token": "${SPARK_TELEMETRY_TOKEN}"
+      "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
+      "vision": false
     },
     {
       "name": "Mira Mac Studio",
-      "base_url": "http://10.0.33.4:8001",
-      "default_slots": 1,
-      "kind": "mlx-vlm",
-      "label": "qwen3.8-flash-next",
-      "api_key": "${MAC_OMLX_API_KEY}",
-      "max_context": 65536,
-      "unified_memory": true,
+      "base_url": "http://10.0.44.4:8010",
+      "default_slots": 2,
+      "kind": "vllm",
+      "label": "qwen3.8-27b-lr",
+      "max_context": 32768,
       "priority": 10,
-      "hw_url": "http://10.0.33.4:8099/hw",
-      "requests_url": "http://10.0.33.4:8099/requests",
+      "api_key": "${MAC_MTPLX_API_KEY}",
+      "unified_memory": true,
+      "hw_url": "http://10.0.44.4:8099/hw",
+      "requests_url": "http://10.0.44.4:8099/requests",
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
-      "context_slots": [
-        {
-          "min_tokens": 32768,
-          "slots": 1
-        }
-      ]
+      "vision": false
     }
   ]
 }
