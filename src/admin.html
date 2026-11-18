@@ -95,6 +95,7 @@
 <div class="tabs">
   <button class="tab active" data-tab="nodes">Nodes</button>
   <button class="tab" data-tab="settings">Settings</button>
+  <button class="tab" data-tab="users">Users &amp; tokens</button>
   <button class="tab" data-tab="diagnostics">Diagnostics</button>
   <button class="tab" data-tab="help">Help</button>
 </div>
@@ -208,6 +209,64 @@
         <button id="useRawBtn" class="primary">use this JSON</button>
       </div>
       <div id="rawErr" class="errbox"></div>
+    </div>
+  </section>
+
+  <!-- USERS & TOKENS -->
+  <section id="tab-users" style="display:none">
+    <div class="panel">
+      <div class="row">
+        <h2 style="margin:0 auto 0 0">Client authentication</h2>
+        <span class="muted">fleet-wide · applied without a restart</span>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>Mode
+          <select id="authMode">
+            <option value="open">open — no token required (tokens still recognised)</option>
+            <option value="token">token — every call needs an API token</option>
+          </select>
+        </label>
+        <button class="primary" id="saveAuthModeBtn">apply</button>
+        <span class="muted" id="authModeHint"></span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="row">
+        <h2 style="margin:0 auto 0 0">Users</h2>
+        <input id="newUserName" placeholder="name (login-like)" size="18">
+        <input id="newUserDisplay" placeholder="display name" size="20">
+        <button id="addUserBtn">add user</button>
+      </div>
+      <table style="margin-top:8px"><thead><tr>
+        <th>user</th><th>display</th><th>enabled</th><th>tokens</th><th>used today</th><th></th>
+      </tr></thead><tbody id="userRows"></tbody></table>
+    </div>
+
+    <div class="panel">
+      <div class="row">
+        <h2 style="margin:0 auto 0 0">Tokens</h2>
+        <span class="muted">secrets are shown once at creation; only a hint is stored</span>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>user <select id="tokUser"><option value="">— unassigned —</option></select></label>
+        <input id="tokNote" placeholder="note" size="16">
+        <label>models <input id="tokModels" placeholder="qwen3.8-* (empty = all)" size="20"></label>
+        <label>nodes <input id="tokBackends" placeholder="atlant,zeus (empty = all)" size="18"></label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label>rpm <input id="tokRpm" type="number" min="0" placeholder="0" style="width:70px"></label>
+        <label>concurrency <input id="tokConc" type="number" min="0" placeholder="0" style="width:70px"></label>
+        <label>tokens/day <input id="tokDay" type="number" min="0" placeholder="0" style="width:100px"></label>
+        <label>tokens/month <input id="tokMonth" type="number" min="0" placeholder="0" style="width:100px"></label>
+        <label><input type="checkbox" id="tokAdmin"> admin (may open this admin with the token)</label>
+        <button class="primary" id="createTokenBtn">create token</button>
+      </div>
+      <table style="margin-top:10px"><thead><tr>
+        <th>hint</th><th>user</th><th>note</th><th>enabled</th><th>models</th><th>nodes</th>
+        <th>rpm</th><th>conc</th><th>today</th><th>month</th><th>last used</th><th></th>
+      </tr></thead><tbody id="tokenRows"></tbody></table>
+      <div id="tokenSecret" class="okbox" style="display:none;margin-top:8px"></div>
     </div>
   </section>
 
@@ -579,12 +638,172 @@ function activateTab(name) {
   const btn = Array.from(document.querySelectorAll("[data-tab]")).find((b) => b.dataset.tab === name);
   if (!btn) return;
   document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-  for (const id of ["nodes", "settings", "diagnostics", "help"]) {
+  for (const id of ["nodes", "settings", "users", "diagnostics", "help"]) {
     $("#tab-" + id).style.display = name === id ? "" : "none";
   }
+  if (name === "users") loadUsers();
 }
 document.querySelectorAll("[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => { activateTab(btn.dataset.tab); if (location.hash !== "#" + btn.dataset.tab) history.replaceState(null, "", "#" + btn.dataset.tab); });
+});
+
+// ── users & tokens ──────────────────────────────────────────────────────
+let usersData = null;
+
+function splitList(text) {
+  return String(text || "").split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+function numOrZero(text) {
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function tokenRow(t) {
+  return `<tr>
+    <td><code>${esc(t.hint)}</code></td>
+    <td>${esc(t.user || "—")}</td>
+    <td class="muted">${esc(t.note || "")}</td>
+    <td class="${t.enabled ? "ok" : "bad"}">${t.enabled ? "on" : "off"}</td>
+    <td class="muted">${esc((t.models || []).join(", ") || "all")}</td>
+    <td class="muted">${esc((t.backends || []).join(", ") || "all")}</td>
+    <td>${t.rpm || "—"}</td>
+    <td>${t.concurrency || "—"}</td>
+    <td>${(t.day && t.day.tokens) || 0}</td>
+    <td>${(t.month && t.month.tokens) || 0}</td>
+    <td class="muted">${esc(t.last_used || "—")}</td>
+    <td class="row">
+      <button data-token-toggle="${esc(t.id)}" data-enabled="${t.enabled ? "0" : "1"}">${t.enabled ? "disable" : "enable"}</button>
+      <button data-token-rotate="${esc(t.id)}">rotate</button>
+      <button class="danger" data-token-delete="${esc(t.id)}">delete</button>
+    </td></tr>`;
+}
+
+function showSecret(label, token) {
+  const box = $("#tokenSecret");
+  box.style.display = "block";
+  box.innerHTML = `<b>${esc(label)}</b> <code>${esc(token)}</code> <button id="copySecretBtn">copy</button> <span class="muted">shown once — store it now</span>`;
+  $("#copySecretBtn").addEventListener("click", () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(token);
+    toast("token copied");
+  });
+}
+
+async function loadUsers() {
+  if (!state || !state.store || !state.store.bucket) {
+    $("#userRows").innerHTML = '<tr><td colspan="6" class="muted">this balancer runs without a shared store: users and tokens are unavailable</td></tr>';
+    $("#tokenRows").innerHTML = '<tr><td colspan="12" class="muted">—</td></tr>';
+    return;
+  }
+  try {
+    usersData = await api("/api/admin/users");
+  } catch (e) {
+    showErr("cannot load users: " + (e.message || e));
+    return;
+  }
+  const mode = usersData.auth_mode || "open";
+  $("#authMode").value = mode;
+  $("#authModeHint").textContent = mode === "token" ? "every call needs a token" : "anonymous calls are allowed; recognised tokens still get their limits";
+  const users = usersData.users || [];
+  const select = $("#tokUser");
+  const keep = select.value;
+  select.innerHTML = '<option value="">— unassigned —</option>' +
+    users.map((u) => `<option value="${esc(u.name)}">${esc(u.display || u.name)}</option>`).join("");
+  select.value = keep;
+
+  $("#userRows").innerHTML = users.map((u) => {
+    const used = (u.tokens || []).reduce((sum, t) => sum + ((t.day && t.day.tokens) || 0), 0);
+    return `<tr>
+      <td>${esc(u.name)}</td>
+      <td class="muted">${esc(u.display || "")}</td>
+      <td class="${u.enabled ? "ok" : "bad"}">${u.enabled ? "on" : "off"}</td>
+      <td>${(u.tokens || []).length}</td>
+      <td>${used}</td>
+      <td class="row">
+        <button data-user-toggle="${esc(u.name)}" data-enabled="${u.enabled ? "0" : "1"}">${u.enabled ? "disable" : "enable"}</button>
+        <button class="danger" data-user-delete="${esc(u.name)}">delete</button>
+      </td></tr>`;
+  }).join("") || '<tr><td colspan="6" class="muted">no users yet</td></tr>';
+
+  const rows = [];
+  for (const u of users) for (const t of (u.tokens || [])) rows.push(tokenRow(t));
+  for (const t of (usersData.unassigned || [])) rows.push(tokenRow(t));
+  $("#tokenRows").innerHTML = rows.join("") || '<tr><td colspan="12" class="muted">no tokens yet</td></tr>';
+}
+
+$("#saveAuthModeBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/admin/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: $("#authMode").value }) });
+    showOk("auth mode applied fleet-wide");
+    loadUsers();
+  } catch (e) {
+    showErr(e.message || String(e));
+  }
+});
+
+$("#addUserBtn").addEventListener("click", async () => {
+  const name = $("#newUserName").value.trim();
+  if (!name) { toast("a user needs a name", true); return; }
+  try {
+    await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, display: $("#newUserDisplay").value.trim() || null, enabled: true }) });
+    $("#newUserName").value = "";
+    $("#newUserDisplay").value = "";
+    showOk("user added");
+    loadUsers();
+  } catch (e) {
+    showErr(e.message || String(e));
+  }
+});
+
+$("#createTokenBtn").addEventListener("click", async () => {
+  const body = {
+    user: $("#tokUser").value || null,
+    note: $("#tokNote").value.trim() || null,
+    models: splitList($("#tokModels").value),
+    backends: splitList($("#tokBackends").value),
+    rpm: numOrZero($("#tokRpm").value),
+    concurrency: numOrZero($("#tokConc").value),
+    daily_tokens: numOrZero($("#tokDay").value),
+    monthly_tokens: numOrZero($("#tokMonth").value),
+    admin: $("#tokAdmin").checked,
+  };
+  try {
+    const res = await api("/api/admin/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    showSecret("token for " + (body.user || "unassigned"), res.token);
+    $("#tokNote").value = "";
+    loadUsers();
+  } catch (e) {
+    showErr(e.message || String(e));
+  }
+});
+
+document.addEventListener("click", async (event) => {
+  const el = event.target.closest("button");
+  if (!el) return;
+  try {
+    if (el.dataset.tokenToggle) {
+      await api("/api/admin/tokens/" + encodeURIComponent(el.dataset.tokenToggle), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: el.dataset.enabled === "1" }) });
+      loadUsers();
+    } else if (el.dataset.tokenRotate) {
+      const res = await api("/api/admin/tokens/" + encodeURIComponent(el.dataset.tokenRotate) + "/rotate", { method: "POST" });
+      showSecret("new secret", res.token);
+      loadUsers();
+    } else if (el.dataset.tokenDelete) {
+      if (!confirm("delete this token? its secret stops working immediately")) return;
+      await api("/api/admin/tokens/" + encodeURIComponent(el.dataset.tokenDelete), { method: "DELETE" });
+      loadUsers();
+    } else if (el.dataset.userToggle) {
+      const user = (usersData.users || []).find((u) => u.name === el.dataset.userToggle);
+      await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1" }) });
+      loadUsers();
+    } else if (el.dataset.userDelete) {
+      if (!confirm("delete this user? their tokens stay but become user-less")) return;
+      await api("/api/admin/users/" + encodeURIComponent(el.dataset.userDelete), { method: "DELETE" });
+      loadUsers();
+    }
+  } catch (e) {
+    showErr(e.message || String(e));
+  }
 });
 
 $("#addNodeBtn").addEventListener("click", () => openEditor(null));

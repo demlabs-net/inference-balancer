@@ -242,7 +242,7 @@
       </div>
       <div id="tab-requests">
         <div class="log"><table>
-          <thead><tr><th>time</th><th>model</th><th>engine</th><th>prompt</th><th>out</th><th>tok/s</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM logs show &#8212; and the model-level prefix hit is in Models">hit</th><th>finish</th></tr></thead>
+          <thead><tr><th>time</th><th>model</th><th>engine</th><th title="client IP; X-Forwarded-For only when the balancer trusts it">ip</th><th>user</th><th>prompt</th><th>out</th><th>tok/s</th><th title="per-request cache hit where the engine exposes it; TensorFold/vLLM logs show &#8212; and the model-level prefix hit is in Models">hit</th><th>finish</th></tr></thead>
           <tbody id="reqlog"></tbody>
         </table></div>
       </div>
@@ -887,9 +887,30 @@ function updateLive(entries, engineModel) {
 
 function updateLogs(data, engineModel) {
   const rows = [];
+  // Client identity (IP / user / token hint) is recorded by the balancer, not
+  // by the engines: attach the nearest balancer row for the same backend
+  // within 5 s, so engine-side telemetry still shows who asked.
+  const identityIndex = new Map();
+  for (const r of (data.recent || [])) {
+    if (!r.client_ip && !r.user && !r.token_hint) continue;
+    const bucket = identityIndex.get(r.backend) || [];
+    bucket.push(r);
+    identityIndex.set(r.backend, bucket);
+  }
+  const takeIdentity = (backend, at) => {
+    const bucket = identityIndex.get(backend);
+    if (!bucket || !Array.isArray(bucket)) return null;
+    let best = null;
+    let bestDelta = Infinity;
+    for (const r of bucket) {
+      const delta = Math.abs((r.at || 0) - (at || 0));
+      if (delta < bestDelta && delta <= 5) { best = r; bestDelta = delta; }
+    }
+    return best;
+  };
   for (const [name, e] of Object.entries(data.engines || {})) {
     for (const r of ((e.metrics && e.metrics.requests) || [])) {
-      rows.push({ name, model: engineModel[name] || "—", r });
+      rows.push({ name, model: engineModel[name] || "—", r, ident: takeIdentity(name, r.time) });
     }
   }
   // vLLM/OpenAI engines have no per-request telemetry. The balancer itself
@@ -909,6 +930,7 @@ function updateLogs(data, engineModel) {
     if (p !== "/v1/chat/completions" && p !== "/v1/messages") continue;
     rows.push({
       proxy: true, name: r.backend, model: r.model || engineModel[r.backend] || "—",
+      ident: r,
       r: { time: r.at, prompt_tokens: r.prompt_tokens ?? null, output_tokens: r.output_tokens ?? null,
            decode_tok_s: r.decode_tok_s ?? null, hit_rate: null, duration_s: (r.ms || 0) / 1000,
            finish: r.finish || (r.status ? "HTTP " + r.status : "—"),
@@ -917,7 +939,7 @@ function updateLogs(data, engineModel) {
     });
   }
   rows.sort((a, b) => (b.r.time || 0) - (a.r.time || 0));
-  $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r }) => {
+  $("#reqlog").innerHTML = rows.slice(0, 20).map(({ name, model, r, ident }) => {
     const mark = r.estimated ? "~" : "";
     const usageTitle = r.estimated ? "estimated from streamed deltas; the engine did not return usage" : "usage reported by the engine";
     const tpsTitle = (r.ttft_s != null ? `TTFT ${fmt(r.ttft_s, 2)} s; ` : "")
@@ -926,16 +948,25 @@ function updateLogs(data, engineModel) {
       ? "cache hit reported for this request"
       : r.proxy ? "per-request cache hit is not exposed by this engine; model-level prefix hit is in Models"
       : "no cache-hit sample for this request";
+    const ip = ident && ident.client_ip ? esc(ident.client_ip) : "—";
+    const who = ident && ident.user
+      ? esc(ident.user)
+      : ident && ident.token_hint ? esc(ident.token_hint) : "—";
+    const whoTitle = ident && ident.user
+      ? `user ${esc(ident.user)}${ident.token_id ? " · token " + esc(ident.token_hint || ident.token_id) : ""}`
+      : "anonymous call (no token)";
     return `<tr><td>${new Date((r.time || 0) * 1000).toLocaleTimeString()}</td>
       <td>${esc(model)}</td>
       <td><span class="eng ${esc(name)}">${esc(name)}</span></td>
+      <td class="muted" title="client address">${ip}</td>
+      <td class="muted" title="${whoTitle}">${who}</td>
       <td title="${r.prompt_estimated ? "estimated from the request body; the engine did not return usage" : usageTitle}">${esc(r.prompt_tokens == null ? "—" : (r.prompt_estimated ? "~" : "") + r.prompt_tokens)}</td>
       <td title="${usageTitle}">${esc(r.output_tokens == null ? "—" : mark + r.output_tokens)}</td>
       <td title="${tpsTitle}">${esc(r.decode_tok_s == null ? "—" : mark + fmt(r.decode_tok_s, 1))}</td>
       <td title="${hitTitle}">${esc(pct(r.hit_rate))}</td>
       <td class="finish ${esc((r.finish || "").split(" ")[0])}">${esc(r.finish || "—")}</td></tr>`;
   }).join("")
-    || `<tr><td colspan="8" style="color:var(--muted)">пока нет запросов</td></tr>`;
+    || `<tr><td colspan="10" style="color:var(--muted)">пока нет запросов</td></tr>`;
   $("#proxylog").innerHTML = (data.recent || []).slice(0, 20).map((r) =>
     `<div class="proxyline"><span>${new Date(r.at * 1000).toLocaleTimeString()}</span>
       <span><span class="eng ${esc(r.backend)}">${esc(r.backend)}</span></span>

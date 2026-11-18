@@ -29,6 +29,9 @@ use crate::{BackendCfg, Config};
 pub(crate) const DEFAULT_BUCKET: &str = "ib-config";
 const KEY_SETTINGS: &str = "settings";
 const KEY_BACKEND_PREFIX: &str = "backend.";
+const KEY_USER_PREFIX: &str = "user.";
+const KEY_TOKEN_PREFIX: &str = "token.";
+const KEY_USAGE_PREFIX: &str = "usage.";
 const CACHE_SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Bootstrap section of `config.json`: how to reach the shared store. Absent
@@ -63,6 +66,84 @@ fn default_true() -> bool {
     true
 }
 
+/// A person (or team) the fleet recognises. Tokens belong to a user; a token
+/// without one is still valid and shows as "anonymous".
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct UserCfg {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// A client credential. Only `sha256(secret)` is stored here; the secret is
+/// shown once when the admin creates the token.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct TokenCfg {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub hash: String,
+    /// `ib_1a2b…9f` — safe to show in lists and request rows.
+    #[serde(default)]
+    pub hint: String,
+    /// Model globs (`qwen3.8-*`); empty = every model the fleet serves.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Backend names this token may use; empty = every node.
+    #[serde(default)]
+    pub backends: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_tokens: Option<u64>,
+    /// May authenticate the admin UI/API when `admin.allow_token_auth` is on.
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<String>,
+}
+
+/// Token usage counters. Each node publishes its own absolute totals for a
+/// window; the fleet total is the sum of the per-node keys.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Usage {
+    #[serde(default)]
+    pub prompt: u64,
+    #[serde(default)]
+    pub completion: u64,
+    #[serde(default)]
+    pub requests: u64,
+}
+
+impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.prompt.saturating_add(self.completion)
+    }
+
+    pub fn add(&mut self, prompt: u64, completion: u64) {
+        self.prompt = self.prompt.saturating_add(prompt);
+        self.completion = self.completion.saturating_add(completion);
+        self.requests = self.requests.saturating_add(1);
+    }
+}
+
 /// Tunables that live in the bucket. Absent fields keep the bootstrap value.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Settings {
@@ -90,6 +171,9 @@ pub(crate) struct Settings {
     /// `open` (default) or `token` — the stage-2 client auth mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<String>,
+    /// Trust `X-Forwarded-For` for the client address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_forwarded_for: Option<bool>,
 }
 
 /// What the fleet agrees on right now.
@@ -97,11 +181,47 @@ pub(crate) struct Settings {
 pub(crate) struct Snapshot {
     pub settings: Settings,
     pub backends: BTreeMap<String, BackendCfg>,
+    pub users: BTreeMap<String, UserCfg>,
+    pub tokens: BTreeMap<String, TokenCfg>,
+    /// Per-node token usage, keyed by the full KV key
+    /// `usage.<node>.<token>.<window>`; the fleet total is the sum.
+    pub usage: BTreeMap<String, Usage>,
 }
 
 impl Snapshot {
     pub fn backend_order(&self) -> Vec<String> {
         self.backends.keys().cloned().collect()
+    }
+
+    /// Usage for one token and window summed over every node.
+    pub fn usage_total(&self, token: &str, window: &str) -> Usage {
+        self.usage_total_inner(None, token, window)
+    }
+
+    /// The same sum without one node's own published key: the caller holds
+    /// that node's live counter and must not count it twice.
+    pub fn usage_total_excluding(&self, node: &str, token: &str, window: &str) -> Usage {
+        self.usage_total_inner(Some(node), token, window)
+    }
+
+    fn usage_total_inner(&self, exclude_node: Option<&str>, token: &str, window: &str) -> Usage {
+        let suffix = format!(".{token}.{window}");
+        let own_prefix = exclude_node.map(|node| format!("{KEY_USAGE_PREFIX}{}.", entity_key("", node)));
+        let mut total = Usage::default();
+        for (key, usage) in &self.usage {
+            if !key.starts_with(KEY_USAGE_PREFIX) || !key.ends_with(&suffix) {
+                continue;
+            }
+            if let Some(prefix) = own_prefix.as_deref() {
+                if key.starts_with(prefix) {
+                    continue;
+                }
+            }
+            total.prompt = total.prompt.saturating_add(usage.prompt);
+            total.completion = total.completion.saturating_add(usage.completion);
+            total.requests = total.requests.saturating_add(usage.requests);
+        }
+        total
     }
 }
 
@@ -114,6 +234,8 @@ pub(crate) struct Status {
     pub error: Option<String>,
     pub revision: u64,
     pub backends: usize,
+    pub users: usize,
+    pub tokens: usize,
     pub settings_present: bool,
     pub cache_path: Option<String>,
 }
@@ -204,6 +326,8 @@ impl Store {
             error: None,
             revision: 0,
             backends: snapshot.backends.len(),
+            users: snapshot.users.len(),
+            tokens: snapshot.tokens.len(),
             settings_present: snapshot.settings.auth_mode.is_some()
                 || snapshot.settings.poll_interval_s.is_some()
                 || snapshot.settings.peers.is_some(),
@@ -309,6 +433,66 @@ impl Store {
         Ok(rev)
     }
 
+    /// Create or replace a user.
+    pub async fn put_user(&self, user: &UserCfg) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(user)?;
+        Ok(self
+            .kv
+            .put(user_key(&user.name), bytes::Bytes::from(value))
+            .await
+            .context("store: put user")?)
+    }
+
+    pub async fn delete_user(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_key(&user_key(name), "user").await
+    }
+
+    /// Create or replace a token. `hash` is sha256(secret) hex — the caller
+    /// generates the secret and shows it once.
+    pub async fn put_token(&self, token: &TokenCfg) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(token)?;
+        Ok(self
+            .kv
+            .put(token_key(&token.id), bytes::Bytes::from(value))
+            .await
+            .context("store: put token")?)
+    }
+
+    pub async fn delete_token(&self, id: &str) -> anyhow::Result<()> {
+        self.delete_key(&token_key(id), "token").await
+    }
+
+    /// Publish this node's absolute usage for a token and window. Each node
+    /// owns its own key, so there is no read-modify-write race between them.
+    pub async fn put_usage(
+        &self,
+        node: &str,
+        token: &str,
+        window: &str,
+        usage: &Usage,
+    ) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(usage)?;
+        Ok(self
+            .kv
+            .put(usage_key(node, token, window), bytes::Bytes::from(value))
+            .await
+            .context("store: put usage")?)
+    }
+
+    async fn delete_key(&self, key: &str, what: &str) -> anyhow::Result<()> {
+        match self.kv.delete(key.to_string()).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let text = err.to_string().to_ascii_lowercase();
+                if text.contains("not found") || text.contains("no keys") {
+                    Ok(())
+                } else {
+                    Err(anyhow!("store: delete {what}: {err}"))
+                }
+            }
+        }
+    }
+
     /// Diff a full config against the bucket and write only what changed.
     /// Returns the number of writes.
     pub async fn sync_config(&self, cfg: &Config) -> anyhow::Result<usize> {
@@ -336,7 +520,11 @@ impl Store {
                 writes += 1;
             }
         }
-        let settings = settings_from_config(cfg);
+        let mut settings = settings_from_config(cfg);
+        // Host/fleet-only settings the admin config editor does not carry:
+        // keep whatever the bucket already says instead of wiping it.
+        settings.auth_mode = current.settings.auth_mode.clone();
+        settings.trust_forwarded_for = current.settings.trust_forwarded_for;
         let changed = serde_json::to_value(&settings)? != serde_json::to_value(&current.settings)?;
         if changed {
             self.put_settings(&settings).await?;
@@ -376,6 +564,8 @@ impl Store {
                                         let mut status = self.inner.status.write().unwrap();
                                         status.revision = entry.revision;
                                         status.backends = snapshot.backends.len();
+                                        status.users = snapshot.users.len();
+                                        status.tokens = snapshot.tokens.len();
                                     }
                                     changed
                                 };
@@ -436,13 +626,13 @@ fn node_id(section: &StoreSection) -> String {
 /// token, so a display name like "Mira Mac Studio" is slugged and tagged with a
 /// short hash (uniqueness) instead of being used verbatim. The real name lives
 /// inside the value, so lookups never depend on the key text.
-fn backend_key(name: &str) -> String {
+fn entity_key(prefix: &str, name: &str) -> String {
     let safe = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if safe {
-        return format!("{KEY_BACKEND_PREFIX}{name}");
+        return format!("{prefix}{name}");
     }
     let slug: String = name
         .chars()
@@ -462,7 +652,24 @@ fn backend_key(name: &str) -> String {
         let bytes = hasher.finalize();
         bytes[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    format!("{KEY_BACKEND_PREFIX}{slug}-{digest}")
+    format!("{prefix}{slug}-{digest}")
+}
+
+fn backend_key(name: &str) -> String {
+    entity_key(KEY_BACKEND_PREFIX, name)
+}
+
+fn user_key(name: &str) -> String {
+    entity_key(KEY_USER_PREFIX, name)
+}
+
+fn token_key(id: &str) -> String {
+    entity_key(KEY_TOKEN_PREFIX, id)
+}
+
+fn usage_key(node: &str, token: &str, window: &str) -> String {
+    let node = entity_key("", node);
+    format!("{KEY_USAGE_PREFIX}{node}.{token}.{window}")
 }
 
 fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
@@ -480,27 +687,91 @@ fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
             }
         }
     }
-    let Some(key_name) = key.strip_prefix(KEY_BACKEND_PREFIX) else {
-        return false;
-    };
-    match serde_json::from_slice::<BackendCfg>(value) {
-        Ok(mut backend) => {
-            if backend.name.is_empty() {
-                backend.name = key_name.to_string();
+    if key.starts_with(KEY_BACKEND_PREFIX)
+        || key.starts_with(KEY_USER_PREFIX)
+        || key.starts_with(KEY_TOKEN_PREFIX)
+        || key.starts_with(KEY_USAGE_PREFIX)
+    {
+        return key_backend(snapshot, key, value);
+    }
+    false
+}
+
+fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
+    if let Some(key_name) = key.strip_prefix(KEY_BACKEND_PREFIX) {
+        match serde_json::from_slice::<BackendCfg>(value) {
+            Ok(mut backend) => {
+                if backend.name.is_empty() {
+                    backend.name = key_name.to_string();
+                }
+                let name = backend.name.clone();
+                let same = snapshot
+                    .backends
+                    .get(&name)
+                    .is_some_and(|old| backend_equivalent(old, &backend));
+                snapshot.backends.insert(name, backend);
+                return !same;
             }
-            let name = backend.name.clone();
-            let same = snapshot
-                .backends
-                .get(&name)
-                .is_some_and(|old| backend_equivalent(old, &backend));
-            snapshot.backends.insert(name, backend);
-            !same
-        }
-        Err(err) => {
-            eprintln!("[balancer] store: backend {key_name} is not valid JSON: {err}");
-            false
+            Err(err) => {
+                eprintln!("[balancer] store: backend {key_name} is not valid JSON: {err}");
+                return false;
+            }
         }
     }
+    if let Some(key_name) = key.strip_prefix(KEY_USER_PREFIX) {
+        match serde_json::from_slice::<UserCfg>(value) {
+            Ok(mut user) => {
+                if user.name.is_empty() {
+                    user.name = key_name.to_string();
+                }
+                let name = user.name.clone();
+                let same = snapshot
+                    .users
+                    .get(&name)
+                    .is_some_and(|old| old == &user);
+                snapshot.users.insert(name, user);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: user {key_name} is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
+    if let Some(key_name) = key.strip_prefix(KEY_TOKEN_PREFIX) {
+        match serde_json::from_slice::<TokenCfg>(value) {
+            Ok(mut token) => {
+                if token.id.is_empty() {
+                    token.id = key_name.to_string();
+                }
+                let id = token.id.clone();
+                let same = snapshot
+                    .tokens
+                    .get(&id)
+                    .is_some_and(|old| old == &token);
+                snapshot.tokens.insert(id, token);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: token {key_name} is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
+    if key.starts_with(KEY_USAGE_PREFIX) {
+        match serde_json::from_slice::<Usage>(value) {
+            Ok(usage) => {
+                let same = snapshot.usage.get(key).is_some_and(|old| old == &usage);
+                snapshot.usage.insert(key.to_string(), usage);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: usage {key} is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
@@ -508,20 +779,36 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
         snapshot.settings = Settings::default();
         return true;
     }
-    if !key.starts_with(KEY_BACKEND_PREFIX) {
-        return false;
+    if key.starts_with(KEY_USAGE_PREFIX) {
+        return snapshot.usage.remove(key).is_some();
     }
     // The key is derived from the name (slugged when needed), so match the
     // stored entries by their own key rather than parsing the suffix.
-    let victim = snapshot
-        .backends
-        .keys()
-        .find(|name| backend_key(name) == key)
-        .cloned();
-    match victim {
-        Some(name) => snapshot.backends.remove(&name).is_some(),
-        None => false,
+    if key.starts_with(KEY_BACKEND_PREFIX) {
+        let victim = snapshot
+            .backends
+            .keys()
+            .find(|name| backend_key(name) == key)
+            .cloned();
+        return victim.and_then(|name| snapshot.backends.remove(&name)).is_some();
     }
+    if key.starts_with(KEY_USER_PREFIX) {
+        let victim = snapshot
+            .users
+            .keys()
+            .find(|name| user_key(name) == key)
+            .cloned();
+        return victim.and_then(|name| snapshot.users.remove(&name)).is_some();
+    }
+    if key.starts_with(KEY_TOKEN_PREFIX) {
+        let victim = snapshot
+            .tokens
+            .keys()
+            .find(|id| token_key(id) == key)
+            .cloned();
+        return victim.and_then(|id| snapshot.tokens.remove(&id)).is_some();
+    }
+    false
 }
 
 /// Two backend configs are the same when their JSON is the same; a change in
@@ -543,6 +830,7 @@ pub(crate) fn settings_from_config(cfg: &Config) -> Settings {
         dashboard_token: cfg.dashboard_token.clone(),
         peers: Some(cfg.peers.clone()),
         auth_mode: None,
+        trust_forwarded_for: Some(cfg.trust_forwarded_for),
     }
 }
 
@@ -584,13 +872,23 @@ fn load_cache(path: &Path) -> Option<Snapshot> {
     #[derive(Deserialize)]
     struct Cached {
         settings: Settings,
+        #[serde(default)]
         backends: BTreeMap<String, BackendCfg>,
+        #[serde(default)]
+        users: BTreeMap<String, UserCfg>,
+        #[serde(default)]
+        tokens: BTreeMap<String, TokenCfg>,
+        #[serde(default)]
+        usage: BTreeMap<String, Usage>,
     }
     let raw = std::fs::read(path).ok()?;
     let cached: Cached = serde_json::from_slice(&raw).ok()?;
     Some(Snapshot {
         settings: cached.settings,
         backends: cached.backends,
+        users: cached.users,
+        tokens: cached.tokens,
+        usage: cached.usage,
     })
 }
 
@@ -602,10 +900,16 @@ fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()> {
     struct Cached<'a> {
         settings: &'a Settings,
         backends: &'a BTreeMap<String, BackendCfg>,
+        users: &'a BTreeMap<String, UserCfg>,
+        tokens: &'a BTreeMap<String, TokenCfg>,
+        usage: &'a BTreeMap<String, Usage>,
     }
     let body = serde_json::to_vec_pretty(&Cached {
         settings: &snapshot.settings,
         backends: &snapshot.backends,
+        users: &snapshot.users,
+        tokens: &snapshot.tokens,
+        usage: &snapshot.usage,
     })?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
@@ -681,6 +985,79 @@ mod tests {
         assert!(snapshot.backends.contains_key("Mira Mac Studio"));
         assert!(remove_entry(&mut snapshot, &key));
         assert!(!snapshot.backends.contains_key("Mira Mac Studio"));
+    }
+
+    #[test]
+    fn users_and_tokens_round_trip_and_delete() {
+        let mut snapshot = Snapshot::default();
+        let user: UserCfg =
+            serde_json::from_str(r#"{"name":"Alice Smith","enabled":true}"#).unwrap();
+        let key = user_key("Alice Smith");
+        assert!(key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
+        assert!(apply_entry(
+            &mut snapshot,
+            &key,
+            &serde_json::to_vec(&user).unwrap()
+        ));
+        assert_eq!(snapshot.users.len(), 1);
+
+        let token: TokenCfg = serde_json::from_str(
+            r#"{"id":"abc123","user":"Alice Smith","hash":"ff","hint":"ib_1a2b…9f"}"#,
+        )
+        .unwrap();
+        assert!(apply_entry(
+            &mut snapshot,
+            &token_key("abc123"),
+            &serde_json::to_vec(&token).unwrap()
+        ));
+        assert_eq!(snapshot.tokens.len(), 1);
+
+        assert!(remove_entry(&mut snapshot, &token_key("abc123")));
+        assert!(remove_entry(&mut snapshot, &key));
+        assert!(snapshot.tokens.is_empty() && snapshot.users.is_empty());
+    }
+
+    #[test]
+    fn usage_totals_sum_across_nodes_and_windows() {
+        let mut snapshot = Snapshot::default();
+        let a = Usage {
+            prompt: 10,
+            completion: 5,
+            requests: 1,
+        };
+        let b = Usage {
+            prompt: 20,
+            completion: 7,
+            requests: 2,
+        };
+        for (node, token, window, usage) in [
+            ("atlant", "tok1", "2026-11-18", &a),
+            ("zeus", "tok1", "2026-11-18", &b),
+            ("zeus", "tok2", "2026-11-18", &b),
+            ("zeus", "tok1", "2026-11", &b),
+        ] {
+            let key = usage_key(node, token, window);
+            assert!(key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
+            assert!(apply_entry(&mut snapshot, &key, &serde_json::to_vec(usage).unwrap()));
+        }
+        let total = snapshot.usage_total("tok1", "2026-11-18");
+        assert_eq!(
+            total,
+            Usage {
+                prompt: 30,
+                completion: 12,
+                requests: 3
+            }
+        );
+        assert_eq!(total.tokens(), 42);
+        // A different token or window is not mixed in.
+        assert_eq!(snapshot.usage_total("tok2", "2026-11-18").requests, 2);
+        assert_eq!(snapshot.usage_total("tok1", "2026-11").requests, 2);
+        assert_eq!(snapshot.usage_total("tok1", "2026-12").requests, 0);
     }
 
     #[test]

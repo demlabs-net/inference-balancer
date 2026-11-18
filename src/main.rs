@@ -171,6 +171,10 @@ struct Config {
     /// balancer can reach itself, because forwarding needs its own path.
     #[serde(default)]
     peers: Vec<String>,
+    /// Trust `X-Forwarded-For` for the client address (bootstrap-only: a proxy
+    /// in front of this balancer is a property of the host, not the fleet).
+    #[serde(default)]
+    trust_forwarded_for: bool,
     #[serde(default = "default_stick_ttl")]
     stick_ttl_s: f64,
     #[serde(default = "default_connect_timeout")]
@@ -711,6 +715,8 @@ struct LogGuard {
     started: Instant,
     prompt_est: Option<u32>,
     telemetry: RequestTelemetry,
+    identity: RequestIdentity,
+    usage: Option<UsageSink>,
     _live: Option<LiveHandle>,
     recent: Arc<Mutex<VecDeque<Value>>>,
 }
@@ -788,7 +794,25 @@ impl Drop for LogGuard {
             "[balancer] {} {} HTTP {} total={}ms",
             self.name, self.path, self.status, ms
         );
-        let telemetry = self.telemetry.summary(self.started, self.prompt_est);
+        let mut telemetry = self.telemetry.summary(self.started, self.prompt_est);
+        if let Some(object) = telemetry.as_object_mut() {
+            if let Some(identity) = self.identity.to_json().as_object() {
+                for (key, value) in identity {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(usage) = &self.usage {
+            let prompt = telemetry
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let completion = telemetry
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            usage.record(prompt, completion);
+        }
         push_recent_with(
             &self.recent,
             &self.name,
@@ -944,6 +968,11 @@ struct Hot {
     shutdown_drain_s: f64,
     admin_password: Option<String>,
     dashboard_token: Option<String>,
+    /// `open` (no client auth) or `token` (a client token is required).
+    auth_mode: String,
+    /// Trust `X-Forwarded-For` for the client address (a reverse proxy sits in
+    /// front of the balancer).
+    trust_forwarded_for: bool,
 }
 
 impl Hot {
@@ -958,6 +987,8 @@ impl Hot {
             shutdown_drain_s: cfg.shutdown_drain_s,
             admin_password: cfg.admin_password.clone(),
             dashboard_token: cfg.dashboard_token.clone(),
+            auth_mode: "open".to_string(),
+            trust_forwarded_for: cfg.trust_forwarded_for,
         }
     }
 }
@@ -1012,6 +1043,19 @@ struct Balancer {
     peers: StdRwLock<Vec<String>>,
     /// One poll task per backend name; reconciled by `sync_pollers`.
     poller_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Client tokens by sha256(secret) hex (empty in token-less file mode).
+    tokens: StdRwLock<HashMap<String, store::TokenCfg>>,
+    /// Users by name, for display and the enabled switch behind a token.
+    users: StdRwLock<HashMap<String, store::UserCfg>>,
+    /// Per-token request starts in the last minute (rpm limit).
+    token_rpm: StdRwLock<HashMap<String, VecDeque<Instant>>>,
+    /// Per-token in-flight counter (concurrency limit).
+    token_inflight: StdRwLock<HashMap<String, Arc<AtomicU32>>>,
+    /// This node's token usage: key `<token>.<window>` with `day`/`month`
+    /// windows, published to the store every few seconds.
+    usage_local: Arc<StdRwLock<HashMap<String, store::Usage>>>,
+    /// When this node last wrote a token's `last_used` (throttles the write).
+    token_last_used: StdRwLock<HashMap<String, Instant>>,
     /// The freshest /health view of every peer, by peer URL.
     peer_views: std::sync::Mutex<HashMap<String, PeerView>>,
     /// Recent administrative actions (newest first, bounded).
@@ -1076,6 +1120,12 @@ impl Balancer {
             admin_sessions: RwLock::new(HashMap::new()),
             peers: StdRwLock::new(peers),
             poller_tasks: Mutex::new(HashMap::new()),
+            tokens: StdRwLock::new(HashMap::new()),
+            users: StdRwLock::new(HashMap::new()),
+            token_rpm: StdRwLock::new(HashMap::new()),
+            token_inflight: StdRwLock::new(HashMap::new()),
+            usage_local: Arc::new(StdRwLock::new(HashMap::new())),
+            token_last_used: StdRwLock::new(HashMap::new()),
             peer_views: std::sync::Mutex::new(HashMap::new()),
             admin_log: Mutex::new(VecDeque::new()),
             store: None,
@@ -1120,10 +1170,30 @@ impl Balancer {
         if let Some(v) = &s.dashboard_token {
             hot.dashboard_token = Some(v.clone());
         }
+        if let Some(v) = &s.auth_mode {
+            hot.auth_mode = v.clone();
+        }
+        if let Some(v) = s.trust_forwarded_for {
+            hot.trust_forwarded_for = v;
+        }
         *self.hot.write().unwrap() = hot;
         if let Some(peers) = &s.peers {
             *self.peers.write().unwrap() = peers.clone();
         }
+        {
+            let tokens: HashMap<String, store::TokenCfg> = snapshot
+                .tokens
+                .values()
+                .filter(|token| !token.hash.is_empty())
+                .map(|token| (token.hash.clone(), token.clone()))
+                .collect();
+            *self.tokens.write().unwrap() = tokens;
+        }
+        *self.users.write().unwrap() = snapshot
+            .users
+            .iter()
+            .map(|(name, user)| (name.clone(), user.clone()))
+            .collect();
 
         let previous: HashMap<String, Backend> = self
             .backends()
@@ -1131,9 +1201,13 @@ impl Balancer {
             .map(|b| (b.name.clone(), b))
             .collect();
         // The fleet list plus this host's address overrides (loopback paths a
-        // container needs, for example) — rebuilt on every snapshot.
+        // container needs, for example) — rebuilt on every snapshot. An empty
+        // snapshot keeps the bootstrap list: a store that has not been seeded
+        // yet must not leave the balancer with no nodes.
         let mut effective = self.cfg.clone();
-        effective.backends = snapshot.backends.values().cloned().collect();
+        if !snapshot.backends.is_empty() {
+            effective.backends = snapshot.backends.values().cloned().collect();
+        }
         apply_local_overrides(&mut effective);
         let mut list: Vec<Backend> = effective.backends.iter().map(backend_from_cfg).collect();
         list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
@@ -1292,6 +1366,8 @@ impl Balancer {
     /// Restricted to backends that advertise `model`; `vision` restricts to
     /// vision-capable ones (a media request must never land on a text-only
     /// node that would answer 400).
+    /// Queued reservation without a token allowlist (see `try_reserve_for`).
+    #[allow(dead_code)]
     async fn reserve_for(
         &self,
         key: Option<&str>,
@@ -1300,6 +1376,20 @@ impl Balancer {
         model: Option<&str>,
         vision: bool,
     ) -> Option<(String, InflightGuard)> {
+        self.reserve_for_with(key, est_tokens, exclude, model, vision, None)
+            .await
+    }
+
+    /// Queued reservation with a token's backend allowlist.
+    async fn reserve_for_with(
+        &self,
+        key: Option<&str>,
+        est_tokens: u32,
+        exclude: Option<&str>,
+        model: Option<&str>,
+        vision: bool,
+        allow: Option<&HashSet<String>>,
+    ) -> Option<(String, InflightGuard)> {
         let deadline = Instant::now() + Duration::from_secs_f64(self.hot().queue_timeout_s.max(0.0));
         let poll = Duration::from_secs_f64(self.hot().poll_interval_s.max(0.2));
         loop {
@@ -1307,7 +1397,7 @@ impl Balancer {
                 return None;
             }
             if let Some(done) = self
-                .try_reserve_for(key, est_tokens, exclude, model, vision)
+                .try_reserve_for_with(key, est_tokens, exclude, model, vision, allow)
                 .await
             {
                 return Some(done);
@@ -1491,6 +1581,10 @@ impl Balancer {
             .await
     }
 
+    /// The gate without a token allowlist. Production paths call
+    /// `try_reserve_for_with`; this form stays for the tests and for code that
+    /// has no identity (unit tests, benchmarks).
+    #[allow(dead_code)]
     async fn try_reserve_for(
         &self,
         key: Option<&str>,
@@ -1498,6 +1592,21 @@ impl Balancer {
         exclude: Option<&str>,
         model: Option<&str>,
         vision: bool,
+    ) -> Option<(String, InflightGuard)> {
+        self.try_reserve_for_with(key, est_tokens, exclude, model, vision, None)
+            .await
+    }
+
+    /// The gate with a token's backend allowlist: only names in `allow` (when
+    /// set) may take the request.
+    async fn try_reserve_for_with(
+        &self,
+        key: Option<&str>,
+        est_tokens: u32,
+        exclude: Option<&str>,
+        model: Option<&str>,
+        vision: bool,
+        allow: Option<&HashSet<String>>,
     ) -> Option<(String, InflightGuard)> {
         // A global pause must also hold retries/failovers, not only new
         // requests entering through proxy_handler. A shutdown must not admit
@@ -1542,6 +1651,7 @@ impl Balancer {
                     && !self.draining(name)
                     && self.enabled(name)
                     && vision_ok(name)
+                    && allow.is_none_or(|set| set.contains(name.as_str()))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2756,6 +2866,415 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
     cookie_value(headers, "strata_dashboard")
 }
 
+// ── client identity, tokens and limits ───────────────────────────────────
+/// A resolved client token: everything the proxy needs to admit the request
+/// and to tag its log row.
+#[derive(Clone, Debug)]
+struct Identity {
+    token: store::TokenCfg,
+}
+
+/// Who made the request, as it appears in the request log. Engine-side
+/// telemetry rows have no identity; the dashboard renders them as "—".
+#[derive(Clone, Default, Debug)]
+struct RequestIdentity {
+    client_ip: Option<String>,
+    user: Option<String>,
+    token_id: Option<String>,
+    token_hint: Option<String>,
+}
+
+impl RequestIdentity {
+    fn to_json(&self) -> Value {
+        json!({
+            "client_ip": self.client_ip,
+            "user": self.user,
+            "token_id": self.token_id,
+            "token_hint": self.token_hint,
+        })
+    }
+}
+
+/// What the proxy carries into every forward/relay of one request: the log
+/// identity and the quota sink (both absent for anonymous traffic).
+#[derive(Clone, Default)]
+struct RequestContext {
+    identity: RequestIdentity,
+    usage: Option<UsageSink>,
+}
+
+/// Records a finished request against its token for quota accounting. One
+/// counter per window; the publisher ships the absolute totals to the store.
+#[derive(Clone)]
+struct UsageSink {
+    map: Arc<StdRwLock<HashMap<String, store::Usage>>>,
+    token: String,
+    day: String,
+    month: String,
+}
+
+impl UsageSink {
+    fn record(&self, prompt: u64, completion: u64) {
+        if prompt == 0 && completion == 0 {
+            return;
+        }
+        let mut map = self.map.write().unwrap();
+        for window in [&self.day, &self.month] {
+            map.entry(format!("{}.{}", self.token, window))
+                .or_default()
+                .add(prompt, completion);
+        }
+    }
+}
+
+/// JSON error in the OpenAI shape so SDK clients surface the message.
+fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({
+            "error": { "code": code, "message": message, "type": "invalid_request_error" }
+        })),
+    )
+        .into_response()
+}
+
+/// The client's token: `Authorization: Bearer …` (OpenAI style) or `x-api-key`.
+fn client_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some((scheme, token)) = value.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("Bearer") {
+                let token = token.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+fn hash_secret(secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `*` and `?` globs, enough for model allowlists (`qwen3.8-*`).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    fn helper(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.first() {
+            None => text.is_empty(),
+            Some(b'*') => {
+                helper(&pattern[1..], text)
+                    || (!text.is_empty() && helper(pattern, &text[1..]))
+            }
+            Some(b'?') => !text.is_empty() && helper(&pattern[1..], &text[1..]),
+            Some(byte) => {
+                !text.is_empty() && *byte == text[0] && helper(&pattern[1..], &text[1..])
+            }
+        }
+    }
+    helper(pattern.as_bytes(), text.as_bytes())
+}
+
+/// UTC day (`2026-11-18`) and month (`2026-11`) without a date dependency.
+fn utc_day() -> String {
+    let (year, month, day) = utc_ymd();
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn utc_month() -> String {
+    let (year, month, _) = utc_ymd();
+    format!("{year:04}-{month:02}")
+}
+
+/// `HH:MM` UTC, for a human-friendly `last_used` stamp.
+fn utc_clock() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = seconds % 86_400;
+    format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
+}
+
+fn utc_ymd() -> (i64, u32, u32) {    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    civil_from_days(seconds.div_euclid(86_400))
+}
+
+/// Howard Hinnant's days-from-civil inverse: days since 1970-01-01 to a date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// The hop a request came from. `X-Forwarded-For` is only trusted when the
+/// bootstrap config says so (a reverse proxy in front of the balancer).
+fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, trust_xff: bool) -> Option<String> {
+    if trust_xff {
+        if let Some(value) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(first) = value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+            {
+                return Some(first.to_string());
+            }
+        }
+    }
+    peer.map(|addr| addr.ip().to_string())
+}
+
+impl Balancer {
+    fn auth_mode(&self) -> String {
+        self.hot().auth_mode
+    }
+
+    fn trust_forwarded_for(&self) -> bool {
+        self.hot().trust_forwarded_for
+    }
+
+    /// Resolve the caller's token. A token that is presented but unknown is an
+    /// error even in open mode: silently ignoring it would turn a typo into
+    /// anonymous traffic. In `token` mode a missing token is an error too.
+    fn identify(&self, headers: &HeaderMap) -> Result<Option<Identity>, Response> {
+        let Some(secret) = client_token(headers) else {
+            if self.auth_mode() == "token" {
+                return Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "missing_api_key",
+                    "an API token is required: Authorization: Bearer <token>",
+                ));
+            }
+            return Ok(None);
+        };
+        let hash = hash_secret(&secret);
+        let token = self.tokens.read().unwrap().get(&hash).cloned();
+        let Some(token) = token else {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+                "unknown API token",
+            ));
+        };
+        if !token.enabled {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "token_disabled",
+                "this API token is disabled",
+            ));
+        }
+        if let Some(user) = token.user.as_deref() {
+            let users = self.users.read().unwrap();
+            match users.get(user) {
+                None => {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "user_unknown",
+                        "the token's user is not defined",
+                    ))
+                }
+                Some(row) if !row.enabled => {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "user_disabled",
+                        "the token's user is disabled",
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        // Record the use at most once a minute per node: `last_used` is a UI
+        // hint, not an audit log, and a write per request would put Raft on
+        // the hot path.
+        let due = {
+            let mut last = self.token_last_used.write().unwrap();
+            let entry = last
+                .entry(token.id.clone())
+                .or_insert_with(|| Instant::now() - Duration::from_secs(3600));
+            let due = entry.elapsed() > Duration::from_secs(60);
+            if due {
+                *entry = Instant::now();
+            }
+            due
+        };
+        if due {
+            if let Some(store) = self.store.clone() {
+                let mut updated = token.clone();
+                updated.last_used = Some(format!("{} {}", utc_day(), utc_clock()));
+                tokio::spawn(async move {
+                    let _ = store.put_token(&updated).await;
+                });
+            }
+        }
+        Ok(Some(Identity { token }))
+    }
+
+    /// Model allowlist and rate/quota limits. Called once per inference
+    /// request, before a slot is reserved.
+    fn admit(&self, identity: &Identity, model: Option<&str>) -> Result<(), Response> {
+        let token = &identity.token;
+        if !token.models.is_empty() {
+            let allowed = model.is_some_and(|requested| {
+                token
+                    .models
+                    .iter()
+                    .any(|pattern| glob_match(pattern, requested))
+            });
+            if !allowed {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "model_not_allowed",
+                    &format!(
+                        "this token may only use {:?}",
+                        token.models
+                    ),
+                ));
+            }
+        }
+        if let Some(limit) = token.rpm.filter(|limit| *limit > 0) {
+            let mut windows = self.token_rpm.write().unwrap();
+            let entry = windows.entry(token.id.clone()).or_default();
+            let cutoff = Instant::now() - Duration::from_secs(60);
+            while entry.front().is_some_and(|at| *at < cutoff) {
+                entry.pop_front();
+            }
+            if entry.len() as u32 >= limit {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    &format!("this token allows {limit} requests per minute"),
+                ));
+            }
+            entry.push_back(Instant::now());
+        }
+        if let Some(limit) = token.concurrency.filter(|limit| *limit > 0) {
+            let counter = self.token_counter(&token.id);
+            if counter.load(Ordering::Acquire) >= limit {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "concurrency_limited",
+                    &format!("this token allows {limit} concurrent requests"),
+                ));
+            }
+        }
+        if let Some(limit) = token.daily_tokens.filter(|limit| *limit > 0) {
+            if self.token_usage(&token.id, &utc_day()) >= limit {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "quota_exceeded",
+                    "the token's daily token quota is exhausted",
+                ));
+            }
+        }
+        if let Some(limit) = token.monthly_tokens.filter(|limit| *limit > 0) {
+            if self.token_usage(&token.id, &utc_month()) >= limit {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "quota_exceeded",
+                    "the token's monthly token quota is exhausted",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn token_counter(&self, token: &str) -> Arc<AtomicU32> {
+        let mut map = self.token_inflight.write().unwrap();
+        map.entry(token.to_string())
+            .or_insert_with(|| Arc::new(AtomicU32::new(0)))
+            .clone()
+    }
+
+    /// Fleet-wide usage of one token in a window: other nodes' published keys
+    /// plus this node's live counter (which the publisher will ship as this
+    /// node's absolute total).
+    fn token_usage(&self, token: &str, window: &str) -> u64 {
+        let published = match self.store.as_ref() {
+            Some(store) => store
+                .snapshot()
+                .usage_total_excluding(&self.store_node_id(), token, window)
+                .tokens(),
+            None => 0,
+        };
+        let local = self
+            .usage_local
+            .read()
+            .unwrap()
+            .get(&format!("{token}.{window}"))
+            .map(|usage| usage.tokens())
+            .unwrap_or(0);
+        published.saturating_add(local)
+    }
+
+    fn store_node_id(&self) -> String {
+        self.store
+            .as_ref()
+            .map(|store| store.status().node_id)
+            .unwrap_or_default()
+    }
+
+    /// Ship this node's absolute usage to the store every few seconds.
+    fn spawn_usage_publisher(self: &Arc<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let balancer = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let node = store.status().node_id;
+                let rows: Vec<(String, String, store::Usage)> = {
+                    let map = balancer.usage_local.read().unwrap();
+                    map.iter()
+                        .map(|(key, usage)| {
+                            let (token, window) = key.split_once('.').unwrap_or((key.as_str(), ""));
+                            (token.to_string(), window.to_string(), *usage)
+                        })
+                        .filter(|(_, window, _)| !window.is_empty())
+                        .collect()
+                };
+                for (token, window, usage) in rows {
+                    if usage.requests == 0 {
+                        continue;
+                    }
+                    if let Err(err) = store.put_usage(&node, &token, &window, &usage).await {
+                        eprintln!("[balancer] store: usage publish failed: {err:#}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Unpredictable-enough session id without a new dependency: SHA-256 over the
 /// clock, a process counter and the configured password.
 fn new_session_id(password: &str) -> String {
@@ -2850,6 +3369,7 @@ async fn node_proxy(
             None,
             None,
             None,
+            &RequestContext::default(),
         ),
         Err(err) => (
             StatusCode::BAD_GATEWAY,
@@ -3965,6 +4485,461 @@ async fn admin_put_config(
     .into_response()
 }
 
+/// OS randomness without a new dependency (tokens and ids only).
+fn random_hex(bytes: usize) -> String {
+    use std::io::Read;
+    let mut buffer = vec![0u8; bytes];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut buffer);
+    }
+    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Deserialize)]
+struct UserBody {
+    name: String,
+    #[serde(default)]
+    display: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct TokenCreate {
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    backends: Vec<String>,
+    #[serde(default)]
+    rpm: Option<u32>,
+    #[serde(default)]
+    concurrency: Option<u32>,
+    #[serde(default)]
+    daily_tokens: Option<u64>,
+    #[serde(default)]
+    monthly_tokens: Option<u64>,
+    #[serde(default)]
+    admin: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct TokenPatch {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    backends: Option<Vec<String>>,
+    /// 0 clears a limit.
+    #[serde(default)]
+    rpm: Option<u32>,
+    #[serde(default)]
+    concurrency: Option<u32>,
+    #[serde(default)]
+    daily_tokens: Option<u64>,
+    #[serde(default)]
+    monthly_tokens: Option<u64>,
+    #[serde(default)]
+    admin: Option<bool>,
+}
+
+fn no_store() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(json!({"ok": false, "error": "this balancer runs without a shared store: users and tokens need one"})),
+    )
+        .into_response()
+}
+
+/// Users and tokens as the fleet sees them (hashes never leave the store).
+async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let snapshot = store.snapshot();
+    let day = utc_day();
+    let month = utc_month();
+    let users: Vec<Value> = snapshot
+        .users
+        .values()
+        .map(|user| {
+            let tokens: Vec<Value> = snapshot
+                .tokens
+                .values()
+                .filter(|token| token.user.as_deref() == Some(user.name.as_str()))
+                .map(|token| {
+                    json!({
+                        "id": token.id,
+                        "hint": token.hint,
+                        "enabled": token.enabled,
+                        "note": token.note,
+                        "last_used": token.last_used,
+                        "models": token.models,
+                        "backends": token.backends,
+                        "rpm": token.rpm,
+                        "concurrency": token.concurrency,
+                        "daily_tokens": token.daily_tokens,
+                        "monthly_tokens": token.monthly_tokens,
+                        "admin": token.admin,
+                        "day": { "tokens": snapshot.usage_total(&token.id, &day).tokens(), "requests": snapshot.usage_total(&token.id, &day).requests },
+                        "month": { "tokens": snapshot.usage_total(&token.id, &month).tokens(), "requests": snapshot.usage_total(&token.id, &month).requests },
+                    })
+                })
+                .collect();
+            json!({
+                "name": user.name,
+                "display": user.display,
+                "note": user.note,
+                "enabled": user.enabled,
+                "tokens": tokens,
+            })
+        })
+        .collect();
+    let orphan_tokens: Vec<Value> = snapshot
+        .tokens
+        .values()
+        .filter(|token| {
+            token.user.is_none()
+                || !snapshot
+                    .users
+                    .contains_key(token.user.as_deref().unwrap_or(""))
+        })
+        .map(|token| {
+            json!({
+                "id": token.id,
+                "hint": token.hint,
+                "user": token.user,
+                "enabled": token.enabled,
+                "note": token.note,
+                "last_used": token.last_used,
+                "models": token.models,
+                "backends": token.backends,
+                "rpm": token.rpm,
+                "concurrency": token.concurrency,
+                "daily_tokens": token.daily_tokens,
+                "monthly_tokens": token.monthly_tokens,
+                "admin": token.admin,
+                "day": { "tokens": snapshot.usage_total(&token.id, &day).tokens(), "requests": snapshot.usage_total(&token.id, &day).requests },
+                "month": { "tokens": snapshot.usage_total(&token.id, &month).tokens(), "requests": snapshot.usage_total(&token.id, &month).requests },
+            })
+        })
+        .collect();
+    axum::Json(json!({
+        "ok": true,
+        "auth_mode": snapshot.settings.auth_mode.clone().unwrap_or_else(|| "open".into()),
+        "users": users,
+        "unassigned": orphan_tokens,
+        "day": day,
+        "month": month,
+    }))
+    .into_response()
+}
+
+async fn admin_user_save(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<UserBody>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "a user needs a name"})),
+        )
+            .into_response();
+    }
+    let user = store::UserCfg {
+        name: name.clone(),
+        display: body.display,
+        note: body.note,
+        enabled: body.enabled,
+        created_at: Some(utc_day()),
+    };
+    match store.put_user(&user).await {
+        Ok(_) => {
+            balancer.audit("user_saved", json!({"name": name}));
+            axum::Json(json!({"ok": true, "name": user.name})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_user_delete(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    match store.delete_user(&name).await {
+        Ok(()) => {
+            balancer.audit("user_deleted", json!({"name": name}));
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Create a token: the secret is generated here, stored as sha256 and shown
+/// exactly once in the response.
+async fn admin_token_create(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<TokenCreate>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let secret = format!("ib_{}", random_hex(32));
+    let hint = format!(
+        "ib_{}…{}",
+        &secret[3..9],
+        &secret[secret.len() - 4..]
+    );
+    let token = store::TokenCfg {
+        id: random_hex(8),
+        user: body.user,
+        note: body.note,
+        enabled: true,
+        hash: hash_secret(&secret),
+        hint: hint.clone(),
+        models: body.models,
+        backends: body.backends,
+        rpm: body.rpm.filter(|value| *value > 0),
+        concurrency: body.concurrency.filter(|value| *value > 0),
+        daily_tokens: body.daily_tokens.filter(|value| *value > 0),
+        monthly_tokens: body.monthly_tokens.filter(|value| *value > 0),
+        admin: body.admin,
+        created_at: Some(utc_day()),
+        last_used: None,
+    };
+    match store.put_token(&token).await {
+        Ok(_) => {
+            balancer.audit("token_created", json!({"id": token.id, "user": token.user}));
+            axum::Json(json!({
+                "ok": true,
+                "id": token.id,
+                "hint": hint,
+                "token": secret,
+                "message": "store this token now: it is not shown again",
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_token_patch(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<TokenPatch>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown token"})),
+        )
+            .into_response();
+    };
+    if let Some(enabled) = body.enabled {
+        token.enabled = enabled;
+    }
+    if let Some(note) = body.note {
+        token.note = Some(note);
+    }
+    if let Some(user) = body.user {
+        token.user = (!user.is_empty()).then_some(user);
+    }
+    if let Some(models) = body.models {
+        token.models = models;
+    }
+    if let Some(backends) = body.backends {
+        token.backends = backends;
+    }
+    if let Some(value) = body.rpm {
+        token.rpm = (value > 0).then_some(value);
+    }
+    if let Some(value) = body.concurrency {
+        token.concurrency = (value > 0).then_some(value);
+    }
+    if let Some(value) = body.daily_tokens {
+        token.daily_tokens = (value > 0).then_some(value);
+    }
+    if let Some(value) = body.monthly_tokens {
+        token.monthly_tokens = (value > 0).then_some(value);
+    }
+    if let Some(admin) = body.admin {
+        token.admin = admin;
+    }
+    match store.put_token(&token).await {
+        Ok(_) => {
+            balancer.audit("token_updated", json!({"id": token.id}));
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Replace a token's secret, keeping its id, limits and history.
+async fn admin_token_rotate(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown token"})),
+        )
+            .into_response();
+    };
+    let secret = format!("ib_{}", random_hex(32));
+    let hint = format!("ib_{}…{}", &secret[3..9], &secret[secret.len() - 4..]);
+    token.hash = hash_secret(&secret);
+    token.hint = hint.clone();
+    match store.put_token(&token).await {
+        Ok(_) => {
+            balancer.audit("token_rotated", json!({"id": token.id}));
+            axum::Json(json!({
+                "ok": true,
+                "id": token.id,
+                "hint": hint,
+                "token": secret,
+                "message": "the previous secret stops working now",
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_token_delete(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    match store.delete_token(&id).await {
+        Ok(()) => {
+            balancer.audit("token_deleted", json!({"id": id}));
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthModeBody {
+    mode: String,
+}
+
+/// Switch client authentication between open and token-required, fleet-wide.
+async fn admin_auth_mode(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<AuthModeBody>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let mode = body.mode.trim().to_ascii_lowercase();
+    if mode != "open" && mode != "token" {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "mode must be open or token"})),
+        )
+            .into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let mut settings = store.snapshot().settings;
+    settings.auth_mode = Some(mode.clone());
+    match store.put_settings(&settings).await {
+        Ok(_) => {
+            balancer.audit("auth_mode", json!({"mode": mode}));
+            axum::Json(json!({"ok": true, "auth_mode": mode})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
 /// The shared store as this balancer sees it: connection state plus the live
 /// snapshot (backend names and settings) so the admin can show what the fleet
 /// agrees on right now.
@@ -4719,7 +5694,11 @@ async fn health_handler(State(balancer): State<Arc<Balancer>>) -> Response {
     (code, axum::Json(health)).into_response()
 }
 
-async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> Response {
+async fn proxy_handler(
+    State(balancer): State<Arc<Balancer>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    req: Request,
+) -> Response {
     let started = Instant::now();
     let (parts, body) = req.into_parts();
     let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
@@ -4734,6 +5713,26 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
     let infer = parts.uri.path().starts_with("/v1/") && !parts.uri.path().starts_with("/v1/models");
+    // Identity is resolved for every path: a token that does not match is an
+    // error even on discovery, and the log row carries it either way.
+    let identity = match balancer.identify(&parts.headers) {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let ctx = RequestContext {
+        identity: RequestIdentity {
+            client_ip: client_ip(&parts.headers, Some(peer), balancer.trust_forwarded_for()),
+            user: identity.as_ref().and_then(|i| i.token.user.clone()),
+            token_id: identity.as_ref().map(|i| i.token.id.clone()),
+            token_hint: identity.as_ref().map(|i| i.token.hint.clone()),
+        },
+        usage: identity.as_ref().map(|identity| UsageSink {
+            map: Arc::clone(&balancer.usage_local),
+            token: identity.token.id.clone(),
+            day: utc_day(),
+            month: utc_month(),
+        }),
+    };
     if !infer {
         // A cluster with more than one model answers discovery itself: the
         // client must see every model the fleet serves, not just the first
@@ -4757,7 +5756,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
             .iter()
             .filter(|b| balancer.enabled(&b.name))
         {
-            match forward(&balancer, &backend.name, &parts, &body, &path, started).await {
+            match forward(&balancer, &backend.name, &parts, &body, &path, started, &ctx).await {
                 // relay()'s LogGuard logs the request once the body finishes;
                 // no duplicate entry here.
                 Ok((response, _status)) => return response,
@@ -4775,6 +5774,24 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
 
     // Inference request: the hard gate. Wait for a backend with a free slot;
     // the engine never sees more concurrent requests than it has slots.
+    // Token limits are checked before any slot is reserved, so a throttled
+    // client costs the fleet nothing.
+    if let Some(identity) = identity.as_ref() {
+        if let Err(response) = balancer.admit(identity, req_model.as_deref()) {
+            return response;
+        }
+    }
+    let allowed: Option<HashSet<String>> = identity.as_ref().and_then(|identity| {
+        (!identity.token.backends.is_empty())
+            .then(|| identity.token.backends.iter().cloned().collect())
+    });
+    let _token_slot = identity.as_ref().and_then(|identity| {
+        identity.token.concurrency.map(|_| {
+            let counter = balancer.token_counter(&identity.token.id);
+            counter.fetch_add(1, Ordering::AcqRel);
+            TokenSlot { counter }
+        })
+    });
     if let Some(model) = req_model.as_deref() {
         if !balancer.model_served(model).await {
             push_recent(
@@ -4887,13 +5904,14 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         )
             .into_response();
     }
-    let (mut name, mut guard) = match reserve_with_queue(
+    let (mut name, mut guard) = match reserve_with_queue_with(
         &balancer,
         key.as_deref(),
         est_tokens,
         None,
         req_model.as_deref(),
         need_vision,
+        allowed.as_ref(),
     )
     .await
     {
@@ -4931,6 +5949,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
             guard,
             started,
             req_model.as_deref(),
+            &ctx,
         )
         .await;
         match send {
@@ -4949,13 +5968,14 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 drop(guard); // release the slot of the failing engine
                 if attempt == 0 {
                     balancer.mark_down(&name).await;
-                    match reserve_with_queue(
+                    match reserve_with_queue_with(
                         &balancer,
                         key.as_deref(),
                         est_tokens,
                         None,
                         req_model.as_deref(),
                         need_vision,
+                        allowed.as_ref(),
                     )
                     .await
                     {
@@ -4988,13 +6008,14 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 drop(guard); // the rejecting engine must not keep the slot
                 if attempt == 0 {
                     let excluded = name.clone();
-                    if let Some((next, g2)) = reserve_with_queue(
+                    if let Some((next, g2)) = reserve_with_queue_with(
                         &balancer,
                         key.as_deref(),
                         est_tokens,
                         Some(excluded.as_str()),
                         req_model.as_deref(),
                         need_vision,
+                        allowed.as_ref(),
                     )
                     .await
                     {
@@ -5023,13 +6044,14 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                     let wait = Duration::from_secs_f64(balancer.hot().queue_timeout_s.max(0.0));
                     match tokio::time::timeout(
                         wait.min(Duration::from_secs(60)),
-                        reserve_with_queue(
+                        reserve_with_queue_with(
                             &balancer,
                             key.as_deref(),
                             est_tokens,
                             None,
                             req_model.as_deref(),
                             need_vision,
+                            allowed.as_ref(),
                         ),
                     )
                     .await
@@ -5068,6 +6090,16 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
     unreachable!("retry loop returns")
 }
 
+/// Holds a token's concurrency slot for the duration of one request.
+struct TokenSlot {
+    counter: Arc<AtomicU32>,
+}
+impl Drop for TokenSlot {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Counts requests parked in the proxy queue (waiting for a slot).
 struct QueueGuard {
     balancer: Arc<Balancer>,
@@ -5087,6 +6119,8 @@ impl Drop for QueueGuard {
 /// Reserve immediately, or count the request as queued only once the first
 /// attempt actually found no slot. Counting before the attempt made the
 /// dashboard's queue gauge blink for requests that were admitted at once.
+/// The queued admission path without a token allowlist (tests, benchmarks).
+#[allow(dead_code)]
 async fn reserve_with_queue(
     balancer: &Arc<Balancer>,
     key: Option<&str>,
@@ -5095,15 +6129,28 @@ async fn reserve_with_queue(
     model: Option<&str>,
     vision: bool,
 ) -> Option<(String, InflightGuard)> {
+    reserve_with_queue_with(balancer, key, est_tokens, exclude, model, vision, None).await
+}
+
+/// The queued admission path with a token's backend allowlist.
+async fn reserve_with_queue_with(
+    balancer: &Arc<Balancer>,
+    key: Option<&str>,
+    est_tokens: u32,
+    exclude: Option<&str>,
+    model: Option<&str>,
+    vision: bool,
+    allow: Option<&HashSet<String>>,
+) -> Option<(String, InflightGuard)> {
     if let Some(done) = balancer
-        .try_reserve_for(key, est_tokens, exclude, model, vision)
+        .try_reserve_for_with(key, est_tokens, exclude, model, vision, allow)
         .await
     {
         return Some(done);
     }
     let _queued = QueueGuard::enter(Arc::clone(balancer));
     balancer
-        .reserve_for(key, est_tokens, exclude, model, vision)
+        .reserve_for_with(key, est_tokens, exclude, model, vision, allow)
         .await
 }
 
@@ -5143,6 +6190,7 @@ async fn forward_reserved(
     guard: InflightGuard,
     started: Instant,
     model: Option<&str>,
+    ctx: &RequestContext,
 ) -> ForwardResult {
     match forward_inner(balancer, name, parts, body, path).await {
         Ok(response) => {
@@ -5212,6 +6260,7 @@ async fn forward_reserved(
                 Some(Arc::clone(&balancer.live_store)),
                 model,
                 Some(est_prompt_tokens(body)),
+                ctx,
             );
             ForwardResult::Sent {
                 response: relayed,
@@ -5233,6 +6282,7 @@ async fn forward(
     body: &[u8],
     path: &str,
     started: Instant,
+    ctx: &RequestContext,
 ) -> anyhow::Result<(Response, u16)> {
     let response = forward_inner(balancer, name, parts, body, path).await?;
     let status = response.status;
@@ -5246,6 +6296,7 @@ async fn forward(
         None,
         None,
         None,
+        ctx,
     );
     Ok((relayed, status))
 }
@@ -5353,6 +6404,7 @@ fn relay(
     live_store: Option<Arc<LiveStore>>,
     model: Option<&str>,
     prompt_est: Option<u32>,
+    ctx: &RequestContext,
 ) -> Response {
     let status = response.status;
     let content_type = response
@@ -5395,6 +6447,8 @@ fn relay(
             started,
             prompt_est,
             telemetry,
+            identity: ctx.identity.clone(),
+            usage: ctx.usage.clone(),
             _live: live,
             recent,
         },
@@ -5540,6 +6594,10 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
     let mut balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
     if let Some(store) = store_handle {
         balancer.attach_store(Arc::clone(&store));
+        // Apply the snapshot once at startup: a balancer that boots after a
+        // token was created must know that token before the first request,
+        // not only after the next store event.
+        balancer.apply_snapshot(&store.snapshot()).await;
         let mut updates = store.subscribe();
         let target = Arc::clone(&balancer);
         tokio::spawn(async move {
@@ -5577,6 +6635,7 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
     }
     balancer.spawn_pollers();
     balancer.spawn_peer_pollers();
+    balancer.spawn_usage_publisher();
 
     let app = Router::new()
         .route("/healthz", get(health_handler))
@@ -5596,6 +6655,21 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
         .route("/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/store", get(admin_store))
+        .route(
+            "/api/admin/users",
+            get(admin_users).post(admin_user_save),
+        )
+        .route(
+            "/api/admin/users/:name",
+            axum::routing::delete(admin_user_delete),
+        )
+        .route("/api/admin/tokens", post(admin_token_create))
+        .route(
+            "/api/admin/tokens/:id",
+            axum::routing::patch(admin_token_patch).delete(admin_token_delete),
+        )
+        .route("/api/admin/tokens/:id/rotate", post(admin_token_rotate))
+        .route("/api/admin/auth", post(admin_auth_mode))
         .route("/api/admin/validate", post(admin_validate))
         .route("/api/admin/test", post(admin_test))
         .route("/api/admin/config", put(admin_put_config))
@@ -5625,9 +6699,12 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
             .collect::<Vec<_>>()
             .join(", ")
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(Arc::clone(&balancer)))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(Arc::clone(&balancer)))
+    .await?;
     Ok(())
 }
 
@@ -6520,6 +7597,204 @@ mod tests {
         // A second pass is idempotent: the base already is the override.
         apply_local_overrides(&mut cfg);
         assert_eq!(cfg.backends[0].base_url, "http://host.docker.internal:8010");
+    }
+
+    fn seed_token(balancer: &Arc<Balancer>, token: store::TokenCfg) {
+        balancer
+            .tokens
+            .write()
+            .unwrap()
+            .insert(token.hash.clone(), token);
+    }
+
+    fn bearer(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {value}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn plain_token(id: &str, secret: &str) -> store::TokenCfg {
+        store::TokenCfg {
+            id: id.to_string(),
+            hash: hash_secret(secret),
+            hint: format!("ib_…{id}"),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn glob_allowlists_match_model_families() {
+        assert!(glob_match("qwen3.8-*", "qwen3.8-27b"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("qwen?.8-27b", "qwen3.8-27b"));
+        assert!(!glob_match("qwen3.8-27b", "qwen3.8-27b-lr"));
+        assert!(!glob_match("glm-*", "qwen3.8-27b"));
+    }
+
+    #[test]
+    fn utc_calendar_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_token_is_rejected_even_in_open_mode() {
+        let balancer = test_balancer();
+        let error = balancer.identify(&bearer("nope")).unwrap_err();
+        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        // No token at all is fine while auth is open.
+        assert!(balancer.identify(&HeaderMap::new()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn token_mode_requires_a_token() {
+        let balancer = test_balancer();
+        balancer.hot.write().unwrap().auth_mode = "token".to_string();
+        let error = balancer.identify(&HeaderMap::new()).unwrap_err();
+        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        seed_token(&balancer, plain_token("t1", "secret-1"));
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        assert_eq!(identity.token.id, "t1");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_token_or_user_is_forbidden() {
+        let balancer = test_balancer();
+        let mut token = plain_token("t1", "secret-1");
+        token.enabled = false;
+        seed_token(&balancer, token);
+        assert_eq!(
+            balancer.identify(&bearer("secret-1")).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut token = plain_token("t2", "secret-2");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            balancer.identify(&bearer("secret-2")).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn model_allowlist_limits_a_token() {
+        let balancer = test_balancer();
+        let mut token = plain_token("t1", "secret-1");
+        token.models = vec!["qwen3.8-27b".to_string()];
+        seed_token(&balancer, token);
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        assert!(balancer
+            .admit(&identity, Some("qwen3.8-27b"))
+            .is_ok());
+        let error = balancer
+            .admit(&identity, Some("qwen3.8-flash-next"))
+            .unwrap_err();
+        assert_eq!(error.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn rpm_limit_counts_requests_in_the_window() {
+        let balancer = test_balancer();
+        let mut token = plain_token("t1", "secret-1");
+        token.rpm = Some(2);
+        seed_token(&balancer, token);
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        assert!(balancer.admit(&identity, None).is_ok());
+        assert!(balancer.admit(&identity, None).is_ok());
+        assert_eq!(
+            balancer.admit(&identity, None).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_uses_the_local_counter() {
+        let balancer = test_balancer();
+        let mut token = plain_token("t1", "secret-1");
+        token.concurrency = Some(1);
+        seed_token(&balancer, token);
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        assert!(balancer.admit(&identity, None).is_ok());
+        let counter = balancer.token_counter("t1");
+        counter.store(1, Ordering::Release);
+        assert_eq!(
+            balancer.admit(&identity, None).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        counter.store(0, Ordering::Release);
+        assert!(balancer.admit(&identity, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn daily_quota_sums_this_nodes_usage() {
+        let balancer = test_balancer();
+        let mut token = plain_token("t1", "secret-1");
+        token.daily_tokens = Some(100);
+        seed_token(&balancer, token);
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        assert!(balancer.admit(&identity, None).is_ok());
+        balancer.usage_local.write().unwrap().insert(
+            format!("t1.{}", utc_day()),
+            store::Usage {
+                prompt: 60,
+                completion: 50,
+                requests: 1,
+            },
+        );
+        assert_eq!(
+            balancer.admit(&identity, None).unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
+    fn client_ip_prefers_forwarded_for_only_when_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
+        let peer: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        assert_eq!(
+            client_ip(&headers, Some(peer), false).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            client_ip(&headers, Some(peer), true).as_deref(),
+            Some("1.2.3.4")
+        );
+        assert!(client_ip(&HeaderMap::new(), None, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_backend_allowlist_filters_the_gate() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"a","base_url":"http://127.0.0.1:1"},
+                             {"name":"b","base_url":"http://127.0.0.1:2"}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        let allow: HashSet<String> = ["b".to_string()].into_iter().collect();
+        let (name, _guard) = balancer
+            .try_reserve_for_with(None, 0, None, None, false, Some(&allow))
+            .await
+            .expect("b has a free slot");
+        assert_eq!(name, "b");
+        let empty: HashSet<String> = HashSet::new();
+        assert!(balancer
+            .try_reserve_for_with(None, 0, None, None, false, Some(&empty))
+            .await
+            .is_none());
     }
 
     #[test]
