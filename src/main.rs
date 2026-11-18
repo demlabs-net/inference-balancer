@@ -204,6 +204,13 @@ struct Config {
     /// the previous behaviour: the admin writes this file and restarts.
     #[serde(default)]
     store: Option<store::StoreSection>,
+    /// Per-host address overrides, bootstrap-only (never stored in the bucket):
+    /// a node whose fleet address is unreachable from *this* host, e.g. a
+    /// container that can only reach its host through `host.docker.internal`.
+    /// Maps a backend name to the address this balancer should use; the host
+    /// part of `hw_url`/`requests_url` follows the same rule.
+    #[serde(default)]
+    local_overrides: Option<HashMap<String, String>>,
     backends: Vec<BackendCfg>,
 }
 
@@ -1123,7 +1130,12 @@ impl Balancer {
             .into_iter()
             .map(|b| (b.name.clone(), b))
             .collect();
-        let mut list: Vec<Backend> = snapshot.backends.values().map(backend_from_cfg).collect();
+        // The fleet list plus this host's address overrides (loopback paths a
+        // container needs, for example) — rebuilt on every snapshot.
+        let mut effective = self.cfg.clone();
+        effective.backends = snapshot.backends.values().cloned().collect();
+        apply_local_overrides(&mut effective);
+        let mut list: Vec<Backend> = effective.backends.iter().map(backend_from_cfg).collect();
         list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         for backend in &mut list {
             if let Some(old) = previous.get(&backend.name) {
@@ -5440,6 +5452,48 @@ fn apply_snapshot_to_cfg(cfg: &mut Config, snapshot: &store::Snapshot) {
     if let Some(value) = &s.peers {
         cfg.peers = value.clone();
     }
+    apply_local_overrides(cfg);
+}
+
+/// Rewrite the fleet addresses this host cannot reach (see
+/// `Config::local_overrides`). Applied after every snapshot overlay, so a
+/// store update never silently reverts a host's own path.
+/// `scheme://host` of a URL (port excluded). A host override swaps exactly
+/// this part: the ports of `base_url`, `hw_url` and `requests_url` differ, so
+/// matching the origin including the port would leave the telemetry URLs on
+/// the unreachable address.
+fn url_host(url: &str) -> &str {
+    let Some(scheme_end) = url.find("://") else {
+        return url;
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_len = authority.find(':').unwrap_or(authority.len());
+    &url[..scheme_end + 3 + host_len]
+}
+
+fn apply_local_overrides(cfg: &mut Config) {
+    let Some(overrides) = cfg.local_overrides.clone() else {
+        return;
+    };
+    for backend in &mut cfg.backends {
+        let Some(url) = overrides.get(&backend.name) else {
+            continue;
+        };
+        let old_host = url_host(&backend.base_url).to_string();
+        let new_host = url_host(url).to_string();
+        if let Some(rest) = backend.base_url.strip_prefix(old_host.as_str()) {
+            backend.base_url = format!("{new_host}{rest}");
+        }
+        for field in [&mut backend.hw_url, &mut backend.requests_url] {
+            if let Some(value) = field.as_deref() {
+                if let Some(rest) = value.strip_prefix(old_host.as_str()) {
+                    *field = Some(format!("{new_host}{rest}"));
+                }
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -6440,6 +6494,32 @@ mod tests {
         assert_eq!(expand_env_with("${KEY}-${KEY}", lookup), "secret-secret");
         assert_eq!(expand_env_with("${MISSING}", lookup), "${MISSING}");
         assert_eq!(expand_env_with("plain", lookup), "plain");
+    }
+
+    #[test]
+    fn local_overrides_rewrite_the_fleet_address_for_one_host() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+            "backends": [{"name":"mira","base_url":"http://10.0.44.4:8010",
+                          "hw_url":"http://10.0.44.4:8099/hw",
+                          "requests_url":"http://10.0.44.4:8099/requests"}],
+            "local_overrides": {"mira": "http://host.docker.internal:8010"}
+        }"#,
+        )
+        .unwrap();
+        apply_local_overrides(&mut cfg);
+        assert_eq!(cfg.backends[0].base_url, "http://host.docker.internal:8010");
+        assert_eq!(
+            cfg.backends[0].hw_url.as_deref(),
+            Some("http://host.docker.internal:8099/hw")
+        );
+        assert_eq!(
+            cfg.backends[0].requests_url.as_deref(),
+            Some("http://host.docker.internal:8099/requests")
+        );
+        // A second pass is idempotent: the base already is the override.
+        apply_local_overrides(&mut cfg);
+        assert_eq!(cfg.backends[0].base_url, "http://host.docker.internal:8010");
     }
 
     #[test]
