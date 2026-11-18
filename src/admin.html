@@ -86,6 +86,7 @@
 <header>
   <h1>Inference <span>Balancer</span> <b>· admin</b></h1>
   <div class="spacer"></div>
+  <span class="pill" id="storePill" title="shared configuration store">store</span>
   <span class="pill" id="authPill">auth</span>
   <a class="pill" href="/dashboard" style="text-decoration:none">dashboard</a>
   <button id="reloadBtn" title="Re-read config and runtime state from the balancer">reload</button>
@@ -316,6 +317,26 @@ function renderWarn() {
   $("#authPill").className = "pill " + (protectedAdmin || auth.token_required ? "up" : "warnc");
 }
 
+function renderStore() {
+  const el = $("#storePill");
+  const s = state && state.store;
+  if (!s || !s.bucket) {
+    el.textContent = "store: file mode";
+    el.className = "pill drain";
+    el.title = "no shared store configured: this balancer saves its own config.json";
+    return;
+  }
+  if (s.connected) {
+    el.textContent = `store: ${s.node_id} · ${s.backends} nodes`;
+    el.className = "pill up";
+    el.title = `${s.bucket} @ ${(s.servers || []).join(", ")} · revision ${s.revision || 0} · changes apply on every balancer`;
+  } else {
+    el.textContent = "store: DISCONNECTED";
+    el.className = "pill down";
+    el.title = (s.error || "the store is unreachable") + " — running from the last snapshot";
+  }
+}
+
 function renderNodes() {
   const runtime = new Map((state.backends || []).map((b) => [b.name, b]));
   const rows = (draft.backends || []).map((b, i) => {
@@ -474,6 +495,7 @@ async function loadState() {
     if (!draft.backends) draft.backends = [];
     nodeTypes = state.node_types || [];
     renderWarn();
+    renderStore();
     renderNodes();
     renderSettings();
     renderRaw();

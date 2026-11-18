@@ -140,7 +140,10 @@ impl Store {
         }
         let mut options = async_nats::ConnectOptions::new()
             .name(format!("ib-balancer-{}", node_id(&section)))
-            .connection_timeout(Duration::from_secs(5));
+            .connection_timeout(Duration::from_secs(5))
+            // The default is measured in minutes; the admin must see a dead
+            // store long before that.
+            .ping_interval(Duration::from_secs(5));
         if let Some(user) = section.user.as_deref().filter(|s| !s.is_empty()) {
             options = options.user_and_password(
                 user.to_string(),
@@ -224,7 +227,29 @@ impl Store {
         });
         let watcher = Arc::clone(&store);
         tokio::spawn(async move { watcher.watch_loop().await });
+        let probes = Arc::clone(&store);
+        tokio::spawn(async move { probes.health_loop().await });
         Ok(store)
+    }
+
+    /// The watch stream alone can stay silent for a while when every server
+    /// disappears, so ask the bucket directly every 10 s: the admin's
+    /// "store: connected" badge must reflect reality, and a recovered cluster
+    /// must clear the error without a restart.
+    async fn health_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            match self.kv.get(KEY_SETTINGS).await {
+                Ok(_) => {
+                    let mut status = self.inner.status.write().unwrap();
+                    status.connected = true;
+                    status.error = None;
+                }
+                Err(err) => {
+                    self.set_error(format!("probe: {err}"));
+                }
+            }
+        }
     }
 
     fn cache_path(&self) -> Option<&Path> {
@@ -245,7 +270,7 @@ impl Store {
 
     /// Write (or replace) one backend and let the watch loop broadcast it.
     pub async fn put_backend(&self, backend: &BackendCfg) -> anyhow::Result<u64> {
-        let key = format!("{KEY_BACKEND_PREFIX}{}", backend.name);
+        let key = backend_key(&backend.name);
         let value = serde_json::to_vec(backend)?;
         let rev = self
             .kv
@@ -256,7 +281,7 @@ impl Store {
     }
 
     pub async fn delete_backend(&self, name: &str) -> anyhow::Result<()> {
-        let key = format!("{KEY_BACKEND_PREFIX}{name}");
+        let key = backend_key(name);
         match self.kv.delete(key).await {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -407,6 +432,39 @@ fn node_id(section: &StoreSection) -> String {
         .unwrap_or_else(|| "balancer".to_string())
 }
 
+/// A NATS KV key may only contain letters, digits, `-` and `_` in each dotted
+/// token, so a display name like "Mira Mac Studio" is slugged and tagged with a
+/// short hash (uniqueness) instead of being used verbatim. The real name lives
+/// inside the value, so lookups never depend on the key text.
+fn backend_key(name: &str) -> String {
+    let safe = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if safe {
+        return format!("{KEY_BACKEND_PREFIX}{name}");
+    }
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug: String = slug.trim_matches('_').chars().take(32).collect();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(name.as_bytes());
+        let bytes = hasher.finalize();
+        bytes[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    format!("{KEY_BACKEND_PREFIX}{slug}-{digest}")
+}
+
 fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
     if key == KEY_SETTINGS {
         match serde_json::from_slice::<Settings>(value) {
@@ -422,23 +480,24 @@ fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
             }
         }
     }
-    let Some(name) = key.strip_prefix(KEY_BACKEND_PREFIX) else {
+    let Some(key_name) = key.strip_prefix(KEY_BACKEND_PREFIX) else {
         return false;
     };
     match serde_json::from_slice::<BackendCfg>(value) {
         Ok(mut backend) => {
             if backend.name.is_empty() {
-                backend.name = name.to_string();
+                backend.name = key_name.to_string();
             }
+            let name = backend.name.clone();
             let same = snapshot
                 .backends
-                .get(name)
+                .get(&name)
                 .is_some_and(|old| backend_equivalent(old, &backend));
-            snapshot.backends.insert(name.to_string(), backend);
+            snapshot.backends.insert(name, backend);
             !same
         }
         Err(err) => {
-            eprintln!("[balancer] store: backend {name} is not valid JSON: {err}");
+            eprintln!("[balancer] store: backend {key_name} is not valid JSON: {err}");
             false
         }
     }
@@ -449,8 +508,18 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
         snapshot.settings = Settings::default();
         return true;
     }
-    match key.strip_prefix(KEY_BACKEND_PREFIX) {
-        Some(name) => snapshot.backends.remove(name).is_some(),
+    if !key.starts_with(KEY_BACKEND_PREFIX) {
+        return false;
+    }
+    // The key is derived from the name (slugged when needed), so match the
+    // stored entries by their own key rather than parsing the suffix.
+    let victim = snapshot
+        .backends
+        .keys()
+        .find(|name| backend_key(name) == key)
+        .cloned();
+    match victim {
+        Some(name) => snapshot.backends.remove(&name).is_some(),
         None => false,
     }
 }
@@ -497,7 +566,7 @@ async fn seed_bucket(
 ) -> anyhow::Result<()> {
     eprintln!("[balancer] store: the bucket is empty, seeding it from config.json");
     for backend in &cfg.backends {
-        let key = format!("{KEY_BACKEND_PREFIX}{}", backend.name);
+        let key = backend_key(&backend.name);
         kv.put(key, bytes::Bytes::from(serde_json::to_vec(backend)?))
             .await
             .context("store: seed backend")?;
@@ -587,6 +656,31 @@ mod tests {
         let mut snapshot = Snapshot::default();
         assert!(!apply_entry(&mut snapshot, "backend.x", b"{not json"));
         assert!(snapshot.backends.is_empty());
+    }
+
+    #[test]
+    fn a_display_name_with_spaces_still_gets_a_valid_key() {
+        let key = backend_key("Mira Mac Studio");
+        assert!(key.starts_with("backend."));
+        assert!(
+            key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
+            "invalid KV key: {key}"
+        );
+        assert_ne!(backend_key("Mira Mac Studio"), backend_key("Mira-Mac-Studio"));
+        // Same name, same key: the mapping is deterministic.
+        assert_eq!(backend_key("Mira Mac Studio"), key);
+    }
+
+    #[test]
+    fn a_slugged_entry_is_removed_by_its_key() {
+        let mut snapshot = Snapshot::default();
+        let mut row = backend("Mira Mac Studio", "http://10.0.44.4:8010");
+        row.name = "Mira Mac Studio".to_string();
+        let key = backend_key(&row.name);
+        assert!(apply_entry(&mut snapshot, &key, &serde_json::to_vec(&row).unwrap()));
+        assert!(snapshot.backends.contains_key("Mira Mac Studio"));
+        assert!(remove_entry(&mut snapshot, &key));
+        assert!(!snapshot.backends.contains_key("Mira Mac Studio"));
     }
 
     #[test]
