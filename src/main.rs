@@ -133,6 +133,20 @@ struct BackendCfg {
     /// them keeps short requests streaming while the long ones wait here.
     #[serde(default)]
     context_slots: Vec<ContextSlotRule>,
+    /// This node is a cloud provider (an upstream API this fleet does not run)
+    /// rather than a local engine. Display only; routing treats it normally.
+    #[serde(default)]
+    cloud: bool,
+    /// Static model catalog. A cloud provider often exposes no `/v1/models`
+    /// (or names models differently), so the admin lists them here; the names
+    /// are advertised and routed exactly like engine-reported ones.
+    #[serde(default)]
+    models: Vec<String>,
+    /// Client model name → upstream model name. Lets a token model
+    /// (`qwen3.8-flash-next`) ride on a provider's own id
+    /// (`qwen/qwen3.8-flash-next-2026-11-01`).
+    #[serde(default)]
+    model_map: Option<HashMap<String, String>>,
 }
 
 /// One `context_slots` entry of a backend config.
@@ -352,6 +366,13 @@ struct Backend {
     vision: bool,
     /// Context-class caps from the config; see `BackendCfg::context_slots`.
     context_rules: Vec<ContextSlotRule>,
+    /// A cloud provider (display grouping, no local engine).
+    cloud: bool,
+    /// Static model catalog for providers that expose none (or name models
+    /// differently); always advertised in addition to the polled list.
+    static_models: Vec<String>,
+    /// Client model → upstream model, applied when the request is forwarded.
+    model_map: HashMap<String, String>,
 }
 
 fn backend_from_cfg(b: &BackendCfg) -> Backend {
@@ -379,6 +400,9 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         draining: Arc::new(AtomicBool::new(false)),
         vision: b.vision,
         context_rules: b.context_slots.clone(),
+        cloud: b.cloud || b.kind == "cloud",
+        static_models: b.models.clone(),
+        model_map: b.model_map.clone().unwrap_or_default(),
     }
 }
 
@@ -2181,29 +2205,54 @@ impl Balancer {
     /// counters are mapped onto the Strata `live` shape so selection and the
     /// dashboard need no per-engine branches.
     async fn poll_openai(&self, backend: &Backend, slots: u32) -> anyhow::Result<Polled> {
-        let (code, _, body) = self.fetch_bytes(backend, "/v1/models", 5.0).await?;
-        if !(200..300).contains(&code) {
-            anyhow::bail!("/v1/models HTTP {code}");
+        // A static catalog is always advertised; the provider's own list is
+        // merged in when it has one.
+        let mut ids: Vec<String> = backend.static_models.clone();
+        let mut reported_context = 0u32;
+        let mut models_ok = false;
+        let mut models_error = String::from("/v1/models did not answer");
+        if let Ok((code, _, body)) = self.fetch_bytes(backend, "/v1/models", 5.0).await {
+            if (200..300).contains(&code) {
+                if let Ok(models) = serde_json::from_slice::<Value>(&body) {
+                    let entries = models
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    ids.extend(
+                        entries
+                            .iter()
+                            .filter_map(|m| m.get("id").and_then(Value::as_str))
+                            .map(str::to_string),
+                    );
+                    // vLLM reports its served window per model; the smallest
+                    // one is the backend's real limit (all aliases of one
+                    // model share it). Other servers omit it, so the admin's
+                    // max_context override wins.
+                    reported_context = entries
+                        .iter()
+                        .filter_map(|m| m.get("max_model_len").and_then(Value::as_u64))
+                        .min()
+                        .unwrap_or(0) as u32;
+                    models_ok = true;
+                }
+            } else {
+                models_error = format!("/v1/models HTTP {code}");
+            }
         }
-        let models: Value = serde_json::from_slice(&body)?;
-        let entries = models
-            .get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let ids: Vec<String> = entries
-            .iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        // vLLM reports its served window per model; the smallest one is the
-        // backend's real limit (all aliases of one model share it). Other
-        // servers omit it, so the admin's max_context override wins.
-        let reported_context = entries
-            .iter()
-            .filter_map(|m| m.get("max_model_len").and_then(Value::as_u64))
-            .min()
-            .unwrap_or(0) as u32;
+        if !models_ok {
+            // Cloud providers often expose no /v1/models. With a static
+            // catalog the node still counts as up while its host answers TCP;
+            // without one there is nothing to route to.
+            if ids.is_empty() {
+                anyhow::bail!("{models_error}");
+            }
+            if !tcp_reachable(&backend.base_url).await {
+                anyhow::bail!("{models_error}; host does not answer");
+            }
+        }
+        ids.sort();
+        ids.dedup();
         if ids.is_empty() {
             anyhow::bail!("model not loaded");
         }
@@ -2818,6 +2867,7 @@ impl Balancer {
                 "error": s.error,
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
                 "vision": b.vision,
+                "cloud": b.cloud,
                 "up_via_peer": self.up_via_peer(&b.name).await,
                 "via_peer_busy": self.via_peer_busy(&b.name).await,
                 "context_slots": b
@@ -3732,10 +3782,23 @@ fn validate_config(cfg: &Config) -> Vec<String> {
         }
         match b.kind.as_str() {
             "strata" | "inference" | "vllm" | "lmstudio" | "mlx-vlm" | "hyperqwen"
-            | "openai" => {}
+            | "openai" | "cloud" => {}
             other => errors.push(format!(
-                "node '{name}': unknown kind '{other}' (strata, inference, vllm, lmstudio, mlx-vlm, hyperqwen, openai)"
+                "node '{name}': unknown kind '{other}' (strata, inference, vllm, lmstudio, mlx-vlm, hyperqwen, openai, cloud)"
             )),
+        }
+        if b.cloud && b.kind != "cloud" && b.kind != "openai" {
+            errors.push(format!(
+                "node '{name}': cloud works only with kind cloud or openai"
+            ));
+        }
+        if b.model_map.as_ref().is_some_and(|map| {
+            map.iter()
+                .any(|(from, to)| from.trim().is_empty() || to.trim().is_empty())
+        }) {
+            errors.push(format!(
+                "node '{name}': model_map needs non-empty \"from: to\" pairs"
+            ));
         }
         if let Some(ctx) = b.max_context {
             if ctx != 0 && ctx < 1024 {
@@ -3771,7 +3834,9 @@ fn node_types() -> Value {
         {"id":"hyperqwen","title":"HyperQwen","protocol":"openai","slots":2,
          "description":"OpenAI-compatible HyperQwen server."},
         {"id":"openai","title":"OpenAI-compatible","protocol":"openai","slots":1,
-         "description":"Any server exposing /v1/models and /v1/chat/completions."}
+         "description":"Any server exposing /v1/models and /v1/chat/completions."},
+        {"id":"cloud","title":"Cloud provider","protocol":"openai","slots":2,"cloud":true,
+         "description":"An upstream API this fleet does not run (9router, OpenAI, a vendor). List its models when it has no /v1/models; model_map renames a client model onto the provider's id."}
     ])
 }
 
@@ -4136,6 +4201,9 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "enabled": balancer.enabled(&b.name),
             "draining": balancer.draining(&b.name),
             "vision": b.vision,
+            "cloud": b.cloud,
+            "static_models": b.static_models,
+            "model_map": b.model_map,
             "unified_memory": b.unified_memory,
             "models": s.models,
             "model": s.model,
@@ -5592,6 +5660,53 @@ fn body_model(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `host:port` of an HTTP(S) URL, for the reachability probe a cloud node
+/// needs when it has no `/v1/models`.
+fn url_host_port(base_url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = base_url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
+            Some((host.to_string(), port.parse().ok()?))
+        }
+        _ => Some((authority.to_string(), default_port)),
+    }
+}
+
+/// TCP handshake only: enough to tell "the provider is reachable" from "the
+/// path or DNS is broken", without spending TLS or an API call.
+async fn tcp_reachable(base_url: &str) -> bool {
+    let Some((host, port)) = url_host_port(base_url) else {
+        return false;
+    };
+    matches!(
+        timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect((host.as_str(), port))
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// Rewrite `body.model` for a backend whose `model_map` renames models. Only
+/// cloud nodes carry a map, so a local engine never pays the parse.
+fn remap_model_body(body: &[u8], map: &HashMap<String, String>) -> Option<Vec<u8>> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let current = value.get("model").and_then(Value::as_str)?;
+    let mapped = map.get(current)?;
+    if mapped == current {
+        return None;
+    }
+    *value.get_mut("model")? = Value::String(mapped.clone());
+    serde_json::to_vec(&value).ok()
+}
+
+
 /// True when the request carries images or video. Walks the content blocks of
 /// `messages` (OpenAI/Anthropic chat) and `input` (Responses) looking for
 /// media-typed blocks: a `type` that names image/video, or an object holding
@@ -6334,6 +6449,9 @@ async fn forward_inner(
     let Some(backend) = balancer.backend(name) else {
         anyhow::bail!("unknown backend {name}");
     };
+    // A cloud node may map a client model name onto the provider's own id.
+    let remapped = remap_model_body(body, &backend.model_map);
+    let body: &[u8] = remapped.as_deref().unwrap_or(body);
     if let Some(sock) = backend.unix_path() {
         // Local IPC: HTTP/1.1 over a Unix domain socket. The URI's authority
         // is a placeholder; hyperlocal's connector owns the socket.
@@ -7795,6 +7913,60 @@ mod tests {
             .try_reserve_for_with(None, 0, None, None, false, Some(&empty))
             .await
             .is_none());
+    }
+
+    #[test]
+    fn a_cloud_node_carries_a_static_catalog_and_a_model_map() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"cloud","kind":"cloud","base_url":"https://api.example.com",
+                             "cloud":true,"models":["qwen3.8-flash-next"],
+                             "model_map":{"qwen3.8-flash-next":"vendor/model-v1"}}]}"#,
+        )
+        .unwrap();
+        assert!(validate_config(&cfg).is_empty(), "{:?}", validate_config(&cfg));
+        let backend = backend_from_cfg(&cfg.backends[0]);
+        assert!(backend.cloud);
+        assert_eq!(backend.static_models, vec!["qwen3.8-flash-next"]);
+        assert_eq!(
+            backend.model_map.get("qwen3.8-flash-next").map(String::as_str),
+            Some("vendor/model-v1")
+        );
+        // Unknown kinds are still rejected; cloud is not a licence for typos.
+        let bad: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"x","kind":"clod","base_url":"http://h:1"}]}"#,
+        )
+        .unwrap();
+        assert!(!validate_config(&bad).is_empty());
+    }
+
+    #[test]
+    fn model_map_rewrites_only_mapped_models() {
+        let map: HashMap<String, String> = [
+            ("qwen3.8-flash-next".to_string(), "vendor/model-v1".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let body = br#"{"model":"qwen3.8-flash-next","messages":[]}"#;
+        let rewritten = remap_model_body(body, &map).expect("mapped");
+        let value: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["model"], "vendor/model-v1");
+        // Unmapped model and a non-JSON body are passed through untouched.
+        assert!(remap_model_body(br#"{"model":"other"}"#, &map).is_none());
+        assert!(remap_model_body(b"not json", &map).is_none());
+        assert!(remap_model_body(body, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn url_host_port_defaults_by_scheme() {
+        assert_eq!(
+            url_host_port("https://api.example.com/v1"),
+            Some(("api.example.com".to_string(), 443))
+        );
+        assert_eq!(
+            url_host_port("http://10.0.44.10:8095"),
+            Some(("10.0.44.10".to_string(), 8095))
+        );
+        assert_eq!(url_host_port("unix:/run/x.sock"), None);
     }
 
     #[test]

@@ -139,6 +139,12 @@
           <input id="fPriority" type="number" min="0" max="1000" value="0"></div>
         <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
           <input id="fLabel" placeholder="qwen3.8-flash-next"></div>
+        <div class="field"><label>Static models <span class="hint" data-tip="Cloud providers often expose no /v1/models: list the model ids here (comma-separated). They are advertised and routed exactly like engine-reported ones.">?</span></label>
+          <input id="fModels" placeholder="qwen3.8-flash-next, glm-5.3"></div>
+        <div class="field"><label>Model map <span class="hint" data-tip="Client model → upstream model, one per line (client: provider-id). Lets your token model ride on the provider's own id; the response keeps the provider's name.">?</span></label>
+          <textarea id="fModelMap" rows="2" placeholder="qwen3.8-flash-next: qwen/qwen3.8-flash-next-2026-11-01"></textarea></div>
+        <div class="field"><label>Cloud node <span class="hint" data-tip="Marks an upstream provider this fleet does not run: the dashboard groups it as a cloud point. Routing is the same as openai.">?</span></label>
+          <input type="checkbox" id="fCloud"></div>
         <div class="field"><label>Max context override <span class="hint" data-tip="Only for engines that do not report a context window (LM Studio, MLX-VLM, plain OpenAI). 0 = read from telemetry. Requests longer than this are never routed here.">?</span></label>
           <input id="fMaxCtx" type="number" min="0" value="0"></div>
         <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
@@ -453,6 +459,9 @@ function openEditor(index) {
   $("#fSlots").value = slotsOf(b);
   $("#fPriority").value = b.priority || 0;
   $("#fLabel").value = b.label || "";
+  $("#fModels").value = (b.models || []).join(", ");
+  $("#fModelMap").value = Object.entries(b.model_map || {}).map(([from, to]) => `${from}: ${to}`).join("\n");
+  $("#fCloud").checked = b.cloud === true || b.kind === "cloud";
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
   $("#fRequests").value = b.requests_url || "";
@@ -491,9 +500,25 @@ function collectNode() {
     telemetry_token: $("#fTelemetryToken").value || undefined,
     unified_memory: $("#fUnified").value === "" ? undefined : $("#fUnified").value === "true",
     api_key: $("#fKey").value || undefined,
+    models: splitList($("#fModels").value),
+    model_map: parseModelMap($("#fModelMap").value),
+    cloud: $("#fCloud").checked || $("#fKind").value === "cloud" ? true : undefined,
   };
   Object.keys(node).forEach((k) => { if (node[k] === undefined) delete node[k]; });
   return node;
+}
+
+/// "from: to" per line → object; blank lines are ignored.
+function parseModelMap(text) {
+  const map = {};
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [from, ...rest] = trimmed.split(":");
+    const to = rest.join(":").trim();
+    if (from.trim() && to) map[from.trim()] = to;
+  }
+  return Object.keys(map).length ? map : undefined;
 }
 
 function saveNode() {
