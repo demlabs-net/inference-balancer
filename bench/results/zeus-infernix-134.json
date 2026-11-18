@@ -1,0 +1,190 @@
+[
+ {
+  "tag": "zeus-13.4",
+  "tokens": 11000,
+  "clients": 1,
+  "prompt_tokens": 19230,
+  "decode_med": 102.2,
+  "ttft_med": 2.89,
+  "aggregate_med": 47.5,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     82.1
+    ],
+    "ttft": [
+     25.6
+    ],
+    "aggregate": 8.9,
+    "prompt_tokens": 19230
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     102.2
+    ],
+    "ttft": [
+     2.89
+    ],
+    "aggregate": 47.5,
+    "prompt_tokens": 19364
+   },
+   {
+    "round": 2,
+    "per_req_decode": [
+     107.5
+    ],
+    "ttft": [
+     2.73
+    ],
+    "aggregate": 50.1,
+    "prompt_tokens": 19355
+   }
+  ]
+ },
+ {
+  "tag": "zeus-13.4",
+  "tokens": 11000,
+  "clients": 2,
+  "prompt_tokens": 19463,
+  "decode_med": 95.8,
+  "ttft_med": 4.06,
+  "aggregate_med": 68.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     96.3,
+     119.3
+    ],
+    "ttft": [
+     2.84,
+     8.25
+    ],
+    "aggregate": 45.4,
+    "prompt_tokens": 19463
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     123.8,
+     52.4
+    ],
+    "ttft": [
+     5.43,
+     2.59
+    ],
+    "aggregate": 68.4,
+    "prompt_tokens": 19328
+   },
+   {
+    "round": 2,
+    "per_req_decode": [
+     138.3,
+     53.3
+    ],
+    "ttft": [
+     5.55,
+     2.58
+    ],
+    "aggregate": 69.2,
+    "prompt_tokens": 19345
+   }
+  ]
+ },
+ {
+  "tag": "zeus-13.4",
+  "tokens": 22000,
+  "clients": 1,
+  "prompt_tokens": 38619,
+  "decode_med": 196.8,
+  "ttft_med": 5.14,
+  "aggregate_med": 39.8,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     201.9
+    ],
+    "ttft": [
+     5.14
+    ],
+    "aggregate": 40.0,
+    "prompt_tokens": 38619
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     196.8
+    ],
+    "ttft": [
+     5.12
+    ],
+    "aggregate": 39.8,
+    "prompt_tokens": 38472
+   },
+   {
+    "round": 2,
+    "per_req_decode": [
+     187.3
+    ],
+    "ttft": [
+     5.16
+    ],
+    "aggregate": 39.2,
+    "prompt_tokens": 38672
+   }
+  ]
+ },
+ {
+  "tag": "zeus-13.4",
+  "tokens": 22000,
+  "clients": 2,
+  "prompt_tokens": 38638,
+  "decode_med": 85.8,
+  "ttft_med": 7.95,
+  "aggregate_med": 40.6,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     33.6,
+     130.4
+    ],
+    "ttft": [
+     5.15,
+     11.0
+    ],
+    "aggregate": 39.5,
+    "prompt_tokens": 38638
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     34.9,
+     137.2
+    ],
+    "ttft": [
+     5.17,
+     10.69
+    ],
+    "aggregate": 40.8,
+    "prompt_tokens": 38777
+   },
+   {
+    "round": 2,
+    "per_req_decode": [
+     136.7,
+     34.8
+    ],
+    "ttft": [
+     10.75,
+     5.14
+    ],
+    "aggregate": 40.6,
+    "prompt_tokens": 38513
+   }
+  ]
+ }
+]
