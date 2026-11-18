@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock as StdRwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -46,6 +46,8 @@ use tokio::{
     time::timeout,
 };
 
+mod store;
+
 /// A peer's /health view is trusted for this long after it was fetched.
 const PEER_FRESH_S: u64 = 30;
 
@@ -61,10 +63,14 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 // each turn to a different engine. Only conversation-scoped headers qualify.
 const STICKY_HEADERS: [&str; 3] = ["x-conversation-id", "x-session-id", "x-thread-id"];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct BackendCfg {
     name: String,
     base_url: String,
+    /// Display order in the dashboard and the admin node list. The store
+    /// seeds it from the file order; edits keep it stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<u32>,
     #[serde(default = "one")]
     default_slots: u32,
     /// `strata` (default) reads `/v1/status` + `/metrics` (JSON). `vllm` reads
@@ -130,7 +136,7 @@ struct BackendCfg {
 }
 
 /// One `context_slots` entry of a backend config.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct ContextSlotRule {
     /// Estimated context (prompt + max_tokens) at or above which the rule applies.
     min_tokens: u32,
@@ -150,7 +156,7 @@ fn default_kind() -> String {
     "strata".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct Config {
     #[serde(default = "default_listen")]
     listen: String,
@@ -194,6 +200,10 @@ struct Config {
     /// or absent keeps the admin open, protected by dashboard_token only.
     #[serde(default)]
     admin_password: Option<String>,
+    /// Shared configuration store (NATS JetStream KV). Absent = file mode,
+    /// the previous behaviour: the admin writes this file and restarts.
+    #[serde(default)]
+    store: Option<store::StoreSection>,
     backends: Vec<BackendCfg>,
 }
 
@@ -310,6 +320,7 @@ enum Protocol {
 #[derive(Clone)]
 struct Backend {
     name: String,
+    order: u32,
     base_url: String,
     default_slots: u32,
     kind: String,
@@ -335,6 +346,7 @@ struct Backend {
 fn backend_from_cfg(b: &BackendCfg) -> Backend {
     Backend {
         name: b.name.clone(),
+        order: b.order.unwrap_or(0),
         base_url: if b.base_url.starts_with("unix:") || b.base_url.starts_with("ipc:") {
             b.base_url.trim().to_string()
         } else {
@@ -910,9 +922,47 @@ impl Drop for LiveHandle {
     }
 }
 
+/// Tunables the shared store may replace without a restart. Bootstrap-only
+/// fields (listen, port, the store connection itself) are deliberately absent.
+#[derive(Clone, Debug)]
+struct Hot {
+    poll_interval_s: f64,
+    stick_ttl_s: f64,
+    /// Bootstrap-only: the reqwest client (and its pool) is built once.
+    #[allow(dead_code)]
+    connect_timeout_s: f64,
+    read_timeout_s: f64,
+    down_cooldown_s: f64,
+    queue_timeout_s: f64,
+    shutdown_drain_s: f64,
+    admin_password: Option<String>,
+    dashboard_token: Option<String>,
+}
+
+impl Hot {
+    fn from_cfg(cfg: &Config) -> Self {
+        Self {
+            poll_interval_s: cfg.poll_interval_s,
+            stick_ttl_s: cfg.stick_ttl_s,
+            connect_timeout_s: cfg.connect_timeout_s,
+            read_timeout_s: cfg.read_timeout_s,
+            down_cooldown_s: cfg.down_cooldown_s,
+            queue_timeout_s: cfg.queue_timeout_s,
+            shutdown_drain_s: cfg.shutdown_drain_s,
+            admin_password: cfg.admin_password.clone(),
+            dashboard_token: cfg.dashboard_token.clone(),
+        }
+    }
+}
+
 struct Balancer {
     cfg: Config,
-    backends: Vec<Backend>,
+    /// Backends as the gate sees them. A store change replaces the whole list
+    /// (`apply_snapshot`), so readers take a cheap clone instead of holding a
+    /// lock across an await.
+    backends: StdRwLock<Vec<Backend>>,
+    /// Tunables a store change may replace without a restart.
+    hot: StdRwLock<Hot>,
     states: RwLock<HashMap<String, BackendState>>,
     sticky: RwLock<HashMap<String, (String, Instant)>>,
     down_until: RwLock<HashMap<String, Instant>>,
@@ -920,10 +970,10 @@ struct Balancer {
     /// backend — this IS the slot reservation: `reserve` only hands out a
     /// backend while `inflight < slots`, so a strata/vllm engine never sees
     /// more concurrent requests than it has slots (no outside-slot wait).
-    inflight: HashMap<String, Arc<AtomicU32>>,
+    inflight: StdRwLock<HashMap<String, Arc<AtomicU32>>>,
     /// In-flight requests above a `context_slots` threshold, per backend: the
     /// second CAS of the gate, so long contexts share a capped side pool.
-    long_inflight: HashMap<String, Arc<AtomicU32>>,
+    long_inflight: StdRwLock<HashMap<String, Arc<AtomicU32>>>,
     /// Global count of requests that finished a response. Shutdown uses it to
     /// wait for the requests that existed at signal time without also waiting
     /// for every request that keeps arriving under continuous load.
@@ -951,12 +1001,16 @@ struct Balancer {
     unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
     /// Admin login sessions: cookie id -> creation time (in-memory, 8h TTL).
     admin_sessions: RwLock<HashMap<String, Instant>>,
-    /// Peer balancer URLs from the config.
-    peers: Vec<String>,
+    /// Peer balancer URLs from the config (replaceable by a store change).
+    peers: StdRwLock<Vec<String>>,
+    /// One poll task per backend name; reconciled by `sync_pollers`.
+    poller_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// The freshest /health view of every peer, by peer URL.
     peer_views: std::sync::Mutex<HashMap<String, PeerView>>,
     /// Recent administrative actions (newest first, bounded).
     admin_log: Mutex<VecDeque<Value>>,
+    /// Shared store, when the fleet runs with one (file mode leaves it None).
+    store: Option<Arc<store::Store>>,
 }
 
 impl Balancer {
@@ -990,14 +1044,16 @@ impl Balancer {
             .map(|b| (b.name.clone(), Arc::new(AtomicU32::new(0))))
             .collect();
         let peers = cfg.peers.clone();
-        let mut balancer = Arc::new(Self {
+        let hot = Hot::from_cfg(&cfg);
+        let balancer = Arc::new(Self {
             cfg,
-            backends,
+            backends: StdRwLock::new(backends),
+            hot: StdRwLock::new(hot),
             states: RwLock::new(states),
             sticky: RwLock::new(HashMap::new()),
             down_until: RwLock::new(HashMap::new()),
-            inflight,
-            long_inflight,
+            inflight: StdRwLock::new(inflight),
+            long_inflight: StdRwLock::new(long_inflight),
             completed: Arc::new(AtomicU64::new(0)),
             queued_here: AtomicU32::new(0),
             slot_freed: Arc::new(Notify::new()),
@@ -1011,30 +1067,125 @@ impl Balancer {
             shutting_down: AtomicBool::new(false),
             unix_clients: Mutex::new(HashMap::new()),
             admin_sessions: RwLock::new(HashMap::new()),
-            peers: Vec::new(),
+            peers: StdRwLock::new(peers),
+            poller_tasks: Mutex::new(HashMap::new()),
             peer_views: std::sync::Mutex::new(HashMap::new()),
             admin_log: Mutex::new(VecDeque::new()),
+            store: None,
         });
-        // `peers` can't move out of cfg inside the Self literal above (cfg is
-        // consumed whole), so it is patched in after the fact.
-        {
-            let strong = Arc::get_mut(&mut balancer).expect("fresh balancer has one owner");
-            strong.peers = peers;
-        }
         Ok(balancer)
     }
 
-    fn backend(&self, name: &str) -> Option<&Backend> {
-        self.backends.iter().find(|b| b.name == name)
+    fn attach_store(self: &mut Arc<Self>, store: Arc<store::Store>) {
+        Arc::get_mut(self).expect("fresh balancer has one owner").store = Some(store);
     }
 
-    #[cfg(test)]
-    fn backends(&self) -> &[Backend] {
-        &self.backends
+    /// Apply a store snapshot in-process: backends, tunables and peers.
+    /// `enabled` is config-owned (it follows the snapshot), `draining` is
+    /// runtime-only and survives an edit.
+    async fn apply_snapshot(self: &Arc<Self>, snapshot: &store::Snapshot) {
+        let mut hot = self.hot();
+        let s = &snapshot.settings;
+        if let Some(v) = s.poll_interval_s {
+            hot.poll_interval_s = v;
+        }
+        if let Some(v) = s.stick_ttl_s {
+            hot.stick_ttl_s = v;
+        }
+        if let Some(v) = s.connect_timeout_s {
+            hot.connect_timeout_s = v;
+        }
+        if let Some(v) = s.read_timeout_s {
+            hot.read_timeout_s = v;
+        }
+        if let Some(v) = s.down_cooldown_s {
+            hot.down_cooldown_s = v;
+        }
+        if let Some(v) = s.queue_timeout_s {
+            hot.queue_timeout_s = v;
+        }
+        if let Some(v) = s.shutdown_drain_s {
+            hot.shutdown_drain_s = v;
+        }
+        if let Some(v) = &s.admin_password {
+            hot.admin_password = Some(v.clone());
+        }
+        if let Some(v) = &s.dashboard_token {
+            hot.dashboard_token = Some(v.clone());
+        }
+        *self.hot.write().unwrap() = hot;
+        if let Some(peers) = &s.peers {
+            *self.peers.write().unwrap() = peers.clone();
+        }
+
+        let previous: HashMap<String, Backend> = self
+            .backends()
+            .into_iter()
+            .map(|b| (b.name.clone(), b))
+            .collect();
+        let mut list: Vec<Backend> = snapshot.backends.values().map(backend_from_cfg).collect();
+        list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        for backend in &mut list {
+            if let Some(old) = previous.get(&backend.name) {
+                backend.draining = Arc::clone(&old.draining);
+            }
+        }
+        *self.backends.write().unwrap() = list.clone();
+
+        {
+            let mut states = self.states.write().await;
+            let wanted: HashSet<&str> = list.iter().map(|b| b.name.as_str()).collect();
+            states.retain(|name, _| wanted.contains(name.as_str()));
+            for b in &list {
+                states
+                    .entry(b.name.clone())
+                    .or_insert_with(|| BackendState::new(b.default_slots));
+            }
+        }
+        {
+            let mut inflight = self.inflight.write().unwrap();
+            let mut long = self.long_inflight.write().unwrap();
+            for b in &list {
+                inflight
+                    .entry(b.name.clone())
+                    .or_insert_with(|| Arc::new(AtomicU32::new(0)));
+                long.entry(b.name.clone())
+                    .or_insert_with(|| Arc::new(AtomicU32::new(0)));
+            }
+        }
+        self.sync_pollers();
+    }
+
+    fn backend(&self, name: &str) -> Option<Backend> {
+        self.backends
+            .read()
+            .unwrap()
+            .iter()
+            .find(|b| b.name == name)
+            .cloned()
+    }
+
+    fn backends(&self) -> Vec<Backend> {
+        self.backends.read().unwrap().clone()
+    }
+
+    /// The tunables as of this moment (a store change swaps them wholesale).
+    fn hot(&self) -> Hot {
+        self.hot.read().unwrap().clone()
+    }
+
+    fn inflight_counter(&self, name: &str) -> Option<Arc<AtomicU32>> {
+        self.inflight.read().unwrap().get(name).cloned()
+    }
+
+    fn long_inflight_counter(&self, name: &str) -> Option<Arc<AtomicU32>> {
+        self.long_inflight.read().unwrap().get(name).cloned()
     }
 
     fn inflight(&self, name: &str) -> u32 {
         self.inflight
+            .read()
+            .unwrap()
             .get(name)
             .map(|counter| counter.load(Ordering::Relaxed))
             .unwrap_or(0)
@@ -1046,6 +1197,8 @@ impl Balancer {
         self.queued_here.load(Ordering::Relaxed)
             + self
                 .inflight
+                .read()
+                .unwrap()
                 .values()
                 .map(|counter| counter.load(Ordering::Relaxed))
                 .sum::<u32>()
@@ -1135,8 +1288,8 @@ impl Balancer {
         model: Option<&str>,
         vision: bool,
     ) -> Option<(String, InflightGuard)> {
-        let deadline = Instant::now() + Duration::from_secs_f64(self.cfg.queue_timeout_s.max(0.0));
-        let poll = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
+        let deadline = Instant::now() + Duration::from_secs_f64(self.hot().queue_timeout_s.max(0.0));
+        let poll = Duration::from_secs_f64(self.hot().poll_interval_s.max(0.2));
         loop {
             if self.shutting_down() {
                 return None;
@@ -1241,7 +1394,7 @@ impl Balancer {
     /// A media request with no such backend fails fast instead of waiting in
     /// the queue for a slot that can never take it.
     async fn any_vision_backend(&self) -> bool {
-        self.backends
+        self.backends()
             .iter()
             .any(|b| b.vision && self.enabled(&b.name))
     }
@@ -1424,8 +1577,7 @@ impl Balancer {
             })
         };
         let long_busy = |name: &str| -> u32 {
-            self.long_inflight
-                .get(name)
+            self.long_inflight_counter(name)
                 .map(|c| c.load(Ordering::Acquire))
                 .unwrap_or(0)
         };
@@ -1441,7 +1593,7 @@ impl Balancer {
         if let Some(key) = key {
             let sticky = self.sticky.read().await;
             if let Some((name, at)) = sticky.get(key) {
-                if at.elapsed() <= Duration::from_secs_f64(self.cfg.stick_ttl_s)
+                if at.elapsed() <= Duration::from_secs_f64(self.hot().stick_ttl_s)
                     && usable.iter().any(|n| n == name)
                     && has_room(&states, name)
                     && serves(&states, name)
@@ -1482,7 +1634,7 @@ impl Balancer {
         // Reserve the slot atomically so two simultaneous requests cannot
         // take the same last free slot. CAS from the engine-visible count:
         // only accept if below capacity.
-        let counter = self.inflight.get(&name)?.clone();
+        let counter = self.inflight_counter(&name)?;
         loop {
             let cur = counter.load(Ordering::Acquire);
             // Engine-side occupancy may already exceed a local low count
@@ -1504,7 +1656,7 @@ impl Balancer {
         // slot and the request waits in the queue like any other full gate.
         let mut long_counter = None;
         if let Some(rule) = ctx_rule(&name) {
-            let long = self.long_inflight.get(&name)?.clone();
+            let long = self.long_inflight_counter(&name)?;
             let mut taken = false;
             loop {
                 let cur = long.load(Ordering::Acquire);
@@ -1553,15 +1705,46 @@ impl Balancer {
     }
 
     // ── load polling ─────────────────────────────────────────────────────
+    /// One task per backend *name*: every tick it reads the current backend
+    /// definition, so a store change (endpoint, slots, key, context) applies
+    /// on the next poll without a restart. A name that disappears ends its
+    /// task; `sync_pollers` starts tasks for names that appear.
     fn spawn_pollers(self: &Arc<Self>) {
-        for backend in &self.backends {
+        self.sync_pollers();
+    }
+
+    fn sync_pollers(self: &Arc<Self>) {
+        let names: HashSet<String> = self.backends().iter().map(|b| b.name.clone()).collect();
+        {
+            let mut tasks = self.poller_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            tasks.retain(|name, handle| {
+                if names.contains(name) {
+                    true
+                } else {
+                    handle.abort();
+                    false
+                }
+            });
+        }
+        for name in names {
+            let already = self
+                .poller_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&name);
+            if already {
+                continue;
+            }
             let balancer = Arc::clone(self);
-            let name = backend.name.clone();
-            let backend = backend.clone();
-            let slots = backend.default_slots;
-            let interval = Duration::from_secs_f64(self.cfg.poll_interval_s.max(0.2));
-            tokio::spawn(async move {
+            let task_name = name.clone();
+            let handle = tokio::spawn(async move {
                 loop {
+                    let Some(backend) = balancer.backend(&task_name) else {
+                        break;
+                    };
+                    let slots = backend.default_slots;
+                    let interval =
+                        Duration::from_secs_f64(balancer.hot().poll_interval_s.max(0.2));
                     let result = match backend.protocol() {
                         Protocol::Strata => balancer.poll_once(&backend, slots).await,
                         Protocol::OpenAi => balancer.poll_openai(&backend, slots).await,
@@ -1570,7 +1753,7 @@ impl Balancer {
                     // the sleep below would stall every routing decision.
                     {
                         let mut states = balancer.states.write().await;
-                        let state = states.entry(name.clone()).or_default();
+                        let state = states.entry(task_name.clone()).or_default();
                         match result {
                             Ok(polled) => {
                                 let metrics_ok = polled.detail.is_some();
@@ -1612,6 +1795,10 @@ impl Balancer {
                     tokio::time::sleep(interval).await;
                 }
             });
+            self.poller_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name, handle);
         }
     }
 
@@ -1619,12 +1806,18 @@ impl Balancer {
     /// dashboard stays truthful about nodes this balancer cannot reach
     /// itself (a degraded network path reads as "down" locally while the
     /// node is alive and busy). Freshness window: PEER_FRESH_S seconds.
+    /// One task walks the current peer list every tick, so a store change to
+    /// the peers applies without a restart.
     fn spawn_peer_pollers(self: &Arc<Self>) {
-        for url in self.peers.clone() {
-            let balancer = Arc::clone(self);
-            let interval = Duration::from_secs_f64(self.cfg.poll_interval_s.max(1.0));
-            tokio::spawn(async move {
-                loop {
+        let balancer = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let peers = balancer
+                    .peers
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                for url in peers {
                     let request = balancer
                         .client
                         .get(format!("{url}/health"))
@@ -1633,8 +1826,7 @@ impl Balancer {
                         Ok(response) => match response.json::<Value>().await {
                             Ok(health) => {
                                 let view = parse_peer_health(&health, Instant::now());
-                                let with_url = (url.clone(), view);
-                                Some(with_url)
+                                Some((url.clone(), view))
                             }
                             Err(_) => None,
                         },
@@ -1645,21 +1837,15 @@ impl Balancer {
                             .peer_views
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        match parsed {
-                            Some((url, view)) => {
-                                views.insert(url, view);
-                            }
-                            None => {
-                                // A peer that stopped answering leaves its
-                                // last view to age out of the freshness
-                                // window; nothing reads stale entries.
-                            }
+                        if let Some((url, view)) = parsed {
+                            views.insert(url, view);
                         }
                     }
-                    tokio::time::sleep(interval).await;
                 }
-            });
-        }
+                let interval = Duration::from_secs_f64(balancer.hot().poll_interval_s.max(1.0));
+                tokio::time::sleep(interval).await;
+            }
+        });
     }
 
     /// The freshest peer view of one backend, within the freshness window.
@@ -2181,7 +2367,7 @@ impl Balancer {
         let mut down = self.down_until.write().await;
         down.insert(
             name.to_string(),
-            Instant::now() + Duration::from_secs_f64(self.cfg.down_cooldown_s),
+            Instant::now() + Duration::from_secs_f64(self.hot().down_cooldown_s),
         );
     }
 
@@ -2465,8 +2651,9 @@ impl Balancer {
         let states = self.states.read().await;
         let sticky = self.sticky.read().await.len();
         let mut any_usable = false;
-        let mut backends = Vec::with_capacity(self.backends.len());
-        for b in &self.backends {
+        let backend_list = self.backends();
+        let mut backends = Vec::with_capacity(backend_list.len());
+        for b in &backend_list {
             let s = states.get(&b.name).cloned().unwrap_or_default();
             let inflight = self.inflight(&b.name);
             // Occupancy has one definition: the larger of what the engine
@@ -2518,8 +2705,7 @@ impl Balancer {
                         "min_tokens": r.min_tokens,
                         "slots": r.slots,
                         "busy": self
-                            .long_inflight
-                            .get(&b.name)
+                            .long_inflight_counter(&b.name)
                             .map(|c| c.load(Ordering::Acquire))
                             .unwrap_or(0),
                     }))
@@ -2576,8 +2762,8 @@ fn new_session_id(password: &str) -> String {
 /// The dashboard and its API are open unless `dashboard_token` is configured. A browser gets the
 /// cookie from `/dashboard?token=...`; scripts may use `Authorization: Bearer` or X-Dashboard-Token.
 fn dashboard_allowed(balancer: &Balancer, headers: &HeaderMap) -> bool {
-    let Some(expected) = balancer
-        .cfg
+    let hot = balancer.hot();
+    let Some(expected) = hot
         .dashboard_token
         .as_deref()
         .filter(|token| !token.is_empty())
@@ -2668,7 +2854,7 @@ async fn prometheus_metrics(State(balancer): State<Arc<Balancer>>) -> Response {
     let snapshots: Vec<(String, BackendState)> = {
         let states = balancer.states.read().await;
         balancer
-            .backends
+            .backends()
             .iter()
             .filter_map(|b| states.get(&b.name).map(|s| (b.name.clone(), s.clone())))
             .collect()
@@ -2825,7 +3011,7 @@ async fn dashboard_api(
     let snapshots: Vec<(String, BackendState)> = {
         let states = balancer.states.read().await;
         balancer
-            .backends
+            .backends()
             .iter()
             .filter_map(|b| states.get(&b.name).map(|s| (b.name.clone(), s.clone())))
             .collect()
@@ -2834,13 +3020,14 @@ async fn dashboard_api(
     let mut engines = serde_json::Map::with_capacity(snapshots.len());
     for (name, state) in snapshots {
         let backend = balancer.backend(&name);
-        let kind = backend.map(|b| b.kind.clone()).unwrap_or_default();
+        let kind = backend.as_ref().map(|b| b.kind.clone()).unwrap_or_default();
         let label = backend
+            .as_ref()
             .and_then(|b| b.label.clone())
             .or_else(|| state.model.clone());
         let enabled = balancer.enabled(&name);
         let gate_slots = if enabled {
-            backend.map(|b| b.default_slots).unwrap_or(1)
+            backend.as_ref().map(|b| b.default_slots).unwrap_or(1)
         } else {
             0
         };
@@ -2857,7 +3044,7 @@ async fn dashboard_api(
             }
         }
         let draining = balancer.draining(&name);
-        let unified_memory = backend.and_then(|b| b.unified_memory);
+        let unified_memory = backend.as_ref().and_then(|b| b.unified_memory);
         let up = state.up && enabled;
         engines.insert(
             name,
@@ -3391,7 +3578,8 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
     }
     let states = balancer.states.read().await;
     let mut backends = Vec::new();
-    for b in &balancer.backends {
+    let backend_list = balancer.backends();
+    for b in &backend_list {
         let s = states.get(&b.name).cloned().unwrap_or_default();
         let down_for = {
             let down = balancer.down_until.read().await;
@@ -3446,15 +3634,24 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "queue_waiting": balancer.queued_here.load(Ordering::Relaxed),
             "uptime_s": balancer.started.elapsed().as_secs(),
             "admin_password_set": balancer
-                .cfg
+                .hot()
                 .admin_password
                 .as_deref()
                 .is_some_and(|password| !password.is_empty()),
             "admin_log": balancer.admin_log.lock().map(|q| q.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+            "store": balancer
+                .store
+                .as_ref()
+                .map(|store| serde_json::to_value(store.status()).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null),
             "auth": {
                 "token_required": token_required,
                 "warning": if token_required
-                    || balancer.cfg.admin_password.as_deref().is_some_and(|p| !p.is_empty())
+                    || balancer
+                        .hot()
+                        .admin_password
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty())
                 {
                     Value::Null
                 } else {
@@ -3626,9 +3823,16 @@ async fn admin_put_config(
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     // The browser only ever sees masked secrets; put the real values back
-    // when the editor did not change them.
+    // when the editor did not change them. With a shared store the live
+    // snapshot is the truth, not the file.
     let mut incoming = body.config;
-    let (current, _) = read_config_checked(&balancer.config_path);
+    let current: Value = if let Some(store) = balancer.store.as_ref() {
+        let mut live = balancer.cfg.clone();
+        apply_snapshot_to_cfg(&mut live, &store.snapshot());
+        serde_json::to_value(&live).unwrap_or(Value::Null)
+    } else {
+        read_config_checked(&balancer.config_path).0
+    };
     restore_secrets(&mut incoming, &current);
     let cfg: Config = match serde_json::from_value(incoming.clone()) {
         Ok(cfg) => cfg,
@@ -3649,6 +3853,50 @@ async fn admin_put_config(
             axum::Json(json!({"ok": false, "errors": errors})),
         )
             .into_response();
+    }
+    // Store mode: the bucket is the fleet's source of truth. Write only what
+    // changed; every balancer (this one included) applies it through the
+    // watch, so no restart is needed for anything but the listen address.
+    if let Some(store) = balancer.store.as_ref() {
+        let writes = match store.sync_config(&cfg).await {
+            Ok(writes) => writes,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"ok": false, "error": format!("store write failed: {err:#}")})),
+                )
+                    .into_response()
+            }
+        };
+        let bootstrap_restart = cfg.listen != balancer.cfg.listen || cfg.port != balancer.cfg.port;
+        if !balancer.config_path.as_os_str().is_empty() {
+            if let Ok(text) = serde_json::to_string_pretty(&incoming) {
+                let _ = backup_config(&balancer.config_path);
+                let _ = atomic_write(&balancer.config_path, &text);
+            }
+        }
+        balancer.audit(
+            "config_saved",
+            json!({"store": true, "writes": writes, "apply": body.apply}),
+        );
+        if bootstrap_restart && body.apply {
+            schedule_restart();
+        }
+        return axum::Json(json!({
+            "ok": true,
+            "saved": true,
+            "store": true,
+            "writes": writes,
+            "restarting": bootstrap_restart && body.apply,
+            "message": if bootstrap_restart {
+                "saved; the listen address needs a restart"
+            } else if writes == 0 {
+                "no changes"
+            } else {
+                "saved to the shared store; every balancer applies it within a second"
+            },
+        }))
+        .into_response();
     }
     if balancer.config_path.as_os_str().is_empty() {
         return (
@@ -3705,8 +3953,28 @@ async fn admin_put_config(
     .into_response()
 }
 
-async fn admin_restart(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+/// The shared store as this balancer sees it: connection state plus the live
+/// snapshot (backend names and settings) so the admin can show what the fleet
+/// agrees on right now.
+async fn admin_store(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
     if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return axum::Json(json!({"ok": true, "enabled": false})).into_response();
+    };
+    let snapshot = store.snapshot();
+    axum::Json(json!({
+        "ok": true,
+        "enabled": true,
+        "status": store.status(),
+        "backends": snapshot.backend_order(),
+        "settings": snapshot.settings,
+    }))
+    .into_response()
+}
+
+async fn admin_restart(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     balancer.audit("restart", json!({}));
@@ -3767,7 +4035,12 @@ async fn admin_enable(
     };
     backend.enabled.store(body.enabled, Ordering::Relaxed);
     let mut persisted = false;
-    if !balancer.config_path.as_os_str().is_empty() {
+    if let Some(store) = balancer.store.as_ref() {
+        if let Some(mut row) = store.snapshot().backends.get(&body.name).cloned() {
+            row.enabled = body.enabled;
+            persisted = store.put_backend(&row).await.is_ok();
+        }
+    } else if !balancer.config_path.as_os_str().is_empty() {
         let (mut current, _) = read_config_checked(&balancer.config_path);
         if let Some(rows) = current.get_mut("backends").and_then(Value::as_array_mut) {
             for row in rows {
@@ -3903,7 +4176,8 @@ async fn admin_diagnostics(State(balancer): State<Arc<Balancer>>, headers: Heade
     }
     let states = balancer.states.read().await;
     let mut backends = Vec::new();
-    for b in &balancer.backends {
+    let backend_list = balancer.backends();
+    for b in &backend_list {
         let s = states.get(&b.name).cloned().unwrap_or_default();
         backends.push(json!({
             "name": b.name,
@@ -4466,8 +4740,8 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
         // backends in config order without reserving a slot, so they keep
         // answering while the fleet is fully busy.
         let mut last_error = String::from("no backend");
-        for backend in balancer
-            .backends
+        let backend_list = balancer.backends();
+        for backend in backend_list
             .iter()
             .filter(|b| balancer.enabled(&b.name))
         {
@@ -4734,7 +5008,7 @@ async fn proxy_handler(State(balancer): State<Arc<Balancer>>, req: Request) -> R
                 // Retry through the gate: another backend may have a free
                 // slot now; never forward unreserved inference traffic.
                 if attempt == 0 {
-                    let wait = Duration::from_secs_f64(balancer.cfg.queue_timeout_s.max(0.0));
+                    let wait = Duration::from_secs_f64(balancer.hot().queue_timeout_s.max(0.0));
                     match tokio::time::timeout(
                         wait.min(Duration::from_secs(60)),
                         reserve_with_queue(
@@ -5014,7 +5288,7 @@ async fn forward_inner(
             );
         }
         let response = timeout(
-            Duration::from_secs_f64(balancer.cfg.read_timeout_s.max(1.0)),
+            Duration::from_secs_f64(balancer.hot().read_timeout_s.max(1.0)),
             client.request(request),
         )
         .await??;
@@ -5127,16 +5401,61 @@ fn relay(
     })
 }
 
+/// Overlay a store snapshot onto the bootstrap config: the fleet decides the
+/// backend list and the tunables, the file keeps only bootstrap fields
+/// (listen, port, the store connection itself).
+fn apply_snapshot_to_cfg(cfg: &mut Config, snapshot: &store::Snapshot) {
+    if !snapshot.backends.is_empty() {
+        cfg.backends = snapshot.backends.values().cloned().collect();
+        cfg.backends.sort_by(|a, b| {
+            a.order
+                .unwrap_or(0)
+                .cmp(&b.order.unwrap_or(0))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+    let s = &snapshot.settings;
+    macro_rules! overlay {
+        ($($field:ident),* $(,)?) => {$(
+            if let Some(value) = s.$field {
+                cfg.$field = value;
+            }
+        )*};
+    }
+    overlay!(
+        poll_interval_s,
+        stick_ttl_s,
+        connect_timeout_s,
+        read_timeout_s,
+        down_cooldown_s,
+        queue_timeout_s,
+        shutdown_drain_s
+    );
+    if let Some(value) = &s.admin_password {
+        cfg.admin_password = Some(value.clone());
+    }
+    if let Some(value) = &s.dashboard_token {
+        cfg.dashboard_token = Some(value.clone());
+    }
+    if let Some(value) = &s.peers {
+        cfg.peers = value.clone();
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::args().collect();
     let config_path = args
         .iter()
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| "/opt/inference-balancer/config.json".into());
-    let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    let mut cfg: Config = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    if let Some(section) = cfg.store.as_mut() {
+        if let Some(password) = section.password.as_deref() {
+            section.password = Some(expand_env(password));
+        }
+    }
     if cfg.admin_password.as_deref().unwrap_or("").is_empty() {
         eprintln!(
             "[balancer] WARNING: /admin has no password (admin API is open on {})",
@@ -5145,8 +5464,42 @@ async fn main() -> anyhow::Result<()> {
     }
     let listen = cfg.listen.clone();
     let port = cfg.port;
-    let balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
-    for backend in &balancer.backends {
+    // Shared store: when configured it is the fleet's source of truth, so the
+    // startup configuration comes from it, not from the file copy.
+    let mut store_handle: Option<Arc<store::Store>> = None;
+    if let Some(section) = cfg.store.clone() {
+        match store::Store::connect(section, &cfg).await {
+            Ok(store) => {
+                apply_snapshot_to_cfg(&mut cfg, &store.snapshot());
+                eprintln!(
+                    "[balancer] store: connected to {} as node {}",
+                    store.status().bucket,
+                    store.status().node_id
+                );
+                store_handle = Some(store);
+            }
+            Err(err) => eprintln!(
+                "[balancer] store: {err:#}; starting from {config_path} (changes will be local)"
+            ),
+        }
+    }
+    let mut balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
+    if let Some(store) = store_handle {
+        balancer.attach_store(Arc::clone(&store));
+        let mut updates = store.subscribe();
+        let target = Arc::clone(&balancer);
+        tokio::spawn(async move {
+            loop {
+                if updates.changed().await.is_err() {
+                    break;
+                }
+                let snapshot = updates.borrow().clone();
+                target.apply_snapshot(&snapshot).await;
+            }
+        });
+    }
+    let startup_backends = balancer.backends();
+    for backend in &startup_backends {
         if backend
             .api_key
             .as_deref()
@@ -5188,6 +5541,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/login", post(admin_login))
         .route("/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
+        .route("/api/admin/store", get(admin_store))
         .route("/api/admin/validate", post(admin_validate))
         .route("/api/admin/test", post(admin_test))
         .route("/api/admin/config", put(admin_put_config))
@@ -5211,7 +5565,7 @@ async fn main() -> anyhow::Result<()> {
     println!(
         "[balancer] listening on {listen}:{port} -> {}",
         balancer
-            .backends
+            .backends()
             .iter()
             .map(|b| format!("{}={}", b.name, b.base_url))
             .collect::<Vec<_>>()
@@ -5255,7 +5609,7 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
     // we resolve and let axum's graceful shutdown take over; systemd's
     // TimeoutStopSec is the final backstop — do not hard-exit here, because
     // that cuts live streams while the operator asked for a drain.
-    let cap = Duration::from_secs_f64(balancer.cfg.shutdown_drain_s.max(0.0));
+    let cap = Duration::from_secs_f64(balancer.hot().shutdown_drain_s.max(0.0));
     let started = Instant::now();
     loop {
         let left = balancer.outstanding();
@@ -6493,7 +6847,10 @@ mod tests {
         .unwrap();
         let balancer = Balancer::new(cfg).unwrap();
         assert_eq!(balancer.outstanding(), 0);
-        balancer.inflight["atlant"].store(2, Ordering::Relaxed);
+        balancer
+            .inflight_counter("atlant")
+            .expect("counter exists")
+            .store(2, Ordering::Relaxed);
         balancer.queued_here.store(1, Ordering::Relaxed);
         // A restart must treat queued work as work too, or it cuts a request
         // that has not even reached an engine yet.

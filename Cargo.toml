@@ -22,6 +22,7 @@ hyperlocal = "0.9"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 bytes = "1"
+async-nats = "0.53.0"
 
 [profile.release]
 lto = true

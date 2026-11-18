@@ -9,10 +9,28 @@
   "down_cooldown_s": 10.0,
   "queue_timeout_s": 1800,
   "shutdown_drain_s": 300,
+  "peers": [
+    "http://10.0.44.10:20129",
+    "http://10.0.44.4:20129"
+  ],
+  "store": {
+    "servers": [
+      "nats://127.0.0.1:4222",
+      "nats://10.0.44.10:4222",
+      "nats://10.0.44.4:4222"
+    ],
+    "user": "balancer",
+    "password": "${NATS_PASSWORD}",
+    "bucket": "ib-config",
+    "node_id": "atlant",
+    "seed_from_config": true,
+    "cache_path": "/var/lib/inference-balancer/store-cache.json"
+  },
   "backends": [
     {
       "name": "atlant",
-      "base_url": "http://127.0.0.1:48081",
+      "order": 0,
+      "base_url": "http://10.0.44.6:48081",
       "default_slots": 2,
       "kind": "strata",
       "label": "qwen3.8-flash-next",
@@ -20,6 +38,7 @@
     },
     {
       "name": "zeus",
+      "order": 1,
       "base_url": "http://10.0.44.10:8095",
       "default_slots": 2,
       "kind": "vllm",
@@ -34,8 +53,9 @@
     },
     {
       "name": "spark",
+      "order": 2,
       "base_url": "http://10.0.44.10:8096",
-      "default_slots": 8,
+      "default_slots": 6,
       "context_slots": [
         {
           "min_tokens": 20000,
@@ -52,11 +72,12 @@
     },
     {
       "name": "Mira Mac Studio",
+      "order": 3,
       "base_url": "http://10.0.44.4:8010",
       "default_slots": 2,
       "kind": "vllm",
       "label": "qwen3.8-27b-lr",
-      "max_context": 32768,
+      "max_context": 262144,
       "priority": 10,
       "api_key": "${MAC_MTPLX_API_KEY}",
       "unified_memory": true,
@@ -65,9 +86,5 @@
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
       "vision": false
     }
-  ],
-  "peers": [
-    "http://10.0.44.10:20129",
-    "http://10.0.44.4:20129"
   ]
 }
