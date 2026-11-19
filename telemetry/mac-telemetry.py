@@ -234,14 +234,22 @@ def chip_name() -> str:
         return "Apple silicon"
 
 
+# Absolute paths: the cron environment has a minimal PATH, so plain "sysctl"
+# failed with FileNotFoundError and /hw reported no memory at all.
+SYSCTL = "/usr/sbin/sysctl"
+VM_STAT = "/usr/bin/vm_stat"
+
+
 def memory() -> tuple[int, int]:
     total = 0
-    try:
-        total = int(subprocess.run(
-            ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=4
-        ).stdout.strip())
-    except Exception:
-        pass
+    for binary in (SYSCTL, "sysctl"):
+        try:
+            total = int(subprocess.run(
+                [binary, "-n", "hw.memsize"], capture_output=True, text=True, timeout=4
+            ).stdout.strip())
+            break
+        except Exception:
+            continue
     page = 16384
     used = 0
     text = read_vm_stat()
@@ -261,10 +269,33 @@ def memory() -> tuple[int, int]:
 
 
 def read_vm_stat() -> str:
-    try:
-        return subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=4).stdout
-    except Exception:
-        return ""
+    for binary in (VM_STAT, "vm_stat"):
+        try:
+            return subprocess.run([binary], capture_output=True, text=True, timeout=4).stdout
+        except Exception:
+            continue
+    return ""
+
+
+def swap_bytes() -> tuple[int, int]:
+    """(used, total) swap in bytes — macOS reports it as `vm.swapusage`."""
+    for binary in (SYSCTL, "sysctl"):
+        try:
+            text = subprocess.run(
+                [binary, "-n", "vm.swapusage"], capture_output=True, text=True, timeout=4
+            ).stdout
+        except Exception:
+            continue
+        used = re.search(r"used = ([0-9.]+)([MG])", text)
+        total = re.search(r"total = ([0-9.]+)([MG])", text)
+        if not used or not total:
+            continue
+        scale = {"M": 1024 ** 2, "G": 1024 ** 3}
+        return (
+            int(float(used.group(1)) * scale[used.group(2)]),
+            int(float(total.group(1)) * scale[total.group(2)]),
+        )
+    return 0, 0
 
 
 _HW_LOCK = threading.Lock()
@@ -283,11 +314,14 @@ def hardware_sample() -> tuple[float, int, int]:
 
 def hardware_payload(store: Store) -> dict:
     cpu, total, used = hardware_sample()
+    swap_used, swap_total = swap_bytes()
     model_gb = store.model_memory()
     return {
         "cpu": cpu,
         "ram_used": used,
         "ram_total": total,
+        "swap_used": swap_used,
+        "swap_total": swap_total,
         # Unified memory: the model's resident footprint is the "VRAM" the
         # dashboard can show, and it comes from the engine's own log line.
         "gpu_util": 0.0,

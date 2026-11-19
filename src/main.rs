@@ -4163,6 +4163,209 @@ async fn dashboard_set_default(
     }
 }
 
+/// One compact row per backend: exactly the numbers the dashboard draws, so the
+/// fleet view does not ship whole telemetry documents between nodes.
+async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
+    let states = balancer.states.read().await;
+    let mut out = Vec::new();
+    for backend in balancer.backends() {
+        let state = states.get(&backend.name).cloned().unwrap_or_default();
+        let detail = state.detail.as_ref();
+        let part = |key: &str| detail.get(key).cloned().unwrap_or(Value::Null);
+        let live = part("live");
+        let hw = part("hardware");
+        let vllm = part("vllm");
+        let gpus = hw
+            .get("gpus")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let gpu0 = gpus.first().cloned().unwrap_or(Value::Null);
+        // Linux sidecars report cpu in percent, the Mac reports a 0..1 load.
+        let cpu = hw.get("cpu").and_then(Value::as_f64).or_else(|| {
+            hw.get("load")
+                .and_then(|load| load.get("load1_norm"))
+                .and_then(Value::as_f64)
+                .map(|norm| norm * 100.0)
+        });
+        // The Mac sidecar reports GiB under memory/swap, Linux ones report bytes.
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let gib_to_bytes = |value: Option<&Value>| -> Option<u64> {
+            value
+                .and_then(Value::as_f64)
+                .filter(|gib| *gib > 0.0)
+                .map(|gib| (gib * GIB) as u64)
+        };
+        let memory = hw.get("memory");
+        let swap = hw.get("swap");
+        let ram_used = hw
+            .get("ram_used")
+            .and_then(Value::as_u64)
+            .or_else(|| gib_to_bytes(memory.and_then(|m| m.get("used_gib"))));
+        let ram_total = hw
+            .get("ram_total")
+            .and_then(Value::as_u64)
+            .or_else(|| gib_to_bytes(memory.and_then(|m| m.get("total_gib"))));
+        let swap_used = hw
+            .get("swap_used")
+            .and_then(Value::as_u64)
+            .or_else(|| gib_to_bytes(swap.and_then(|m| m.get("used_gib"))));
+        let swap_total = hw
+            .get("swap_total")
+            .and_then(Value::as_u64)
+            .or_else(|| gib_to_bytes(swap.and_then(|m| m.get("total_gib"))));
+        let gpu_util = hw
+            .get("gpu_util")
+            .and_then(Value::as_f64)
+            .or_else(|| gpu0.get("util").and_then(Value::as_f64));
+        let gpu_temp = hw
+            .get("gpu_temp")
+            .and_then(Value::as_f64)
+            .or_else(|| gpu0.get("temp").and_then(Value::as_f64));
+        let gpu_power = hw
+            .get("gpu_power")
+            .and_then(Value::as_f64)
+            .or_else(|| gpu0.get("power").and_then(Value::as_f64));
+        let gpu_mem_used = hw
+            .get("gpu_mem_used")
+            .and_then(Value::as_u64)
+            .or_else(|| gpu0.get("mem_used").and_then(Value::as_u64));
+        let gpu_mem_total = hw
+            .get("gpu_mem_total")
+            .and_then(Value::as_u64)
+            .or_else(|| gpu0.get("mem_total").and_then(Value::as_u64));
+        let requests: Vec<Value> = live
+            .get("requests")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        json!({
+                            "user": r.get("user"),
+                            "ip": r.get("ip"),
+                            "state": r.get("state"),
+                            "tok_s": r.get("tok_s"),
+                            "prompt_tokens": r.get("prompt_tokens"),
+                            "generated": r.get("generated"),
+                            "elapsed_s": r.get("elapsed_s"),
+                            "model": r.get("model"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cache_queries = vllm
+            .get("prefix_cache_queries")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let cache_hits = vllm
+            .get("prefix_cache_hits")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let cache_share = (cache_queries > 0.0).then(|| cache_hits / cache_queries);
+        let enabled = balancer.enabled(&backend.name);
+        let inflight = balancer.inflight(&backend.name);
+        let busy = state.busy_slots.max(inflight);
+        out.push(json!({
+            "node": balancer.node_label(),
+            "name": backend.name,
+            "kind": backend.kind,
+            "label": backend.label,
+            "model": state.model,
+            "up": state.up && enabled,
+            "enabled": enabled,
+            "draining": balancer.draining(&backend.name),
+            "busy": busy,
+            "gate_slots": if enabled { backend.default_slots } else { 0 },
+            "queued": state.queued,
+            "waiting": state.waiting,
+            "tok_s": live.get("tok_s"),
+            "stage": live.get("state"),
+            "kv": vllm.get("kv_cache_usage"),
+            "cache": cache_share,
+            "cpu": cpu,
+            "ram_used": ram_used,
+            "ram_total": ram_total,
+            "swap_used": swap_used,
+            "swap_total": swap_total,
+            "gpu_util": gpu_util,
+            "gpu_temp": gpu_temp,
+            "gpu_power": gpu_power,
+            "gpu_mem_used": gpu_mem_used,
+            "gpu_mem_total": gpu_mem_total,
+            "load1": hw.get("load").and_then(|l| l.get("load1")),
+            "live": requests,
+            "error": state.error,
+        }));
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct FleetEnginesQuery {
+    /// `?local=1` returns this node only. The fan-out uses it so a peer that
+    /// happens to be ourselves in the shared roster cannot recurse.
+    #[serde(default)]
+    local: Option<u8>,
+}
+
+/// The fleet's engines: this node plus every peer that answers in time. Used by
+/// the dashboard's fleet-wide engine and routing widgets.
+async fn fleet_engines(
+    State(balancer): State<Arc<Balancer>>,
+    Query(query): Query<FleetEnginesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let local = engine_rows(&balancer).await;
+    if query.local.unwrap_or(0) == 1 {
+        return axum::Json(json!({"ok": true, "node": balancer.node_label(), "engines": local}))
+            .into_response();
+    }
+    let peers = balancer
+        .peers
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let auth = headers.get(header::AUTHORIZATION).cloned();
+    let fetches = peers.into_iter().map(|url| {
+        let client = balancer.client.clone();
+        let auth = auth.clone();
+        async move {
+            let mut request = client
+                .get(format!("{url}/api/fleet/engines?local=1"))
+                .timeout(Duration::from_millis(1500));
+            if let Some(value) = auth {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            match request.send().await {
+                Ok(response) => match response.json::<Value>().await {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        json!({"node": url, "url": url, "ok": false, "error": err.to_string()})
+                    }
+                },
+                Err(err) => json!({"node": url, "url": url, "ok": false, "error": err.to_string()}),
+            }
+        }
+    });
+    let me = balancer.node_label();
+    let remote: Vec<Value> = futures_util::future::join_all(fetches)
+        .await
+        .into_iter()
+        .filter(|row| row.get("node").and_then(Value::as_str) != Some(me.as_str()))
+        .collect();
+    axum::Json(json!({
+        "ok": true,
+        "node": me,
+        "engines": local,
+        "peers": remote,
+    }))
+    .into_response()
+}
+
 /// Per-balancer queue depth: the local node plus every peer whose /health is
 /// fresh. The queue widget's "all" mode highlights the local row.
 async fn fleet_queue(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
@@ -7526,6 +7729,7 @@ async fn main() -> anyhow::Result<()> {
                 .delete(dashboard_delete),
         )
         .route("/api/fleet/queue", get(fleet_queue))
+        .route("/api/fleet/engines", get(fleet_engines))
         .route("/api/token-usage", get(token_usage_api))
         .route("/api/fleet/requests", get(fleet_requests))
         .route("/api/recent", get(recent_list))

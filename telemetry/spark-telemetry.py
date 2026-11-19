@@ -62,6 +62,16 @@ def meminfo() -> tuple[int, int]:
     return total, total - values.get("MemAvailable", 0)
 
 
+def swap_bytes() -> tuple[int, int]:
+    """(used, total) swap from /proc/meminfo."""
+    values = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, raw = line.split(":", 1)
+        values[key] = int(raw.split()[0]) * 1024
+    total = values.get("SwapTotal", 0)
+    return total - values.get("SwapFree", 0), total
+
+
 def thermal() -> int | None:
     best = None
     base = "/sys/class/thermal"
@@ -233,11 +243,14 @@ class Handler(BaseHTTPRequestHandler):
                 dt_idle = current[1] - previous[1]
                 cpu = round(100 * (1 - dt_idle / dt_total), 1) if dt_total > 0 else 0.0
             total, used = meminfo()
+            swap_used, swap_total = swap_bytes()
             util, temp, power = gpu()
             body = json.dumps({
                 "cpu": cpu,
                 "ram_used": used,
                 "ram_total": total,
+        "swap_used": swap_used,
+        "swap_total": swap_total,
                 "gpu_util": util,
                 "gpu_temp": temp,
                 "gpu_power": power,

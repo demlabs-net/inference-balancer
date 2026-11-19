@@ -70,6 +70,7 @@ function colorFor(name, palette) {
 let data = null;
 let fleetQueue = null;
 let fleetRequests = null;
+let fleetEngines = null;
 let grid = null;
 let dashName = "main";
 let dashNames = [];
@@ -151,65 +152,171 @@ REGISTRY.models = {
   },
 };
 
+/// Bytes → "236G" / "1.2G": hardware numbers are huge and unreadable raw.
+function fmtBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 1024 ** 4) return (n / 1024 ** 4).toFixed(1) + "T";
+  if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(0) + "G";
+  if (n >= 1024 ** 2) return (n / 1024 ** 2).toFixed(0) + "M";
+  return Math.round(n / 1024) + "K";
+}
+
+/// One shape for local telemetry and for the fleet rows, so a card renders the
+/// same whether it came from `/api/dashboard` or `/api/fleet/engines`.
+function flatEngine(name, e, node) {
+  const metrics = e.metrics || {};
+  const hw = metrics.hardware || {};
+  const vllm = metrics.vllm || {};
+  const live = metrics.live || {};
+  const gpu0 = (hw.gpus || [])[0] || {};
+  // The Mac sidecar reports GiB under memory/swap; Linux sidecars report bytes.
+  const gib = 1024 ** 3;
+  const mem = hw.memory || {};
+  const swapInfo = hw.swap || {};
+  const cpu = typeof hw.cpu === "number"
+    ? hw.cpu
+    : typeof (hw.load || {}).load1_norm === "number"
+      ? hw.load.load1_norm * 100
+      : (typeof e.cpu === "number" ? e.cpu : null);
+  const num = (...values) => {
+    for (const value of values) if (typeof value === "number" && Number.isFinite(value)) return value;
+    return null;
+  };
+  const queries = num(vllm.prefix_cache_queries);
+  const hits = num(vllm.prefix_cache_hits);
+  return {
+    name: name || e.name,
+    node: node || null,
+    up: e.up === true,
+    enabled: e.enabled !== false,
+    draining: e.draining === true,
+    cloud: e.cloud === true,
+    model: e.model || null,
+    engine: e.engine || null,
+    label: e.label || null,
+    busy: num(e.busy) || 0,
+    gate_slots: num(e.gate_slots) || 0,
+    queued: num(e.queued) || 0,
+    waiting: num(e.waiting) || 0,
+    tok_s: num(live.tok_s, e.tok_s),
+    stage: live.state || e.stage || null,
+    live_count: (live.requests || e.live || []).length,
+    live: live.requests || e.live || [],
+    kv: num(vllm.kv_cache_usage, e.kv),
+    cache: queries && queries > 0 && hits != null ? hits / queries : num(e.cache),
+    cpu,
+    ram_used: num(hw.ram_used, e.ram_used, mem.used_gib != null ? mem.used_gib * gib : null),
+    ram_total: num(hw.ram_total, e.ram_total, mem.total_gib != null ? mem.total_gib * gib : null),
+    swap_used: num(hw.swap_used, e.swap_used, swapInfo.used_gib != null ? swapInfo.used_gib * gib : null),
+    swap_total: num(hw.swap_total, e.swap_total, swapInfo.total_gib != null ? swapInfo.total_gib * gib : null),
+    gpu_util: num(hw.gpu_util, gpu0.util, e.gpu_util),
+    gpu_temp: num(hw.gpu_temp, gpu0.temp, e.gpu_temp),
+    gpu_power: num(hw.gpu_power, gpu0.power, e.gpu_power),
+    vram_used: num(hw.gpu_mem_used, gpu0.mem_used, e.gpu_mem_used),
+    vram_total: num(hw.gpu_mem_total, gpu0.mem_total, e.gpu_mem_total),
+    error: e.error || null,
+  };
+}
+
 REGISTRY.engines = {
   title: "Engines",
-  size: { w: 6, h: 6 },
-  describe: "engine cards: slots and KV bars, live throughput, queue, hardware, cache hit",
+  size: { w: 7, h: 7 },
+  describe: "engine cards: slots, KV, throughput and hardware — cpu, ram, swap, gpu, vram",
   schema() {
     return [
+      { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
+      { key: "limit", label: "max cards", type: "number", def: 10 },
       { key: "history", label: "sparkline samples", type: "number", def: 40 },
-      { key: "compact", label: "compact cards", type: "select", options: ["no", "yes"], def: "no" },
+      { key: "compact", label: "compact cards", type: "select", options: ["auto", "no", "yes"], def: "auto" },
     ];
   },
   mount(body, settings) {
-    const history = new Map();   // engine -> tok/s samples
+    const source = settings.source || "local";
+    // A fleet view lists a dozen engines: default to the compact card there so
+    // the widget does not turn into a two-screen scroll.
+    const compactChoice = settings.compact || "auto";
+    const compact = compactChoice === "auto" ? source === "all" : compactChoice === "yes";
+    const limit = Math.max(1, Math.min(64, Number(settings.limit) || 16));
     const capacity = Math.max(10, Math.min(200, Number(settings.history) || 40));
-    const compact = settings.compact === "yes";
+    const history = new Map();
+
+    const spark = (name, value) => {
+      const series = history.get(name) || [];
+      series.push(value);
+      while (series.length > capacity) series.shift();
+      history.set(name, series);
+      const peak = Math.max(1, ...series);
+      return `<div class="spark">${series.map((v) => `<i style="height:${Math.max(1, Math.round((v / peak) * 16))}px"></i>`).join("")}</div>`;
+    };
+
+    const card = (e) => {
+      const badge = !e.enabled ? "disabled" : e.draining ? "drain" : e.up ? "up" : "down";
+      const tokS = e.tok_s || 0;
+      const slots = e.gate_slots || 0;
+      const stage = e.stage === "reading" ? "prefill" : e.stage === "generating" || e.live_count > 0 ? "generate" : "idle";
+      const tempCls = e.gpu_temp == null ? "" : e.gpu_temp >= 80 ? "bad" : e.gpu_temp >= 65 ? "warnc" : "ok";
+      const ramRatio = e.ram_total ? e.ram_used / e.ram_total : null;
+      const swapRatio = e.swap_total ? e.swap_used / e.swap_total : null;
+      const vramRatio = e.vram_total ? e.vram_used / e.vram_total : null;
+      const row = (label, value, ratio, cls) => `<div><span class="k">${label}</span> ${value}${ratio == null ? "" : bar(ratio, 1, cls)}</div>`;
+      return `<div class="card">
+        <div class="row"><span class="name">${esc(e.name)}</span>
+          <span class="pill ${badge}">${badge}</span>
+          ${e.cloud ? '<span class="pill">cloud</span>' : ""}
+          <span class="muted" style="margin-left:auto">${esc(e.model || "—")}</span></div>
+        ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
+        <div class="kv" style="margin-top:2px">
+          ${row("slots", `${e.busy}/${slots}`, slots ? e.busy / slots : null, e.busy >= slots && slots > 0 ? "bad" : "")}
+          <div><span class="k">live tok/s</span> <b>${fmt(tokS, 1)}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
+          ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
+          <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
+          ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${e.live_count})</div>`}
+          ${e.cpu == null ? "" : row("cpu", `${Math.round(e.cpu)}%`, e.cpu / 100, e.cpu >= 90 ? "bad" : e.cpu >= 70 ? "warn" : "")}
+          ${e.ram_total ? row("ram", `${fmtBytes(e.ram_used)}/${fmtBytes(e.ram_total)}`, ramRatio, ramRatio >= 0.92 ? "bad" : ramRatio >= 0.8 ? "warn" : "") : ""}
+          ${e.swap_total ? row("swap", `${fmtBytes(e.swap_used)}/${fmtBytes(e.swap_total)}`, swapRatio, swapRatio >= 0.5 ? "warn" : "") : ""}
+          ${e.gpu_util == null && e.vram_total == null ? "" : `<div><span class="k">gpu</span> ${e.gpu_util == null ? "—" : Math.round(e.gpu_util) + "%"}${e.vram_total ? ` · vram ${fmtBytes(e.vram_used)}/${fmtBytes(e.vram_total)}` : ""} <span class="${tempCls}">${e.gpu_temp == null ? "" : Math.round(e.gpu_temp) + "°"}</span>${e.gpu_power == null ? "" : " · " + Math.round(e.gpu_power) + "W"}</div>`}
+          ${e.vram_total ? bar(vramRatio, 1, vramRatio >= 0.95 ? "bad" : vramRatio >= 0.85 ? "warn" : "") : ""}
+          ${e.cache == null ? "" : `<div><span class="k">cache</span> <span class="${e.cache > 0.6 ? "ok" : e.cache > 0.2 ? "warnc" : ""}">${pct(e.cache)}</span></div>`}
+        </div>
+        ${e.error ? `<div class="bad" style="margin-top:4px">${esc(String(e.error).slice(0, 90))}</div>` : ""}
+      </div>`;
+    };
+
     return {
       update(d) {
-        const cards = Object.entries(d.engines || {}).map(([name, e]) => {
-          const badge = !e.enabled ? "disabled" : e.draining ? "drain" : e.up ? "up" : "down";
-          const liveInfo = (e.metrics && e.metrics.live) || {};
-          const hw = (e.metrics && e.metrics.hardware) || {};
-          const vllm = (e.metrics && e.metrics.vllm) || {};
-          const tokS = Number(liveInfo.tok_s) || 0;
-          const series = history.get(name) || [];
-          series.push(tokS);
-          while (series.length > capacity) series.shift();
-          history.set(name, series);
-          const peak = Math.max(1, ...series);
-          const spark = `<div class="spark">${series.map((v) => `<i style="height:${Math.max(1, Math.round((v / peak) * 16))}px"></i>`).join("")}</div>`;
-          const slots = e.gate_slots ?? 0;
-          const busy = e.busy ?? 0;
-          const kvNow = typeof vllm.kv_cache_usage === "number" ? vllm.kv_cache_usage : null;
-          const queries = vllm.prefix_cache_queries | 0;
-          const hits = vllm.prefix_cache_hits | 0;
-          const cachePct = queries > 0 ? hits / queries : null;
-          const gpu = typeof hw.gpu_util === "number" ? Math.round(hw.gpu_util) : null;
-          const temp = typeof hw.gpu_temp === "number" ? Math.round(hw.gpu_temp) : null;
-          const tempCls = temp == null ? "" : temp >= 80 ? "bad" : temp >= 65 ? "warnc" : "ok";
-          const live = (liveInfo.requests || []).length;
-          const stage = liveInfo.state === "reading" ? "prefill" : liveInfo.state === "generating" || live > 0 ? "generate" : "idle";
-          return `<div class="card">
-            <div class="row"><span class="name">${esc(name)}</span>
-              <span class="pill ${badge}">${badge}</span>
-              ${e.cloud ? '<span class="pill">cloud</span>' : ""}
-              <span class="muted" style="margin-left:auto">${esc(e.model || "—")}</span></div>
-            ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
-            <div class="kv" style="margin-top:2px">
-              <div><span class="k">slots</span> ${busy}/${slots}
-                ${bar(busy, slots || 1)}</div>
-              <div><span class="k">live tok/s</span> <b>${fmt(tokS, 1)}</b>${compact ? "" : spark}</div>
-              ${kvNow == null ? "" : `<div><span class="k">kv</span> ${pct(kvNow)}${bar(kvNow, 1, kvNow >= 0.9 ? "bad" : kvNow >= 0.7 ? "warn" : "")}</div>`}
-              <div><span class="k">queue</span> ${e.queued ?? 0}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
-              ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${live})</div>`}
-              ${compact ? "" : `<div><span class="k">gpu</span> ${gpu == null ? "—" : gpu + "%"} <span class="${tempCls}">${temp == null ? "" : temp + "°"}</span></div>`}
-              ${cachePct == null ? "" : `<div><span class="k">cache</span> <span class="${cachePct > 0.6 ? "ok" : cachePct > 0.2 ? "warnc" : ""}">${pct(cachePct)}</span></div>`}
-            </div>
-            ${e.error ? `<div class="bad" style="margin-top:4px">${esc(String(e.error).slice(0, 90))}</div>` : ""}
-          </div>`;
-        }).join("");
-        body.innerHTML = cards || `<div class="muted">нет узлов</div>`;
+        let rows;
+        if (source === "all") {
+          const fleet = fleetEngineRows();
+          if (!fleet) {
+            body.innerHTML = `<div class="muted">флот недоступен</div>`;
+            return;
+          }
+          rows = fleet.slice(0, limit).map((e) => flatEngine(e.name, e, e.node));
+        } else {
+          rows = Object.entries(d.engines || {}).map(([name, e]) => flatEngine(name, e, null));
+        }
+        if (!rows.length) {
+          body.innerHTML = `<div class="muted">нет узлов</div>`;
+          return;
+        }
+        if (source === "all") {
+          // Group by node so "4 engines on 3 balancers" reads as a topology.
+          const byNode = new Map();
+          for (const row of rows) {
+            if (!byNode.has(row.node)) byNode.set(row.node, []);
+            byNode.get(row.node).push(row);
+          }
+          body.innerHTML = Array.from(byNode.entries())
+            .map(([node, list]) => `<div class="nodegroup">
+                <div class="nodehead"><span class="pill up">${esc(node || "—")}</span>
+                  <span class="muted">${list.filter((e) => e.up).length}/${list.length} up</span></div>
+                ${list.map(card).join("")}
+              </div>`)
+            .join("");
+        } else {
+          body.innerHTML = rows.map(card).join("");
+        }
       },
     };
   },
@@ -262,8 +369,8 @@ REGISTRY.chart = {
       const style = getComputedStyle(body);
       const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
       const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const width = Math.max(80, Math.floor(body.clientWidth - padX));
-      const height = Math.max(60, Math.floor(body.clientHeight - padY - 22));
+      const width = Math.max(80, Math.floor(body.clientWidth - padX - 6));
+      const height = Math.max(60, Math.floor(body.clientHeight - padY - 34));
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       canvas.style.width = `${width}px`;
@@ -665,11 +772,13 @@ REGISTRY.routing = {
   describe: "client → engine lanes with the live stage (prefill / decode) and cache share",
   schema() {
     return [
+      { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
       { key: "clients", label: "max clients", type: "number", def: 6 },
       { key: "animate", label: "flow animation", type: "select", options: ["on", "off"], def: "on" },
     ];
   },
   mount(body, settings) {
+    const source = settings.source || "local";
     const maxClients = Math.max(2, Math.min(12, Number(settings.clients) || 6));
     const animate = settings.animate !== "off";
     let last = null;
@@ -680,13 +789,23 @@ REGISTRY.routing = {
         // Too narrow means the grid has not sized us yet: drawing now would
         // freeze a squeezed picture until the next tick.
         if (body.clientWidth < 240) return;
-        const engines = Object.entries(d.engines || {});
+        // Local or whole fleet, flattened to one shape.
+        let engines;
+        if (source === "all") {
+          const fleet = fleetEngineRows();
+          if (!fleet) {
+            body.innerHTML = `<div class="muted">флот недоступен</div>`;
+            return;
+          }
+          engines = fleet.map((e) => [`${e.node}·${e.name}`, flatEngine(e.name, e, e.node)]);
+        } else {
+          engines = Object.entries(d.engines || {}).map(([name, e]) => [name, flatEngine(name, e, null)]);
+        }
         // In-flight work per engine: the proxy knows the client, the engine
         // telemetry knows the stage.
         const lanes = [];
         for (const [name, e] of engines) {
-          const liveInfo = (e.metrics && e.metrics.live) || {};
-          for (const request of (liveInfo.requests || [])) {
+          for (const request of (e.live || [])) {
             lanes.push({
               engine: name,
               client: request.user || request.ip || "anonymous",
@@ -739,12 +858,9 @@ REGISTRY.routing = {
           const mine = lanes.filter((l) => l.engine === name);
           const prefill = mine.filter((l) => l.stage === "prefill").length;
           const decode = mine.length - prefill;
-          const vllm = (e.metrics && e.metrics.vllm) || {};
-          const queries = vllm.prefix_cache_queries | 0;
-          const hits = vllm.prefix_cache_hits | 0;
-          const cache = queries > 0 ? hits / queries : null;
-          const tokS = ((e.metrics || {}).live || {}).tok_s || 0;
-          const slotRatio = (e.busy ?? 0) / Math.max(1, e.gate_slots ?? 1);
+          const cache = e.cache;
+          const tokS = e.tok_s || 0;
+          const slotRatio = (e.busy || 0) / Math.max(1, e.gate_slots || 1);
           const x = width - cardWidth;
           return `<g>
             <rect x="${x}" y="${y - 17}" width="${cardWidth - 4}" height="34" rx="8"
@@ -779,15 +895,24 @@ REGISTRY.routing = {
 
 // ── board ───────────────────────────────────────────────────────────────
 function defaultLayout() {
+  // Fewer columns by default: at 150% zoom a 12-column board leaves ~86 CSS px
+  // per column and every table started to scroll horizontally.
   return [
-    { id: "models", type: "models", x: 0, y: 0, w: 12, h: 3, settings: {} },
-    { id: "engines", type: "engines", x: 0, y: 3, w: 6, h: 5, settings: {} },
-    { id: "chart-tps", type: "chart", x: 6, y: 3, w: 6, h: 4, settings: { metric: "tps" } },
-    { id: "queue", type: "queue", x: 6, y: 7, w: 6, h: 3, settings: { source: "all" } },
-    { id: "routing", type: "routing", x: 0, y: 8, w: 7, h: 5, settings: {} },
-    { id: "usage", type: "usage", x: 7, y: 8, w: 5, h: 5, settings: { window: "today" } },
-    { id: "requests", type: "requests", x: 0, y: 13, w: 8, h: 5, settings: { source: "all" } },
-    { id: "log", type: "log", x: 8, y: 13, w: 4, h: 5, settings: {} },
+    { id: "models", type: "models", x: 0, y: 0, w: 12, h: 3,
+      settings: { columns: ["model", "engines", "tps", "slots", "hit"] } },
+    { id: "engines", type: "engines", x: 0, y: 3, w: 7, h: 8, settings: { source: "all" } },
+    { id: "chart-tps", type: "chart", x: 7, y: 3, w: 5, h: 4, settings: { metric: "tps" } },
+    { id: "queue", type: "queue", x: 7, y: 7, w: 5, h: 4,
+      settings: { source: "all", columns: ["balancer", "queue", "busy"] } },
+    { id: "routing", type: "routing", x: 0, y: 11, w: 7, h: 6,
+      settings: { source: "all", clients: 5 } },
+    { id: "usage", type: "usage", x: 7, y: 11, w: 5, h: 6,
+      settings: { window: "today", limit: 8, columns: ["user", "token", "tokens", "share"] } },
+    { id: "requests", type: "requests", x: 0, y: 17, w: 8, h: 6,
+      settings: { source: "all", limit: 20,
+        columns: ["time", "node", "engine", "user", "out", "finish"] } },
+    { id: "log", type: "log", x: 8, y: 17, w: 4, h: 6,
+      settings: { limit: 20, columns: ["time", "engine", "path", "status"] } },
   ];
 }
 
@@ -1126,10 +1251,21 @@ async function pollDashboard() {
 /// only while a widget actually shows fleet data.
 function needsFleet() {
   for (const info of meta.values()) {
-    if ((info.type === "queue" || info.type === "requests")
+    if (["queue", "requests", "engines", "routing"].includes(info.type)
         && (info.settings.source || "local") === "all") return true;
   }
   return false;
+}
+
+/// Every engine of the fleet, flattened: `{node, ...engine}` so a widget can
+/// group by node without caring where the row came from.
+function fleetEngineRows() {
+  if (!fleetEngines) return null;
+  const rows = (fleetEngines.engines || []).map((e) => ({ ...e, node: fleetEngines.node }));
+  for (const peer of fleetEngines.peers || []) {
+    for (const e of peer.engines || []) rows.push({ ...e, node: peer.node });
+  }
+  return rows;
 }
 
 function needsUsage() {
@@ -1158,12 +1294,14 @@ async function pollUsage() {
 async function pollFleet() {
   if (!needsFleet()) return;
   try {
-    const [queue, requests] = await Promise.all([
+    const [queue, requests, engines] = await Promise.all([
       fetch("/api/fleet/queue", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/fleet/requests", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/fleet/engines", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
     ]);
     fleetQueue = queue;
     fleetRequests = requests;
+    if (engines) fleetEngines = engines;
   } catch (err) {
     /* keep the last fleet snapshot */
   }
