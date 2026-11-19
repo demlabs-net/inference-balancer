@@ -1553,14 +1553,13 @@ impl Balancer {
 
     /// True when this balancer cannot reach the node itself but a fresh peer
     /// view reports it up: a path problem here, not a dead node.
-    async fn up_via_peer(&self, name: &str) -> bool {
-        let states = self.states.read().await;
-        let local_down = match states.get(name) {
-            Some(s) => !s.up,
-            None => true,
-        };
-        drop(states);
-        if !local_down {
+    ///
+    /// `locally_up` comes from the caller's own snapshot. This deliberately
+    /// takes no `states` lock: reading `states` twice from one task deadlocks
+    /// tokio's fair RwLock as soon as a writer (the poller) queues between the
+    /// two reads — that froze the whole balancer once (see `health`).
+    fn up_via_peer(&self, locally_up: bool, name: &str) -> bool {
+        if locally_up {
             return false;
         }
         self.peer_backend(name).is_some_and(|pb| pb.up)
@@ -1568,8 +1567,8 @@ impl Balancer {
 
     /// The peer-reported busy count, when the local view is down and a peer
     /// still sees the node alive.
-    async fn via_peer_busy(&self, name: &str) -> Option<u32> {
-        if !self.up_via_peer(name).await {
+    fn via_peer_busy(&self, locally_up: bool, name: &str) -> Option<u32> {
+        if !self.up_via_peer(locally_up, name) {
             return None;
         }
         self.peer_backend(name).map(|pb| pb.busy)
@@ -2925,6 +2924,10 @@ impl Balancer {
     }
 
     async fn health(&self) -> Value {
+        // One states read for the whole payload. Never call an `async fn` here
+        // that reads `states` again: a writer (the poller) queued between the
+        // two reads deadlocks tokio's fair RwLock and freezes every endpoint,
+        // including /v1 — which is exactly how this node once hung.
         let states = self.states.read().await;
         let sticky = self.sticky.read().await.len();
         let mut any_usable = false;
@@ -2974,8 +2977,8 @@ impl Balancer {
                 "checked_ago_s": s.checked_at.map(|t| t.elapsed().as_secs_f64()),
                 "vision": b.vision,
                 "cloud": b.cloud,
-                "up_via_peer": self.up_via_peer(&b.name).await,
-                "via_peer_busy": self.via_peer_busy(&b.name).await,
+                "up_via_peer": self.up_via_peer(s.up, &b.name),
+                "via_peer_busy": self.via_peer_busy(s.up, &b.name),
                 "context_slots": b
                     .context_rules
                     .iter()
@@ -7549,7 +7552,14 @@ mod tests {
             let mut states = balancer.states.write().await;
             states.get_mut("n").unwrap().up = false;
         }
-        assert!(!balancer.up_via_peer("n").await, "no peer view yet");
+        let local_up = balancer
+            .states
+            .read()
+            .await
+            .get("n")
+            .map(|s| s.up)
+            .unwrap_or(false);
+        assert!(!balancer.up_via_peer(local_up, "n"), "no peer view yet");
         // Inject a fresh peer view.
         let view = parse_peer_health(
             &serde_json::json!({"backends":[{"name":"n","up":true,"busy":2,"serving":2,
@@ -7561,14 +7571,17 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert("http://peer.test".to_string(), view);
-        assert!(balancer.up_via_peer("n").await);
-        assert_eq!(balancer.via_peer_busy("n").await, Some(2));
+        assert!(balancer.up_via_peer(false, "n"));
+        assert_eq!(balancer.via_peer_busy(false, "n"), Some(2));
         // Once the node answers locally again, the peer view is irrelevant.
         {
             let mut states = balancer.states.write().await;
             states.get_mut("n").unwrap().up = true;
         }
-        assert!(!balancer.up_via_peer("n").await);
+        assert!(
+            !balancer.up_via_peer(true, "n"),
+            "a locally healthy node never reports via a peer"
+        );
     }
 
     #[test]
@@ -8651,6 +8664,47 @@ mod tests {
     fn open_dashboard_needs_no_token() {
         let balancer = test_balancer();
         assert!(dashboard_allowed(&balancer, &HeaderMap::new()));
+    }
+
+    /// The health payload must not read `states` twice: tokio's RwLock is fair,
+    /// so a writer queued between a held read and a nested read deadlocks the
+    /// whole process. This reproduces the shape (readers + a queued writer in a
+    /// tight loop) and fails by timeout if the nesting comes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn health_survives_readers_and_a_queued_writer() {
+        let balancer = test_balancer();
+        let mut tasks = Vec::new();
+        // Readers of the health payload and writers of the poller's shape race
+        // for the same fair lock, which is what deadlocked in production.
+        for _ in 0..8 {
+            let balancer = Arc::clone(&balancer);
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..120 {
+                    let _ = balancer.health().await;
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let balancer = Arc::clone(&balancer);
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..600 {
+                    {
+                        let mut states = balancer.states.write().await;
+                        if let Some(state) = states.get_mut("atlant") {
+                            state.busy_slots = 1;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("health() deadlocked behind a queued writer")
+                .unwrap();
+        }
     }
 
     #[test]

@@ -42,10 +42,17 @@ ssh "$HOST" "set -e
     sleep 1
   done
   systemctl restart $UNIT
-  sleep 5
+  # Startup waits for the store: NATS connect plus the first snapshot can take
+  # a good ten seconds, so poll instead of a fixed sleep (a premature check
+  # used to cause a bogus rollback).
+  for i in \$(seq 1 30); do
+    code=\$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/healthz || true)
+    [ \"\$code\" = 200 ] && [ \"\$(systemctl is-active $UNIT)\" = active ] && break
+    sleep 1
+  done
   active=0; systemctl is-active --quiet $UNIT && active=1 || true
-  dash=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/dashboard || true)
-  admin=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/admin/state || true)
+  dash=\$(curl -s -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/dashboard || true)
+  admin=\$(curl -s -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/api/admin/state || true)
   echo \"[deploy] active=\$active dashboard=\$dash admin_no_auth=\$admin\"
   if [ \"\$active\" != 1 ] || [ \"\$dash\" != 200 ] || [ \"\$admin\" != 401 ]; then
     echo '[deploy] verification failed, rolling back' >&2
