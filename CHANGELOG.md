@@ -1,0 +1,66 @@
+# Changelog
+
+## 0.2.0 — 2026-11-19
+
+Product release: the balancer becomes a fleet, not a single proxy.
+
+### Shared configuration store (stage 1)
+
+- NATS JetStream KV bucket `ib-config` is the source of truth for nodes,
+  tunables, peers, users, tokens, quotas and dashboard layouts; every node
+  applies a change in about a second without a restart.
+- On-disk snapshot cache keeps a node serving (and tells the admin
+  `store: DISCONNECTED`) while NATS is unreachable.
+- Empty bucket is seeded from `config.json`; the file stays as bootstrap/backup.
+- `store.replicas` sets the JetStream replica count; a single-node NATS is
+  detected and the bucket is created with one replica with a loud warning.
+- Per-host `local_overrides` rewrite backend addresses that only make sense on
+  one machine (containers behind Docker Desktop, for instance).
+
+### Client tokens, users and limits (stage 2)
+
+- `user.<name>` and `token.<id>` entities, `auth_mode: open | token`.
+- Bearer / `x-api-key` authentication; only `sha256(secret)` and a hint are
+  stored, the secret is shown once.
+- Per-token model and node allowlists (glob), per-node `rpm` and concurrency,
+  fleet-wide daily/monthly token quotas; explicit `401` / `403` / `429`.
+- Request log and dashboard rows carry the client IP, user and token hint.
+
+### Cloud endpoints (stage 3)
+
+- `kind: cloud` turns any OpenAI-compatible vendor API into a first-class node.
+- Static `models` catalog for providers without `/v1/models`, `model_map` to
+  rewrite the model name at forward time, TCP liveness probe so the node does
+  not flicker.
+
+### Widget dashboard (stage 4)
+
+- `/dashboard` is a WYSIWYG board on gridstack.js 14.1.1 (vendored, MIT):
+  models, engines, chart, queue, live requests, request history, balancer log,
+  cloud endpoints; drag, resize, per-widget settings, palette.
+- Several named boards, shared through the store; one is the default for a
+  fresh browser.
+- Fleet endpoints `/api/fleet/queue` and `/api/fleet/requests`; queue and
+  history widgets switch between the local node and the whole fleet, with the
+  current node highlighted.
+- Peers became a fleet roster: `/health` reports the node name and a node drops
+  itself instead of polling its own address.
+- Static assets are served `no-cache` with a content ETag, so an upgrade never
+  leaves an hour-old script in the browser.
+
+### Packaging (stage 5)
+
+- Multi-stage `Dockerfile` (rust builder → `debian:trixie-slim`, non-root,
+  healthcheck) and `docker-compose.yml` with balancer + NATS JetStream.
+- `.env.example`, `.dockerignore`, GitHub Actions CI (fmt, clippy `-D warnings`,
+  tests, image build, compose validation).
+- Secrets in `config.json` are `${ENV}` placeholders: `admin_password` and
+  `dashboard_token` are expanded at startup just like `api_key` and
+  `store.password`.
+- `cargo fmt` and `cargo clippy -D warnings` clean; 85 unit tests.
+
+## 0.1.x
+
+Single-node proxy: hard slot gate, model/context/vision routing, proxy queue,
+conversation stickiness, per-node telemetry merge, admin with validation,
+backups and rollback, drain on SIGTERM, dashboard with live charts.

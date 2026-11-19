@@ -1,0 +1,15 @@
+target
+target-linux
+target-linux-build.log
+.git
+.github
+.env
+.env.example
+bench
+telemetry
+systemd
+zeus
+deploy
+deploy.sh
+*.md
+!README.md

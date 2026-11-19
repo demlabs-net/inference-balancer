@@ -1,9 +1,23 @@
 # Inference Balancer
 
-Least-loaded, model-aware proxy for LLM inference engines. It sits in front of
-Strata, our Inference Server, vLLM, LM Studio, MLX-VLM, HyperQwen and any
-OpenAI-compatible backend, over HTTP(S) or a local Unix socket, and it never
-sends an engine more concurrent work than the engine can run.
+A least-loaded, model-aware proxy for LLM inference engines, packaged as a
+product: one binary (or one `docker compose up`), a shared configuration store
+for the whole fleet, client tokens with access control and quotas, cloud
+endpoints, and a WYSIWYG widget dashboard.
+
+It sits in front of Strata, our Inference Server, vLLM, LM Studio, MLX-VLM,
+HyperQwen, TensorFold, Infernix and any OpenAI-compatible backend — over
+HTTP(S), a local Unix socket, or a remote cloud API — and it never sends an
+engine more concurrent work than the engine can run.
+
+```
+clients ──► balancer ──► engines (local slots, model + context aware)
+              │
+              ├──► cloud endpoints (9router, OpenAI, any vendor API)
+              └──► NATS JetStream KV  (config, users, tokens, usage, dashboards)
+                        ▲
+                        └── other balancer nodes of the same fleet
+```
 
 ## Why
 
@@ -24,56 +38,193 @@ free slot on an engine that serves a different model does not satisfy it.
 
 | Area | What it does |
 |---|---|
-| Routing | least-loaded per slot, node priority tiers, conversation stickiness (`x-conversation-id` / `x-session-id` / `x-thread-id`), per-model matching, max-context routing, 400 context-overflow failover |
+| Routing | least-loaded per slot, node priority tiers, conversation stickiness (`x-conversation-id` / `x-session-id` / `x-thread-id`), per-model matching, max-context routing, vision-aware routing (media requests only go to `vision: true` nodes), 400 context-overflow failover |
 | Admission | hard slot gate (CAS reservations), proxy queue with timeout and `Retry-After`, vLLM KV gate at 90%, immediate 413 for prompts that fit no backend, 404 for unknown models |
-| Backends | Strata and Inference Server (`/v1/status` + JSON `/metrics`), vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI (`/v1/models` + optional Prometheus metrics), network or Unix-socket IPC, per-node API key and context override |
-| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, proxy-observed vLLM/OpenAI prompt/output tokens, TTFT, decode rate and finish reason, TPS/queue/slot charts, balancer request log, hardware merge from `hw_url` |
-| Admin | node CRUD + live probe, enable/disable (persisted), drain/undrain, open a node's own UI/API through the balancer, global pause, sticky reset, settings forms, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
-| Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), token-protected dashboard, secrets never echoed back, admin audit log |
+| Backends | Strata and Inference Server (`/v1/status` + JSON `/metrics`), vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI (`/v1/models` + optional Prometheus metrics), **cloud endpoints** (`kind: cloud`, static model catalog, `model_map`), network or Unix-socket IPC, per-node API key and context override |
+| Shared store | NATS JetStream KV as the fleet's source of truth: nodes, tunables, peers, users, tokens, quotas, dashboard layouts; applied live by every node without a restart, with an on-disk cache for NATS outages |
+| Access control | `auth_mode: open \| token`; per-token model and node allowlists (glob), `rpm`, concurrency, daily/monthly token quotas (fleet-wide), enable/disable, rotation, one-time secret display |
+| Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, proxy-observed prompt/output tokens, TTFT, decode rate, finish reason, hardware merge from `hw_url`, request log with `ip` / `user` / token hint |
+| Dashboard | WYSIWYG widget board (gridstack): models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints; several named boards shared across the fleet, one of them the default |
+| Admin | node CRUD + live probe, enable/disable, drain/undrain, fleet queue and history, **Users & tokens** tab, cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
+| Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), optional dashboard token, secrets never echoed back, admin audit log, graceful drain on SIGTERM for streaming clients |
 
-## Run
+## Quick start
 
 ```sh
-inference-balancer --config /opt/inference-balancer/config.json
+cp .env.example .env          # set ADMIN_PASSWORD and NATS_PASSWORD at least
+docker compose up -d
+open http://localhost:20129/dashboard
 ```
 
-The unit runs as the `inference` user with `Restart=always`; applying config
-from the admin writes the file and exits, and systemd brings the process back
-in a few seconds.
+This starts the balancer and a single-node NATS with JetStream. The balancer
+seeds the KV bucket from `config.json` on first start; from then on the bucket
+is the truth and `config.json` is only a bootstrap/backup copy.
 
-Stopping is graceful for streaming clients. On SIGTERM the balancer stops
-admitting new inference (`503 balancer_draining` with `Retry-After`), lets the
-requests already in flight finish, and then hands off to axum's graceful
-shutdown. `shutdown_drain_s` (default 300 s) bounds the drain; systemd's
-`TimeoutStopSec` (900 s in the unit) is the final backstop. This keeps SSE
-streams alive across a restart while preventing new work from extending the
-drain indefinitely. Before this, a stop hard-exited after 25 s, which surfaced
-in agents as `upstream connection lost` and made them re-run whole turns.
+Reference a secret from the environment anywhere in the config — the committed
+file never holds one:
 
-## Dashboard and admin
+```json
+{ "api_key": "${INFERNIX_API_KEY}", "admin_password": "${ADMIN_PASSWORD}" }
+```
 
-- `http://<host>:20129/dashboard` — live view: Summed TPS per model, node cards, slot
-  chips, queues, live requests, request/balancer logs.
-- `http://<host>:20129/admin` — management: Nodes, Settings, Diagnostics, Help.
-  Every field carries a `?` tooltip; Help explains nodes, slots, drain, sticky,
-  model routing and IPC.
+A missing variable leaves the placeholder literal on purpose: authentication
+then fails loudly instead of silently sending an empty key.
 
-If `admin_password` is set, `/admin` asks for that password only (no username)
-and keeps an HttpOnly session cookie for 8 hours; logout is in the header.
-Changing the password or restarting the balancer ends all sessions. If
-`dashboard_token` is set, append `?token=…` once to the dashboard.
+Without Docker:
+
+```sh
+cargo build --release
+./target/release/inference-balancer --config /etc/inference-balancer/config.json
+```
+
+The systemd unit is `inference-balancer.service`; applying config from the
+admin writes the file and exits, and systemd brings the process back in a few
+seconds. Stopping is graceful: on SIGTERM the balancer stops admitting new
+inference (`503 balancer_draining` with `Retry-After`), lets in-flight requests
+finish, then hands off to axum's graceful shutdown (`shutdown_drain_s`, default
+300 s).
+
+## The shared store
+
+Add a `store` section to every node's config; the bucket name, user and
+password must match, `node_id` must be unique per node:
+
+```json
+"store": {
+  "servers": ["nats://127.0.0.1:4222", "nats://10.0.0.11:4222", "nats://10.0.0.12:4222"],
+  "user": "balancer",
+  "password": "${NATS_PASSWORD}",
+  "bucket": "ib-config",
+  "node_id": "node-a",
+  "replicas": 3,
+  "seed_from_config": true,
+  "cache_path": "/var/lib/inference-balancer/store-cache.json"
+}
+```
+
+- Keys: `settings`, `backend.<name>`, `user.<name>`, `token.<id>`,
+  `usage.<node>.<token>.<window>`, `dashboard.<name>`.
+- Any node may edit anything: a change made in one admin applies everywhere in
+  about a second (the watcher applies the diff in-process; only `listen/port`
+  needs a restart).
+- `replicas` is the JetStream replica count for a bucket the node has to
+  create: 3 for a fleet (quorum 2 of 3), 1 for a single node. A single-node
+  NATS rejects 3; the balancer then creates the bucket with one replica and
+  says so in the log.
+- With NATS down the balancer keeps serving traffic from its last snapshot (and
+  says `store: DISCONNECTED` in the admin); nothing is lost when it returns.
+- No `store` section: the classic file mode, everything from `config.json`,
+  changes need a restart. Handy for a single machine without NATS.
+
+## Access control
+
+`auth_mode` lives in `settings` and is switched in the admin (**Users &
+tokens** tab). It is `open` by default — tokens exist but are not required.
+
+A client authenticates with `Authorization: Bearer ib_…` (or `x-api-key`). The
+store keeps only `sha256(secret)` and a hint; the full secret is displayed once,
+at creation. Per token:
+
+| Field | Meaning |
+|---|---|
+| `models` | glob allowlist (`qwen3.8-*`); empty means any |
+| `backends` | node allowlist; empty means any |
+| `rpm` | requests per minute **on the node** that serves it |
+| `concurrency` | simultaneous requests **on the node** |
+| `daily_tokens` / `monthly_tokens` | output-token quota, **fleet-wide** (each node publishes its absolute usage every 5 s; the check sums the peer keys) |
+
+Refusals are explicit and logged with the identity: `401` unknown token (even
+in open mode — a typo must not become anonymous traffic), `403` disabled token,
+user or model, `429` for limits.
+
+## Cloud endpoints
+
+A cloud endpoint is a node with `kind: cloud`:
+
+```json
+{
+  "name": "9router",
+  "kind": "cloud",
+  "base_url": "https://9router.example/v1",
+  "api_key": "${NINE_ROUTER_KEY}",
+  "default_slots": 4,
+  "cloud": true,
+  "models": ["gpt-6-astra", "glm-5.3-flash"],
+  "model_map": { "fast": "glm-5.3-flash" }
+}
+```
+
+`models` is a static catalog for providers that do not implement
+`/v1/models` — the node stays `up` while its host answers TCP, so it does not
+flicker. `model_map` rewrites the model name in the request body before
+forwarding, so clients keep their own vocabulary. Cloud nodes are routed,
+limited and logged exactly like local engines.
+
+## Dashboard
+
+`/dashboard` is a widget board: drag by the header, resize from the edges, `⚙`
+for per-widget settings, `✕` to remove, `widget type` + `add widget` for new
+ones. Boards are named (`+`, `−`, `★` = default) and stored in the shared
+store, so a board built on one balancer opens the same on every other node;
+`#board-name` in the URL selects one.
+
+Widgets: models, engines, chart (tps/queue/busy/temp/cpu/mem), queue, live
+requests, request history, balancer log, cloud endpoints. Queue and history
+switch between the local node (`source: local`) and the whole fleet
+(`source: all`), where the current balancer is highlighted and every row is
+labelled with its node — and history rows carry the client IP, user and token.
+
+## Admin API
+
+```
+POST /admin/login                 {password}   (no username; sets a session cookie)
+POST /admin/logout
+GET  /api/admin/state
+GET  /api/admin/store             store status + snapshot
+POST /api/admin/validate          {config}
+POST /api/admin/test              {name} | {node}
+PUT  /api/admin/config            {config, apply}
+POST /api/admin/restart
+POST /api/admin/drain             {name, drain}
+POST /api/admin/enable            {name, enabled}
+POST /api/admin/pause             {paused}
+POST /api/admin/sticky/clear
+GET  /api/admin/backups
+POST /api/admin/rollback          {file}
+GET  /api/admin/diagnostics
+GET  /api/admin/users             POST /api/admin/users        (create/update)
+DELETE /api/admin/users/:name
+GET  /api/admin/tokens            POST /api/admin/tokens       (returns the secret once)
+PATCH /api/admin/tokens/:id       DELETE /api/admin/tokens/:id
+POST /api/admin/tokens/:id/rotate
+POST /api/admin/auth              {mode: open|token}
+GET  /api/dashboards              GET/PUT/DELETE /api/dashboards/:name
+POST /api/dashboards/default
+GET  /api/fleet/queue             GET /api/fleet/requests      GET /api/recent
+```
+
+Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
+`/dashboard`, `/admin`, `/static/*` (embedded assets). `/node/<name>/…` opens a
+node's own UI/API through the balancer (admin session required; also works for
+Unix-socket nodes). The balancer's own Prometheus metrics are at
+`/balancer/metrics`; `/metrics` remains a passthrough to the backends.
+
+`/health` reports `ok` only when at least one node is usable, per-node slots,
+queue and engine status; every node also reports its `node` name, which is how
+the fleet roster knows which peer is itself.
 
 ## Node configuration
 
 ```json
 {
-  "name": "spark",
+  "name": "engine-a",
   "kind": "vllm",
   "base_url": "http://10.0.0.5:8000",
   "default_slots": 4,
   "label": "qwen3.8-27b",
   "max_context": 0,
   "priority": 0,
+  "vision": false,
   "hw_url": "http://10.0.0.5:8097/hw",
   "requests_url": "http://10.0.0.5:8097/requests",
   "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
@@ -82,42 +233,15 @@ Changing the password or restarting the balancer ends all sessions. If
 ```
 
 `kind`: `strata`, `inference`, `vllm`, `lmstudio`, `mlx-vlm`, `hyperqwen`,
-`openai`. `base_url` may be `unix:/run/inference.sock` (or `ipc:…`) for local
-IPC. `default_slots` is the gate, not the engine's internal queue size.
-`max_context` is an override for engines that do not report their window.
+`openai`, `cloud`. `base_url` may be `unix:/run/inference.sock` (or `ipc:…`) for
+local IPC. `default_slots` is the gate, not the engine's internal queue size;
+`context_slots` narrows the gate for long prompts
+(`[{"min_tokens": 20000, "slots": 2}]`). `max_context` overrides engines that
+do not report their window. `vision: true` marks the nodes that accept media.
 `requests_url` optionally points at a JSON array of completed requests from an
 engine-log sidecar; it fills per-request cached tokens, engine TTFT/decode and
-the real finish reason when the OpenAI API does not expose them.
-`telemetry_token` is an optional bearer token for `hw_url` and `requests_url`;
-use an env placeholder such as `${SPARK_TELEMETRY_TOKEN}`.
-`priority` (0..1000) prefers a tier for new conversations; stickiness still
-keeps an existing conversation where it is.
-
-## Admin API
-
-All endpoints use the dashboard token when configured.
-
-```
-POST /admin/login                 {password}   (no username; sets a session cookie)
-POST /admin/logout
-GET  /api/admin/state
-POST /api/admin/validate          {config}
-POST /api/admin/test              {name} | {node}
-PUT  /api/admin/config            {config, apply}
-POST /api/admin/restart
-POST /api/admin/drain             {name, drain}
-POST /api/admin/enable            {name, enabled}   (persisted, no restart)
-POST /api/admin/pause             {paused}
-POST /api/admin/sticky/clear
-GET  /api/admin/backups
-POST /api/admin/rollback          {file}
-GET  /api/admin/diagnostics
-```
-
-Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
-`/dashboard`, `/admin`. `/node/<name>/…` opens a node's own UI/API through the
-balancer (admin session required; also works for Unix-socket nodes). The balancer's own Prometheus metrics are at
-`/balancer/metrics`; `/metrics` remains a passthrough to the backends.
+the real finish reason. `priority` (0..1000) prefers a tier for new
+conversations; stickiness still keeps an existing conversation where it is.
 
 ## Benchmarks
 
@@ -126,10 +250,18 @@ prompts (TTFT, per-request decode, aggregate). Endpoints and model names come
 from the gitignored `.env` (see `.env.example`); results live in
 `bench/results/`.
 
-## Tests
+## Tests and CI
 
 ```sh
-cargo test --release
+cargo test --release          # unit tests: fake backends, no cluster needed
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+docker build -t inference-balancer .
 ```
 
-Unit tests only — fake backends, no cluster or real machines required.
+CI runs the same three checks plus an image build and a `docker compose config`
+validation on every push.
+
+## License
+
+MIT (see `LICENSE`); bundled gridstack.js is MIT as well.

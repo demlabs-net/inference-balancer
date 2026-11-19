@@ -24,7 +24,8 @@
     "bucket": "ib-config",
     "node_id": "zeus",
     "seed_from_config": true,
-    "cache_path": "/var/lib/inference-balancer/store-cache.json"
+    "cache_path": "/var/lib/inference-balancer/store-cache.json",
+    "replicas": 3
   },
   "backends": [
     {

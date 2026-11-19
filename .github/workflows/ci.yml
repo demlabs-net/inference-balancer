@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: fmt · clippy · test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --release -- -D warnings
+
+      - name: cargo test
+        run: cargo test --release --locked
+
+      - name: cargo build
+        run: cargo build --release --locked
+
+  image:
+    name: docker image
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: inference-balancer:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: compose config is valid
+        run: |
+          cp .env.example .env
+          sed -i 's/^NATS_PASSWORD=$/NATS_PASSWORD=ci-only/' .env
+          docker compose config --quiet

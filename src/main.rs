@@ -414,6 +414,13 @@ fn expand_env(raw: &str) -> String {
     expand_env_with(raw, |name| std::env::var(name).ok())
 }
 
+/// `${NAME}` that no environment variable resolved — the placeholder survived
+/// expansion, which means the deployment is missing a variable.
+fn unresolved_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with("${") && trimmed.ends_with('}')
+}
+
 fn expand_env_with<F: Fn(&str) -> Option<String>>(raw: &str, lookup: F) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -1170,7 +1177,9 @@ impl Balancer {
     }
 
     fn attach_store(self: &mut Arc<Self>, store: Arc<store::Store>) {
-        Arc::get_mut(self).expect("fresh balancer has one owner").store = Some(store);
+        Arc::get_mut(self)
+            .expect("fresh balancer has one owner")
+            .store = Some(store);
     }
 
     /// Apply a store snapshot in-process: backends, tunables and peers.
@@ -1426,7 +1435,8 @@ impl Balancer {
         vision: bool,
         allow: Option<&HashSet<String>>,
     ) -> Option<(String, InflightGuard)> {
-        let deadline = Instant::now() + Duration::from_secs_f64(self.hot().queue_timeout_s.max(0.0));
+        let deadline =
+            Instant::now() + Duration::from_secs_f64(self.hot().queue_timeout_s.max(0.0));
         let poll = Duration::from_secs_f64(self.hot().poll_interval_s.max(0.2));
         loop {
             if self.shutting_down() {
@@ -1896,13 +1906,11 @@ impl Balancer {
             let balancer = Arc::clone(self);
             let task_name = name.clone();
             let handle = tokio::spawn(async move {
-                loop {
-                    let Some(backend) = balancer.backend(&task_name) else {
-                        break;
-                    };
+                // The node may disappear from the config while we sleep; the
+                // missing backend is the natural loop exit.
+                while let Some(backend) = balancer.backend(&task_name) {
                     let slots = backend.default_slots;
-                    let interval =
-                        Duration::from_secs_f64(balancer.hot().poll_interval_s.max(0.2));
+                    let interval = Duration::from_secs_f64(balancer.hot().poll_interval_s.max(0.2));
                     let result = match backend.protocol() {
                         Protocol::Strata => balancer.poll_once(&backend, slots).await,
                         Protocol::OpenAi => balancer.poll_openai(&backend, slots).await,
@@ -2011,7 +2019,8 @@ impl Balancer {
                                 let queue = health
                                     .get("queue_waiting")
                                     .and_then(Value::as_u64)
-                                    .unwrap_or(0) as u32;
+                                    .unwrap_or(0)
+                                    as u32;
                                 {
                                     let mut map = balancer
                                         .peer_queue
@@ -2056,10 +2065,7 @@ impl Balancer {
     /// balancers" mode uses it and highlights the local node.
     fn peer_queue_snapshot(&self) -> Vec<Value> {
         let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
-        let queues = self
-            .peer_queue
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let queues = self.peer_queue.read().unwrap_or_else(|p| p.into_inner());
         let mut rows = Vec::new();
         for (url, entry) in queues.iter() {
             if entry.at.elapsed() > Duration::from_secs(PEER_FRESH_S) {
@@ -2095,7 +2101,8 @@ impl Balancer {
     }
 
     /// The freshest peer view of one backend, within the freshness window.
-    fn peer_backend(&self, name: &str) -> Option<PeerBackend> {        let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
+    fn peer_backend(&self, name: &str) -> Option<PeerBackend> {
+        let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
         let mut best: Option<&PeerBackend> = None;
         for view in views.values() {
             if let Some(pb) = view.get(name) {
@@ -3129,13 +3136,10 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         match pattern.first() {
             None => text.is_empty(),
             Some(b'*') => {
-                helper(&pattern[1..], text)
-                    || (!text.is_empty() && helper(pattern, &text[1..]))
+                helper(&pattern[1..], text) || (!text.is_empty() && helper(pattern, &text[1..]))
             }
             Some(b'?') => !text.is_empty() && helper(&pattern[1..], &text[1..]),
-            Some(byte) => {
-                !text.is_empty() && *byte == text[0] && helper(&pattern[1..], &text[1..])
-            }
+            Some(byte) => !text.is_empty() && *byte == text[0] && helper(&pattern[1..], &text[1..]),
         }
     }
     helper(pattern.as_bytes(), text.as_bytes())
@@ -3162,7 +3166,8 @@ fn utc_clock() -> String {
     format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
 }
 
-fn utc_ymd() -> (i64, u32, u32) {    let seconds = SystemTime::now()
+fn utc_ymd() -> (i64, u32, u32) {
+    let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
@@ -3185,7 +3190,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// The hop a request came from. `X-Forwarded-For` is only trusted when the
 /// bootstrap config says so (a reverse proxy in front of the balancer).
-fn client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, trust_xff: bool) -> Option<String> {
+fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    trust_xff: bool,
+) -> Option<String> {
     if trust_xff {
         if let Some(value) = headers
             .get("x-forwarded-for")
@@ -3216,6 +3225,9 @@ impl Balancer {
     /// Resolve the caller's token. A token that is presented but unknown is an
     /// error even in open mode: silently ignoring it would turn a typo into
     /// anonymous traffic. In `token` mode a missing token is an error too.
+    // The error path is a ready-to-send 401/403: boxing it would only move the
+    // allocation to every call site that returns it.
+    #[allow(clippy::result_large_err)]
     fn identify(&self, headers: &HeaderMap) -> Result<Option<Identity>, Response> {
         let Some(secret) = client_token(headers) else {
             if self.auth_mode() == "token" {
@@ -3291,6 +3303,8 @@ impl Balancer {
 
     /// Model allowlist and rate/quota limits. Called once per inference
     /// request, before a slot is reserved.
+    // Same as `identify`: the Err variant is the exact refusal response.
+    #[allow(clippy::result_large_err)]
     fn admit(&self, identity: &Identity, model: Option<&str>) -> Result<(), Response> {
         let token = &identity.token;
         if !token.models.is_empty() {
@@ -3304,10 +3318,7 @@ impl Balancer {
                 return Err(api_error(
                     StatusCode::FORBIDDEN,
                     "model_not_allowed",
-                    &format!(
-                        "this token may only use {:?}",
-                        token.models
-                    ),
+                    &format!("this token may only use {:?}", token.models),
                 ));
             }
         }
@@ -4856,7 +4867,9 @@ async fn admin_put_config(
             Err(err) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(json!({"ok": false, "error": format!("store write failed: {err:#}")})),
+                    axum::Json(
+                        json!({"ok": false, "error": format!("store write failed: {err:#}")}),
+                    ),
                 )
                     .into_response()
             }
@@ -5190,11 +5203,7 @@ async fn admin_token_create(
         return no_store();
     };
     let secret = format!("ib_{}", random_hex(32));
-    let hint = format!(
-        "ib_{}…{}",
-        &secret[3..9],
-        &secret[secret.len() - 4..]
-    );
+    let hint = format!("ib_{}…{}", &secret[3..9], &secret[secret.len() - 4..]);
     let token = store::TokenCfg {
         id: random_hex(8),
         user: body.user,
@@ -5422,7 +5431,8 @@ async fn admin_store(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
     .into_response()
 }
 
-async fn admin_restart(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {    if !balancer.admin_authorized(&headers).await {
+async fn admin_restart(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     balancer.audit("restart", json!({}));
@@ -6058,7 +6068,11 @@ fn body_model(body: &[u8]) -> Option<String> {
 fn url_host_port(base_url: &str) -> Option<(String, u16)> {
     let (scheme, rest) = base_url.split_once("://")?;
     let authority = rest.split('/').next()?;
-    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
     match authority.rsplit_once(':') {
         Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
             Some((host.to_string(), port.parse().ok()?))
@@ -6098,7 +6112,6 @@ fn remap_model_body(body: &[u8], map: &HashMap<String, String>) -> Option<Vec<u8
     *value.get_mut("model")? = Value::String(mapped.clone());
     serde_json::to_vec(&value).ok()
 }
-
 
 /// True when the request carries images or video. Walks the content blocks of
 /// `messages` (OpenAI/Anthropic chat) and `input` (Responses) looking for
@@ -6260,11 +6273,18 @@ async fn proxy_handler(
         // answering while the fleet is fully busy.
         let mut last_error = String::from("no backend");
         let backend_list = balancer.backends();
-        for backend in backend_list
-            .iter()
-            .filter(|b| balancer.enabled(&b.name))
-        {
-            match forward(&balancer, &backend.name, &parts, &body, &path, started, &ctx).await {
+        for backend in backend_list.iter().filter(|b| balancer.enabled(&b.name)) {
+            match forward(
+                &balancer,
+                &backend.name,
+                &parts,
+                &body,
+                &path,
+                started,
+                &ctx,
+            )
+            .await
+            {
                 // relay()'s LogGuard logs the request once the body finishes;
                 // no duplicate entry here.
                 Ok((response, _status)) => return response,
@@ -7062,7 +7082,8 @@ fn apply_local_overrides(cfg: &mut Config) {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::args().collect();
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
     let config_path = args
         .iter()
         .position(|a| a == "--config")
@@ -7074,6 +7095,35 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
         if let Some(password) = section.password.as_deref() {
             section.password = Some(expand_env(password));
         }
+    }
+    // The committed config carries placeholders, not secrets: `${ADMIN_PASSWORD}`
+    // and `${DASHBOARD_TOKEN}` come from the environment (compose/systemd).
+    // An unset variable is a deployment mistake, so say it out loud instead of
+    // letting a literal `${…}` reach the password check or the config validator.
+    if let Some(password) = cfg.admin_password.take() {
+        let expanded = expand_env(&password);
+        if unresolved_placeholder(&expanded) {
+            // Fail closed: nobody can log in until the variable is provided.
+            eprintln!(
+                "[balancer] WARNING: admin_password is {expanded} but that environment variable is not set; \
+                 /admin cannot be entered"
+            );
+        }
+        cfg.admin_password = Some(expanded);
+    }
+    if let Some(token) = cfg.dashboard_token.take() {
+        let expanded = expand_env(&token);
+        cfg.dashboard_token = if unresolved_placeholder(&expanded) {
+            // A token has no safe literal: an unresolved one would fail the
+            // config validation and take the node down.
+            eprintln!(
+                "[balancer] WARNING: dashboard_token is {expanded} but that environment variable is not set; \
+                 the dashboard runs without a token"
+            );
+            None
+        } else {
+            Some(expanded)
+        };
     }
     if cfg.admin_password.as_deref().unwrap_or("").is_empty() {
         eprintln!(
@@ -7178,10 +7228,7 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
         .route("/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/store", get(admin_store))
-        .route(
-            "/api/admin/users",
-            get(admin_users).post(admin_user_save),
-        )
+        .route("/api/admin/users", get(admin_users).post(admin_user_save))
         .route(
             "/api/admin/users/:name",
             axum::routing::delete(admin_user_delete),
@@ -8251,9 +8298,7 @@ mod tests {
         token.models = vec!["qwen3.8-27b".to_string()];
         seed_token(&balancer, token);
         let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
-        assert!(balancer
-            .admit(&identity, Some("qwen3.8-27b"))
-            .is_ok());
+        assert!(balancer.admit(&identity, Some("qwen3.8-27b")).is_ok());
         let error = balancer
             .admit(&identity, Some("qwen3.8-flash-next"))
             .unwrap_err();
@@ -8360,12 +8405,19 @@ mod tests {
                              "model_map":{"qwen3.8-flash-next":"vendor/model-v1"}}]}"#,
         )
         .unwrap();
-        assert!(validate_config(&cfg).is_empty(), "{:?}", validate_config(&cfg));
+        assert!(
+            validate_config(&cfg).is_empty(),
+            "{:?}",
+            validate_config(&cfg)
+        );
         let backend = backend_from_cfg(&cfg.backends[0]);
         assert!(backend.cloud);
         assert_eq!(backend.static_models, vec!["qwen3.8-flash-next"]);
         assert_eq!(
-            backend.model_map.get("qwen3.8-flash-next").map(String::as_str),
+            backend
+                .model_map
+                .get("qwen3.8-flash-next")
+                .map(String::as_str),
             Some("vendor/model-v1")
         );
         // Unknown kinds are still rejected; cloud is not a licence for typos.
@@ -8378,9 +8430,10 @@ mod tests {
 
     #[test]
     fn model_map_rewrites_only_mapped_models() {
-        let map: HashMap<String, String> = [
-            ("qwen3.8-flash-next".to_string(), "vendor/model-v1".to_string()),
-        ]
+        let map: HashMap<String, String> = [(
+            "qwen3.8-flash-next".to_string(),
+            "vendor/model-v1".to_string(),
+        )]
         .into_iter()
         .collect();
         let body = br#"{"model":"qwen3.8-flash-next","messages":[]}"#;
@@ -8598,6 +8651,17 @@ mod tests {
     fn open_dashboard_needs_no_token() {
         let balancer = test_balancer();
         assert!(dashboard_allowed(&balancer, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn unresolved_placeholders_are_recognised() {
+        assert!(unresolved_placeholder("${ADMIN_PASSWORD}"));
+        assert!(unresolved_placeholder(" ${DASHBOARD_TOKEN} "));
+        assert!(!unresolved_placeholder("secret-value"));
+        assert!(!unresolved_placeholder(""));
+        assert!(!unresolved_placeholder("${not-closed"));
+        // A resolved value that merely starts with a dollar is fine.
+        assert!(!unresolved_placeholder("$ecret"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "admin_password": "KotoLyzator@3000",
+  "admin_password": "${ADMIN_PASSWORD}",
   "listen": "0.0.0.0",
   "port": 20129,
   "poll_interval_s": 1.0,
@@ -25,7 +25,8 @@
     "bucket": "ib-config",
     "node_id": "atlant",
     "seed_from_config": true,
-    "cache_path": "/var/lib/inference-balancer/store-cache.json"
+    "cache_path": "/var/lib/inference-balancer/store-cache.json",
+    "replicas": 3
   },
   "backends": [
     {
@@ -87,5 +88,6 @@
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
       "vision": false
     }
-  ]
+  ],
+  "dashboard_token": "${DASHBOARD_TOKEN}"
 }

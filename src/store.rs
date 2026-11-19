@@ -57,6 +57,11 @@ pub(crate) struct StoreSection {
     /// Where the last known snapshot is kept for the NATS-outage case.
     #[serde(default)]
     pub cache_path: Option<PathBuf>,
+    /// JetStream replicas for a bucket this node has to create. Three for a
+    /// fleet (quorum 2/3); one for a single-node install, where NATS rejects a
+    /// higher count.
+    #[serde(default)]
+    pub replicas: Option<usize>,
 }
 
 fn default_bucket() -> String {
@@ -212,7 +217,8 @@ impl Snapshot {
 
     fn usage_total_inner(&self, exclude_node: Option<&str>, token: &str, window: &str) -> Usage {
         let suffix = format!(".{token}.{window}");
-        let own_prefix = exclude_node.map(|node| format!("{KEY_USAGE_PREFIX}{}.", entity_key("", node)));
+        let own_prefix =
+            exclude_node.map(|node| format!("{KEY_USAGE_PREFIX}{}.", entity_key("", node)));
         let mut total = Usage::default();
         for (key, usage) in &self.usage {
             if !key.starts_with(KEY_USAGE_PREFIX) || !key.ends_with(&suffix) {
@@ -284,18 +290,41 @@ impl Store {
             .with_context(|| format!("connect to NATS at {:?}", section.servers))?;
         let jetstream = async_nats::jetstream::new(client);
         let bucket = section.bucket.clone();
+        let replicas = section.replicas.unwrap_or(3).max(1);
+        let create = |replicas: usize| {
+            let jetstream = jetstream.clone();
+            let bucket = bucket.clone();
+            async move {
+                jetstream
+                    .create_key_value(async_nats::jetstream::kv::Config {
+                        bucket,
+                        description: "inference balancer shared configuration".to_string(),
+                        history: 10,
+                        num_replicas: replicas,
+                        ..Default::default()
+                    })
+                    .await
+            }
+        };
         let kv = match jetstream.get_key_value(bucket.clone()).await {
             Ok(kv) => kv,
-            Err(_) => jetstream
-                .create_key_value(async_nats::jetstream::kv::Config {
-                    bucket: bucket.clone(),
-                    description: "inference balancer shared configuration".to_string(),
-                    history: 10,
-                    num_replicas: 3,
-                    ..Default::default()
-                })
-                .await
-                .with_context(|| format!("create KV bucket {bucket}"))?,
+            // A single-node NATS (the compose default) rejects a replica count
+            // above one. Carry on with a single replica instead of refusing to
+            // start: the bucket is then as durable as the one node serving it.
+            Err(_) => match create(replicas).await {
+                Ok(kv) => kv,
+                Err(err) if replicas > 1 => {
+                    eprintln!(
+                        "[balancer] store: {replicas} replicas are not available ({err}); \
+                         creating the bucket with one replica — a single-node store cannot survive \
+                         losing that node"
+                    );
+                    create(1)
+                        .await
+                        .with_context(|| format!("create KV bucket {bucket}"))?
+                }
+                Err(err) => return Err(err).with_context(|| format!("create KV bucket {bucket}")),
+            },
         };
 
         let mut snapshot = Snapshot::default();
@@ -315,7 +344,9 @@ impl Store {
                 empty
             }
             Err(err) => {
-                eprintln!("[balancer] store: could not read the bucket yet ({err:#}); using the cache");
+                eprintln!(
+                    "[balancer] store: could not read the bucket yet ({err:#}); using the cache"
+                );
                 false
             }
         };
@@ -337,10 +368,7 @@ impl Store {
             settings_present: snapshot.settings.auth_mode.is_some()
                 || snapshot.settings.poll_interval_s.is_some()
                 || snapshot.settings.peers.is_some(),
-            cache_path: section
-                .cache_path
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            cache_path: section.cache_path.as_ref().map(|p| p.display().to_string()),
         };
         let inner = Arc::new(Inner {
             snapshot: RwLock::new(snapshot.clone()),
@@ -442,11 +470,10 @@ impl Store {
     /// Create or replace a user.
     pub async fn put_user(&self, user: &UserCfg) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(user)?;
-        Ok(self
-            .kv
+        self.kv
             .put(user_key(&user.name), bytes::Bytes::from(value))
             .await
-            .context("store: put user")?)
+            .context("store: put user")
     }
 
     pub async fn delete_user(&self, name: &str) -> anyhow::Result<()> {
@@ -457,11 +484,10 @@ impl Store {
     /// generates the secret and shows it once.
     pub async fn put_token(&self, token: &TokenCfg) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(token)?;
-        Ok(self
-            .kv
+        self.kv
             .put(token_key(&token.id), bytes::Bytes::from(value))
             .await
-            .context("store: put token")?)
+            .context("store: put token")
     }
 
     pub async fn delete_token(&self, id: &str) -> anyhow::Result<()> {
@@ -478,11 +504,10 @@ impl Store {
         usage: &Usage,
     ) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(usage)?;
-        Ok(self
-            .kv
+        self.kv
             .put(usage_key(node, token, window), bytes::Bytes::from(value))
             .await
-            .context("store: put usage")?)
+            .context("store: put usage")
     }
 
     /// Store a named dashboard layout. The server treats it as opaque JSON;
@@ -493,11 +518,10 @@ impl Store {
         layout: &serde_json::Value,
     ) -> anyhow::Result<u64> {
         let key = entity_key(KEY_DASHBOARD_PREFIX, name);
-        Ok(self
-            .kv
+        self.kv
             .put(key, bytes::Bytes::from(serde_json::to_vec(layout)?))
             .await
-            .context("store: put dashboard")?)
+            .context("store: put dashboard")
     }
 
     pub async fn delete_dashboard(&self, name: &str) -> anyhow::Result<()> {
@@ -677,7 +701,10 @@ fn entity_key(prefix: &str, name: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(name.as_bytes());
         let bytes = hasher.finalize();
-        bytes[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        bytes[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     };
     format!("{prefix}{slug}-{digest}")
 }
@@ -753,10 +780,7 @@ fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
                     user.name = key_name.to_string();
                 }
                 let name = user.name.clone();
-                let same = snapshot
-                    .users
-                    .get(&name)
-                    .is_some_and(|old| old == &user);
+                let same = snapshot.users.get(&name).is_some_and(|old| old == &user);
                 snapshot.users.insert(name, user);
                 return !same;
             }
@@ -773,10 +797,7 @@ fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
                     token.id = key_name.to_string();
                 }
                 let id = token.id.clone();
-                let same = snapshot
-                    .tokens
-                    .get(&id)
-                    .is_some_and(|old| old == &token);
+                let same = snapshot.tokens.get(&id).is_some_and(|old| old == &token);
                 snapshot.tokens.insert(id, token);
                 return !same;
             }
@@ -837,7 +858,9 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
             .keys()
             .find(|name| backend_key(name) == key)
             .cloned();
-        return victim.and_then(|name| snapshot.backends.remove(&name)).is_some();
+        return victim
+            .and_then(|name| snapshot.backends.remove(&name))
+            .is_some();
     }
     if key.starts_with(KEY_USER_PREFIX) {
         let victim = snapshot
@@ -845,7 +868,9 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
             .keys()
             .find(|name| user_key(name) == key)
             .cloned();
-        return victim.and_then(|name| snapshot.users.remove(&name)).is_some();
+        return victim
+            .and_then(|name| snapshot.users.remove(&name))
+            .is_some();
     }
     if key.starts_with(KEY_TOKEN_PREFIX) {
         let victim = snapshot
@@ -882,9 +907,7 @@ pub(crate) fn settings_from_config(cfg: &Config) -> Settings {
     }
 }
 
-async fn snapshot_from_kv(
-    kv: &async_nats::jetstream::kv::Store,
-) -> anyhow::Result<Snapshot> {
+async fn snapshot_from_kv(kv: &async_nats::jetstream::kv::Store) -> anyhow::Result<Snapshot> {
     let mut snapshot = Snapshot::default();
     let mut keys = kv.keys().await.context("store: list keys")?;
     while let Some(key) = keys.next().await {
@@ -896,10 +919,7 @@ async fn snapshot_from_kv(
     Ok(snapshot)
 }
 
-async fn seed_bucket(
-    kv: &async_nats::jetstream::kv::Store,
-    cfg: &Config,
-) -> anyhow::Result<()> {
+async fn seed_bucket(kv: &async_nats::jetstream::kv::Store, cfg: &Config) -> anyhow::Result<()> {
     eprintln!("[balancer] store: the bucket is empty, seeding it from config.json");
     for backend in &cfg.backends {
         let key = backend_key(&backend.name);
@@ -1020,10 +1040,14 @@ mod tests {
         let key = backend_key("Mira Mac Studio");
         assert!(key.starts_with("backend."));
         assert!(
-            key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
             "invalid KV key: {key}"
         );
-        assert_ne!(backend_key("Mira Mac Studio"), backend_key("Mira-Mac-Studio"));
+        assert_ne!(
+            backend_key("Mira Mac Studio"),
+            backend_key("Mira-Mac-Studio")
+        );
         // Same name, same key: the mapping is deterministic.
         assert_eq!(backend_key("Mira Mac Studio"), key);
     }
@@ -1034,7 +1058,11 @@ mod tests {
         let mut row = backend("Mira Mac Studio", "http://10.0.44.4:8010");
         row.name = "Mira Mac Studio".to_string();
         let key = backend_key(&row.name);
-        assert!(apply_entry(&mut snapshot, &key, &serde_json::to_vec(&row).unwrap()));
+        assert!(apply_entry(
+            &mut snapshot,
+            &key,
+            &serde_json::to_vec(&row).unwrap()
+        ));
         assert!(snapshot.backends.contains_key("Mira Mac Studio"));
         assert!(remove_entry(&mut snapshot, &key));
         assert!(!snapshot.backends.contains_key("Mira Mac Studio"));
@@ -1095,7 +1123,11 @@ mod tests {
             assert!(key
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
-            assert!(apply_entry(&mut snapshot, &key, &serde_json::to_vec(usage).unwrap()));
+            assert!(apply_entry(
+                &mut snapshot,
+                &key,
+                &serde_json::to_vec(usage).unwrap()
+            ));
         }
         let total = snapshot.usage_total("tok1", "2026-11-18");
         assert_eq!(

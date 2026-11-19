@@ -4,3 +4,7 @@
 .env
 __pycache__/
 *.pyc
+# local runtime state: the on-disk store snapshot and admin backups
+state/
+store-cache.json
+config.json.bak-*

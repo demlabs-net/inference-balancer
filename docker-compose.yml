@@ -1,0 +1,75 @@
+# Inference Balancer + its shared config store.
+#
+#   cp .env.example .env      # set ADMIN_PASSWORD, DASHBOARD_TOKEN, NATS_PASSWORD
+#   docker compose up -d
+#   open http://localhost:20129/dashboard
+#
+# The balancer reads the whole fleet configuration from the NATS JetStream KV
+# bucket, so a second node only needs the same `store` block and its own
+# `node_id`. The config file is the bootstrap: when the bucket is empty it is
+# seeded from `/etc/inference-balancer/config.json`.
+services:
+  balancer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: inference-balancer:local
+    container_name: inference-balancer
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_healthy
+    environment:
+      # ${VAR} in the config file is expanded from here, so the committed
+      # config.json never contains a secret.
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
+      NATS_PASSWORD: ${NATS_PASSWORD:-}
+      # Keys of the engines this node proxies to (${NAME} in api_key).
+      INFERNIX_API_KEY: ${INFERNIX_API_KEY:-}
+      MAC_MTPLX_API_KEY: ${MAC_MTPLX_API_KEY:-}
+      SPARK_TELEMETRY_TOKEN: ${SPARK_TELEMETRY_TOKEN:-}
+      ZEUS_TELEMETRY_TOKEN: ${ZEUS_TELEMETRY_TOKEN:-}
+      MAC_TELEMETRY_TOKEN: ${MAC_TELEMETRY_TOKEN:-}
+    ports:
+      - "${BALANCER_PORT:-20129}:20129"
+    volumes:
+      - ./config.json:/etc/inference-balancer/config.json:ro
+      - balancer-state:/var/lib/inference-balancer
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:20129/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  nats:
+    image: nats:2.15-alpine
+    container_name: inference-balancer-nats
+    restart: unless-stopped
+    # Single-node JetStream for one host. For a cluster add `--cluster`,
+    # `--routes` and the same bucket with `replicas: 3` (see DEPLOY.md).
+    command:
+      - "-js"
+      - "-sd"
+      - "/data"
+      - "-m"
+      - "8222"
+      - "--user"
+      - "${NATS_USER:-balancer}"
+      - "--pass"
+      - "${NATS_PASSWORD:?set NATS_PASSWORD in .env}"
+    ports:
+      - "${NATS_PORT:-4222}:4222"
+      - "${NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  balancer-state:
+  nats-data:
