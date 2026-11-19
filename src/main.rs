@@ -3123,6 +3123,20 @@ fn client_token(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `ib_xxxxxx…yyyy` label the admin shows for a token. Safe for any input:
+/// the secret here may come straight from a client (`identify` logs it for a
+/// rejected key), and byte-slicing a short or non-ASCII string would panic.
+fn token_hint(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() >= 13 {
+        let head: String = chars[..9].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}…{tail}")
+    } else {
+        format!("len={} chars", chars.len())
+    }
+}
+
 fn hash_secret(secret: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
@@ -3245,6 +3259,15 @@ impl Balancer {
         let hash = hash_secret(&secret);
         let token = self.tokens.read().unwrap().get(&hash).cloned();
         let Some(token) = token else {
+            // A client-reported "unknown API token" is invisible otherwise:
+            // the request never reaches the access log. The hint is enough to
+            // tell a stale key from a missing store entry.
+            let hint = token_hint(&secret);
+            self.audit(
+                "token_rejected",
+                json!({"reason": "unknown token", "hint": hint}),
+            );
+            eprintln!("[balancer] rejected an unknown API token ({hint})");
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_api_key",
@@ -5206,7 +5229,7 @@ async fn admin_token_create(
         return no_store();
     };
     let secret = format!("ib_{}", random_hex(32));
-    let hint = format!("ib_{}…{}", &secret[3..9], &secret[secret.len() - 4..]);
+    let hint = token_hint(&secret);
     let token = store::TokenCfg {
         id: random_hex(8),
         user: body.user,
@@ -5326,7 +5349,7 @@ async fn admin_token_rotate(
             .into_response();
     };
     let secret = format!("ib_{}", random_hex(32));
-    let hint = format!("ib_{}…{}", &secret[3..9], &secret[secret.len() - 4..]);
+    let hint = token_hint(&secret);
     token.hash = hash_secret(&secret);
     token.hint = hint.clone();
     match store.put_token(&token).await {
@@ -8705,6 +8728,16 @@ mod tests {
                 .expect("health() deadlocked behind a queued writer")
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn token_hint_is_safe_for_arbitrary_client_input() {
+        let hint = token_hint("ib_d9a52e11aa22bb33cc44dd55ee66ff7707ad");
+        assert_eq!(hint, "ib_d9a52e…07ad");
+        // A client can send anything; none of it may panic.
+        assert_eq!(token_hint("short"), "len=5 chars");
+        assert_eq!(token_hint(""), "len=0 chars");
+        assert_eq!(token_hint("токен-на-кириллице-длинный"), "токен-на-…нный");
     }
 
     #[test]
