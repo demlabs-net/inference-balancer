@@ -32,6 +32,7 @@ const KEY_BACKEND_PREFIX: &str = "backend.";
 const KEY_USER_PREFIX: &str = "user.";
 const KEY_TOKEN_PREFIX: &str = "token.";
 const KEY_USAGE_PREFIX: &str = "usage.";
+const KEY_DASHBOARD_PREFIX: &str = "dashboard.";
 const CACHE_SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Bootstrap section of `config.json`: how to reach the shared store. Absent
@@ -174,6 +175,9 @@ pub(crate) struct Settings {
     /// Trust `X-Forwarded-For` for the client address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_forwarded_for: Option<bool>,
+    /// Dashboard opened by default in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_default: Option<String>,
 }
 
 /// What the fleet agrees on right now.
@@ -186,6 +190,8 @@ pub(crate) struct Snapshot {
     /// Per-node token usage, keyed by the full KV key
     /// `usage.<node>.<token>.<window>`; the fleet total is the sum.
     pub usage: BTreeMap<String, Usage>,
+    /// Named dashboard layouts, opaque to the server (`dashboard.<name>`).
+    pub dashboards: BTreeMap<String, serde_json::Value>,
 }
 
 impl Snapshot {
@@ -479,6 +485,26 @@ impl Store {
             .context("store: put usage")?)
     }
 
+    /// Store a named dashboard layout. The server treats it as opaque JSON;
+    /// the browser owns its shape.
+    pub async fn put_dashboard(
+        &self,
+        name: &str,
+        layout: &serde_json::Value,
+    ) -> anyhow::Result<u64> {
+        let key = entity_key(KEY_DASHBOARD_PREFIX, name);
+        Ok(self
+            .kv
+            .put(key, bytes::Bytes::from(serde_json::to_vec(layout)?))
+            .await
+            .context("store: put dashboard")?)
+    }
+
+    pub async fn delete_dashboard(&self, name: &str) -> anyhow::Result<()> {
+        self.delete_key(&entity_key(KEY_DASHBOARD_PREFIX, name), "dashboard")
+            .await
+    }
+
     async fn delete_key(&self, key: &str, what: &str) -> anyhow::Result<()> {
         match self.kv.delete(key.to_string()).await {
             Ok(()) => Ok(()),
@@ -525,6 +551,7 @@ impl Store {
         // keep whatever the bucket already says instead of wiping it.
         settings.auth_mode = current.settings.auth_mode.clone();
         settings.trust_forwarded_for = current.settings.trust_forwarded_for;
+        settings.dashboard_default = current.settings.dashboard_default.clone();
         let changed = serde_json::to_value(&settings)? != serde_json::to_value(&current.settings)?;
         if changed {
             self.put_settings(&settings).await?;
@@ -691,6 +718,7 @@ fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
         || key.starts_with(KEY_USER_PREFIX)
         || key.starts_with(KEY_TOKEN_PREFIX)
         || key.starts_with(KEY_USAGE_PREFIX)
+        || key.starts_with(KEY_DASHBOARD_PREFIX)
     {
         return key_backend(snapshot, key, value);
     }
@@ -771,6 +799,22 @@ fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
             }
         }
     }
+    if let Some(key_name) = key.strip_prefix(KEY_DASHBOARD_PREFIX) {
+        match serde_json::from_slice::<serde_json::Value>(value) {
+            Ok(layout) => {
+                let same = snapshot
+                    .dashboards
+                    .get(key_name)
+                    .is_some_and(|old| old == &layout);
+                snapshot.dashboards.insert(key_name.to_string(), layout);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: dashboard {key_name} is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
     false
 }
 
@@ -781,6 +825,9 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
     }
     if key.starts_with(KEY_USAGE_PREFIX) {
         return snapshot.usage.remove(key).is_some();
+    }
+    if let Some(name) = key.strip_prefix(KEY_DASHBOARD_PREFIX) {
+        return snapshot.dashboards.remove(name).is_some();
     }
     // The key is derived from the name (slugged when needed), so match the
     // stored entries by their own key rather than parsing the suffix.
@@ -831,6 +878,7 @@ pub(crate) fn settings_from_config(cfg: &Config) -> Settings {
         peers: Some(cfg.peers.clone()),
         auth_mode: None,
         trust_forwarded_for: Some(cfg.trust_forwarded_for),
+        dashboard_default: None,
     }
 }
 
@@ -880,6 +928,8 @@ fn load_cache(path: &Path) -> Option<Snapshot> {
         tokens: BTreeMap<String, TokenCfg>,
         #[serde(default)]
         usage: BTreeMap<String, Usage>,
+        #[serde(default)]
+        dashboards: BTreeMap<String, serde_json::Value>,
     }
     let raw = std::fs::read(path).ok()?;
     let cached: Cached = serde_json::from_slice(&raw).ok()?;
@@ -889,6 +939,7 @@ fn load_cache(path: &Path) -> Option<Snapshot> {
         users: cached.users,
         tokens: cached.tokens,
         usage: cached.usage,
+        dashboards: cached.dashboards,
     })
 }
 
@@ -903,6 +954,7 @@ fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()> {
         users: &'a BTreeMap<String, UserCfg>,
         tokens: &'a BTreeMap<String, TokenCfg>,
         usage: &'a BTreeMap<String, Usage>,
+        dashboards: &'a BTreeMap<String, serde_json::Value>,
     }
     let body = serde_json::to_vec_pretty(&Cached {
         settings: &snapshot.settings,
@@ -910,6 +962,7 @@ fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()> {
         users: &snapshot.users,
         tokens: &snapshot.tokens,
         usage: &snapshot.usage,
+        dashboards: &snapshot.dashboards,
     })?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
@@ -1058,6 +1111,22 @@ mod tests {
         assert_eq!(snapshot.usage_total("tok2", "2026-11-18").requests, 2);
         assert_eq!(snapshot.usage_total("tok1", "2026-11").requests, 2);
         assert_eq!(snapshot.usage_total("tok1", "2026-12").requests, 0);
+    }
+
+    #[test]
+    fn a_dashboard_layout_round_trips() {
+        let mut snapshot = Snapshot::default();
+        let layout = serde_json::json!({
+            "version": 1,
+            "widgets": [{"id": "models", "type": "models", "x": 0, "y": 0, "w": 12, "h": 3}]
+        });
+        let encoded = serde_json::to_vec(&layout).unwrap();
+        assert!(apply_entry(&mut snapshot, "dashboard.main", &encoded));
+        assert!(snapshot.dashboards.contains_key("main"));
+        // The same layout twice is not a change.
+        assert!(!apply_entry(&mut snapshot, "dashboard.main", &encoded));
+        assert!(remove_entry(&mut snapshot, "dashboard.main"));
+        assert!(snapshot.dashboards.is_empty());
     }
 
     #[test]

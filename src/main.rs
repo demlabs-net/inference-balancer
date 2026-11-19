@@ -27,7 +27,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Query, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{any, get, post, put},
     Router,
@@ -490,6 +490,15 @@ struct PeerBackend {
 
 /// A peer balancer's view of the fleet: its /health backends by name.
 type PeerView = HashMap<String, PeerBackend>;
+
+/// Queue depth of one peer, tagged with the peer's own node name so the queue
+/// widget can label rows with names instead of URLs.
+#[derive(Debug, Clone)]
+struct PeerQueue {
+    node: String,
+    queue: u32,
+    at: Instant,
+}
 
 /// Parse a peer's /health payload into a view. Public function for tests.
 fn parse_peer_health(health: &Value, at: Instant) -> PeerView {
@@ -1082,6 +1091,8 @@ struct Balancer {
     token_last_used: StdRwLock<HashMap<String, Instant>>,
     /// The freshest /health view of every peer, by peer URL.
     peer_views: std::sync::Mutex<HashMap<String, PeerView>>,
+    /// Each peer's own proxy queue depth and when it was seen.
+    peer_queue: StdRwLock<HashMap<String, PeerQueue>>,
     /// Recent administrative actions (newest first, bounded).
     admin_log: Mutex<VecDeque<Value>>,
     /// Shared store, when the fleet runs with one (file mode leaves it None).
@@ -1151,6 +1162,7 @@ impl Balancer {
             usage_local: Arc::new(StdRwLock::new(HashMap::new())),
             token_last_used: StdRwLock::new(HashMap::new()),
             peer_views: std::sync::Mutex::new(HashMap::new()),
+            peer_queue: StdRwLock::new(HashMap::new()),
             admin_log: Mutex::new(VecDeque::new()),
             store: None,
         });
@@ -1971,7 +1983,53 @@ impl Balancer {
                     let parsed = match request.send().await {
                         Ok(response) => match response.json::<Value>().await {
                             Ok(health) => {
+                                let node = health
+                                    .get("node")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                // The peer roster is shared by the whole fleet,
+                                // so each node meets itself in it. Skip that
+                                // entry: polling yourself doubles the load and
+                                // makes "via peer" report our own backends.
+                                if !node.is_empty() && node == balancer.node_label() {
+                                    balancer
+                                        .peer_queue
+                                        .write()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .remove(&url);
+                                    balancer
+                                        .peer_views
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .remove(&url);
+                                    continue;
+                                }
                                 let view = parse_peer_health(&health, Instant::now());
+                                // The peer's own proxy queue, for the queue
+                                // widget's "all balancers" mode.
+                                let queue = health
+                                    .get("queue_waiting")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0) as u32;
+                                {
+                                    let mut map = balancer
+                                        .peer_queue
+                                        .write()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    map.insert(
+                                        url.clone(),
+                                        PeerQueue {
+                                            node: if node.is_empty() {
+                                                url.clone()
+                                            } else {
+                                                node.clone()
+                                            },
+                                            queue,
+                                            at: Instant::now(),
+                                        },
+                                    );
+                                }
                                 Some((url.clone(), view))
                             }
                             Err(_) => None,
@@ -1994,9 +2052,50 @@ impl Balancer {
         });
     }
 
-    /// The freshest peer view of one backend, within the freshness window.
-    fn peer_backend(&self, name: &str) -> Option<PeerBackend> {
+    /// Queue depth of every peer, fresh only. The queue widget's "all
+    /// balancers" mode uses it and highlights the local node.
+    fn peer_queue_snapshot(&self) -> Vec<Value> {
         let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
+        let queues = self
+            .peer_queue
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut rows = Vec::new();
+        for (url, entry) in queues.iter() {
+            if entry.at.elapsed() > Duration::from_secs(PEER_FRESH_S) {
+                continue;
+            }
+            let view = views.get(url);
+            let busy: u32 = view
+                .map(|v| v.values().filter(|b| b.up).map(|b| b.busy).sum())
+                .unwrap_or(0);
+            let slots: u32 = view
+                .map(|v| v.values().filter(|b| b.up).map(|b| b.gate_slots).sum())
+                .unwrap_or(0);
+            rows.push(json!({
+                "url": url,
+                "node": entry.node,
+                "queue_waiting": entry.queue,
+                "busy": busy,
+                "slots": slots,
+                "seen_ago_s": entry.at.elapsed().as_secs_f64(),
+                "up_backends": view.map(|v| v.values().filter(|b| b.up).count()).unwrap_or(0),
+            }));
+        }
+        rows.sort_by(|a, b| a["node"].as_str().cmp(&b["node"].as_str()));
+        rows
+    }
+
+    fn node_label(&self) -> String {
+        let id = self.store_node_id();
+        if !id.is_empty() {
+            return id;
+        }
+        std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_string())
+    }
+
+    /// The freshest peer view of one backend, within the freshness window.
+    fn peer_backend(&self, name: &str) -> Option<PeerBackend> {        let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
         let mut best: Option<&PeerBackend> = None;
         for view in views.values() {
             if let Some(pb) = view.get(name) {
@@ -2886,6 +2985,9 @@ impl Balancer {
         }
         json!({
             "ok": any_usable,
+            /* the fleet roster is shared, so a node has to recognise itself in
+               it: peers whose node equals this one are dropped, not polled */
+            "node": self.node_label(),
             "uptime_s": self.started.elapsed().as_secs(),
             "sticky_conversations": sticky,
             "queue_waiting": self.queued_here.load(Ordering::Relaxed),
@@ -3676,6 +3778,297 @@ async fn dashboard_api(
         })),
     )
         .into_response()
+}
+
+// ── dashboard assets and saved layouts ─────────────────────────────────
+const GRIDSTACK_JS: &str = include_str!("static/gridstack-all.js");
+const GRIDSTACK_CSS: &str = include_str!("static/gridstack.min.css");
+const DASHBOARD_JS: &str = include_str!("static/dashboard.js");
+
+/// Vendored frontend assets. Embedded in the binary, so a deploy carries the
+/// exact gridstack version and no CDN is ever contacted at runtime.
+///
+/// Assets are served `no-cache` with an `ETag` of their content: a browser keeps
+/// a copy but revalidates it, so an upgrade shows the new dashboard immediately
+/// instead of an hour-old script (the previous `max-age=3600` did exactly that).
+async fn static_asset(
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (content_type, body): (&'static str, &'static str) = match name.as_str() {
+        "gridstack.js" => ("text/javascript; charset=utf-8", GRIDSTACK_JS),
+        "gridstack.css" => ("text/css; charset=utf-8", GRIDSTACK_CSS),
+        "dashboard.js" => ("text/javascript; charset=utf-8", DASHBOARD_JS),
+        _ => return (StatusCode::NOT_FOUND, "unknown asset\n").into_response(),
+    };
+    let etag = asset_etag(body);
+    let fresh = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        == Some(etag.as_str());
+    let mut response = if fresh {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        body.into_response()
+    };
+    let out = response.headers_mut();
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, value);
+    }
+    response
+}
+
+fn asset_etag(body: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+/// Dashboard layouts are shared: they live in the store and any balancer's UI
+/// sees the same set.
+async fn dashboards_list(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"ok": false, "error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return axum::Json(json!({
+            "ok": true, "store": false, "names": [], "default": "main",
+            "message": "no shared store: layouts cannot be saved"
+        }))
+        .into_response();
+    };
+    let snapshot = store.snapshot();
+    let names: Vec<String> = snapshot.dashboards.keys().cloned().collect();
+    axum::Json(json!({
+        "ok": true,
+        "store": true,
+        "names": names,
+        "default": snapshot
+            .settings
+            .dashboard_default
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "main".to_string()),
+    }))
+    .into_response()
+}
+
+async fn dashboard_get(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let layout = balancer
+        .store
+        .as_ref()
+        .and_then(|store| store.snapshot().dashboards.get(&name).cloned());
+    axum::Json(json!({"ok": true, "name": name, "layout": layout})).into_response()
+}
+
+async fn dashboard_put(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::Json(mut layout): axum::Json<Value>,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"ok": false, "error": "no shared store: layouts cannot be saved"})),
+        )
+            .into_response();
+    };
+    if !layout.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "layout must be a JSON object"})),
+        )
+            .into_response();
+    }
+    if let Some(object) = layout.as_object_mut() {
+        object.insert("name".to_string(), Value::String(name.clone()));
+        object.insert(
+            "updated_by".to_string(),
+            Value::String(balancer.node_label()),
+        );
+        object.insert("updated_at".to_string(), json!(unix_now()));
+    }
+    match store.put_dashboard(&name, &layout).await {
+        Ok(_) => axum::Json(json!({"ok": true, "name": name})).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn dashboard_delete(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"ok": false, "error": "no shared store"})),
+        )
+            .into_response();
+    };
+    match store.delete_dashboard(&name).await {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DefaultDashboardBody {
+    name: String,
+}
+
+/// Which dashboard opens first for everyone.
+async fn dashboard_set_default(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<DefaultDashboardBody>,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"ok": false, "error": "no shared store"})),
+        )
+            .into_response();
+    };
+    let mut settings = store.snapshot().settings;
+    settings.dashboard_default = Some(body.name.clone());
+    match store.put_settings(&settings).await {
+        Ok(_) => axum::Json(json!({"ok": true, "default": body.name})).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Per-balancer queue depth: the local node plus every peer whose /health is
+/// fresh. The queue widget's "all" mode highlights the local row.
+async fn fleet_queue(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let health = balancer.health().await;
+    axum::Json(json!({
+        "ok": true,
+        "self": {
+            "node": balancer.node_label(),
+            "queue_waiting": health.get("queue_waiting").cloned().unwrap_or(Value::from(0)),
+            "backends": health.get("backends").cloned().unwrap_or(Value::Null),
+        },
+        "peers": balancer.peer_queue_snapshot(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RecentQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// The local request log (already carries identity and proxy telemetry).
+async fn recent_list(
+    State(balancer): State<Arc<Balancer>>,
+    Query(query): Query<RecentQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let entries: Vec<Value> = balancer
+        .recent
+        .lock()
+        .map(|queue| queue.iter().take(limit).cloned().collect())
+        .unwrap_or_default();
+    axum::Json(json!({"ok": true, "node": balancer.node_label(), "recent": entries}))
+        .into_response()
+}
+
+/// Request history from every balancer that answers `/api/recent` in time.
+/// The widget's "all" mode merges these and marks the local rows.
+async fn fleet_requests(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let local: Vec<Value> = balancer
+        .recent
+        .lock()
+        .map(|queue| queue.iter().take(50).cloned().collect())
+        .unwrap_or_default();
+    let peers = balancer
+        .peers
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let auth = headers.get(header::AUTHORIZATION).cloned();
+    let fetches = peers.into_iter().map(|url| {
+        let client = balancer.client.clone();
+        let auth = auth.clone();
+        async move {
+            let mut request = client
+                .get(format!("{url}/api/recent?limit=50"))
+                .timeout(Duration::from_millis(1500));
+            if let Some(value) = auth {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            match request.send().await {
+                Ok(response) => match response.json::<Value>().await {
+                    Ok(payload) => payload,
+                    Err(err) => json!({"ok": false, "url": url, "error": err.to_string()}),
+                },
+                Err(err) => json!({"ok": false, "url": url, "error": err.to_string()}),
+            }
+        }
+    });
+    let peer_rows: Vec<Value> = futures_util::future::join_all(fetches).await;
+    // The roster is shared, so our own address is in it: a peer answering with
+    // our node name is this very balancer, not a remote one.
+    let me = balancer.node_label();
+    let peers: Vec<Value> = peer_rows
+        .into_iter()
+        .filter(|row| {
+            let node = row.get("node").and_then(Value::as_str).unwrap_or("");
+            node.is_empty() || node != me
+        })
+        .collect();
+    axum::Json(json!({
+        "ok": true,
+        "self": {"node": me, "recent": local},
+        "peers": peers,
+        "now": unix_now(),
+    }))
+    .into_response()
 }
 
 // ── admin: configuration, nodes, runtime controls ───────────────────────
@@ -6766,6 +7159,18 @@ async fn main() -> anyhow::Result<()> {    let args: Vec<String> = std::env::arg
         .route("/index.html", get(|| async { Redirect::to("/dashboard") }))
         .route("/dashboard", get(dashboard_page))
         .route("/api/dashboard", get(dashboard_api))
+        .route("/static/:name", get(static_asset))
+        .route("/api/dashboards", get(dashboards_list))
+        .route("/api/dashboards/default", post(dashboard_set_default))
+        .route(
+            "/api/dashboards/:name",
+            get(dashboard_get)
+                .put(dashboard_put)
+                .delete(dashboard_delete),
+        )
+        .route("/api/fleet/queue", get(fleet_queue))
+        .route("/api/fleet/requests", get(fleet_requests))
+        .route("/api/recent", get(recent_list))
         .route("/balancer/metrics", get(prometheus_metrics))
         .route("/hw/local", get(local_hw_handler))
         .route("/admin", get(admin_page))
@@ -7117,6 +7522,38 @@ mod tests {
             states.get_mut("n").unwrap().up = true;
         }
         assert!(!balancer.up_via_peer("n").await);
+    }
+
+    #[test]
+    fn peer_queue_rows_are_labelled_by_node_and_skipped_when_stale() {
+        let balancer = test_balancer();
+        {
+            let mut map = balancer
+                .peer_queue
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                "http://peer-a.test:20129".to_string(),
+                PeerQueue {
+                    node: "atlant".to_string(),
+                    queue: 3,
+                    at: Instant::now(),
+                },
+            );
+            map.insert(
+                "http://peer-b.test:20129".to_string(),
+                PeerQueue {
+                    node: "mira".to_string(),
+                    queue: 7,
+                    at: Instant::now() - Duration::from_secs(PEER_FRESH_S + 10),
+                },
+            );
+        }
+        let rows = balancer.peer_queue_snapshot();
+        assert_eq!(rows.len(), 1, "a stale peer must not be listed");
+        assert_eq!(rows[0]["node"], "atlant");
+        assert_eq!(rows[0]["queue_waiting"], 3);
+        assert_eq!(rows[0]["url"], "http://peer-a.test:20129");
     }
 
     #[test]
@@ -8161,6 +8598,17 @@ mod tests {
     fn open_dashboard_needs_no_token() {
         let balancer = test_balancer();
         assert!(dashboard_allowed(&balancer, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn assets_revalidate_by_etag_instead_of_a_long_max_age() {
+        // The ETag has to be stable for one body and distinct between assets;
+        // a deploy changes the body, so the browser sees a new validator.
+        assert_eq!(asset_etag(DASHBOARD_JS), asset_etag(DASHBOARD_JS));
+        assert_ne!(asset_etag(DASHBOARD_JS), asset_etag(GRIDSTACK_JS));
+        assert_ne!(asset_etag(GRIDSTACK_JS), asset_etag(GRIDSTACK_CSS));
+        assert!(asset_etag(DASHBOARD_JS).starts_with('"'));
+        assert!(asset_etag(DASHBOARD_JS).ends_with('"'));
     }
 
     #[test]
