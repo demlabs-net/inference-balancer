@@ -26,6 +26,21 @@ function emptyRow(cols, text = "нет данных") {
   return `<tr><td colspan="${cols}" class="muted">${text}</td></tr>`;
 }
 
+/// 1234567 -> "1.23M": token counters are large and nobody reads six digits.
+function fmtNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return "0";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "G";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+
+/// Token usage snapshot for the usage widget (its own slow poll).
+let usageData = null;
+let usagePeakValue = 1;
+function usagePeak() { return usagePeakValue; }
+
 function clock(seconds) {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
@@ -41,11 +56,19 @@ function flash(text, bad) {
   flash._timer = setTimeout(() => { box.className = "flash"; }, 2500);
 }
 
-function colorFor(name) {
-  const palette = ["#38d9f5", "#a78bfa", "#3ee08f", "#ffc857", "#ff5b6e", "#7dd3fc", "#f472b6", "#facc15"];
+const PALETTES = {
+  auto: ["#38d9f5", "#a78bfa", "#3ee08f", "#ffc857", "#ff5b6e", "#7dd3fc", "#f472b6", "#facc15"],
+  vivid: ["#ff2d95", "#00e5ff", "#7cff00", "#ffb300", "#8a2bff", "#00ffa3"],
+  cool: ["#38d9f5", "#4aa8ff", "#7c8cff", "#a78bfa", "#5eead4", "#67e8f9"],
+  warm: ["#ffc857", "#ff8a5b", "#ff5b6e", "#f472b6", "#facc15", "#fb7185"],
+  mono: ["#d7e3f4", "#a8b7cc", "#7f93ac", "#5c6f8a", "#93a9c4", "#c3d2e6"],
+};
+
+function colorFor(name, palette) {
+  const list = PALETTES[palette] || PALETTES.auto;
   let hash = 0;
   for (const ch of String(name)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  return palette[hash % palette.length];
+  return list[hash % list.length];
 }
 
 // ── state ───────────────────────────────────────────────────────────────
@@ -56,33 +79,78 @@ let grid = null;
 let dashName = "main";
 let dashNames = [];
 let dashStore = false;
+let dashDefault = null;
 let boardPinned = false;
 const meta = new Map();   // widget id -> {type, settings}
-const live = new Map();   // widget id -> {update(data)}
+const live = new Map();   // widget id -> {update(data), resize?}
+const observers = new Map(); // widget id -> ResizeObserver
 let saveTimer = null;
+// A board is (re)built widget by widget; each `makeWidget` fires `change`, and
+// a save that lands mid-build would persist a partial board. Since boards are
+// shared, that would corrupt the layout for the whole fleet — the bug that
+// flattened "main" once.
+let loadingBoard = false;
+let firstPaint = false;
 
 // ── widgets ─────────────────────────────────────────────────────────────
 const REGISTRY = {};
 
+/// Columns a widget shows: `settings.columns` (array of keys) or all of them.
+function visibleCols(all, settings) {
+  const wanted = settings && Array.isArray(settings.columns) ? settings.columns : null;
+  if (!wanted || !wanted.length) return all;
+  const kept = all.filter((col) => wanted.includes(col.key));
+  return kept.length ? kept : all;
+}
+
+/// One table renderer for every widget: each column knows its label, class and
+/// how to render a row, so the settings modal can list the same columns.
+function renderTable(all, settings, rows, emptyText) {
+  const cols = visibleCols(all, settings);
+  const head = cols.map((c) => `<th>${esc(c.label)}</th>`).join("");
+  const body = rows.length
+    ? rows.map((row) => `<tr>${cols.map((c) => `<td class="${c.cls || ""}">${c.render(row)}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="${cols.length}" class="muted">${emptyText}</td></tr>`;
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+/// A 0..1 bar: the visual weight a number alone does not carry.
+function bar(value, max, extraClass) {
+  const ratio = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
+  const cls = extraClass || (ratio >= 0.9 ? "bad" : ratio >= 0.6 ? "warn" : "");
+  return `<div class="bar ${cls}"><i style="width:${(ratio * 100).toFixed(1)}%"></i></div>`;
+}
+
+function columnsSchema(all, extra) {
+  return {
+    key: "columns",
+    label: "columns",
+    type: "columns",
+    options: all.map((c) => [c.key, c.label]),
+    def: all.map((c) => c.key),
+    ...(extra || {}),
+  };
+}
+
 REGISTRY.models = {
   title: "Models",
   size: { w: 12, h: 3 },
-  schema: [],
-  mount(body) {
+  describe: "one row per model: engines, throughput, slots, queue, context, cache hit",
+  columns: [
+    { key: "model", label: "model", render: (r) => `<b>${esc(r.label)}</b>` },
+    { key: "engines", label: "engines", cls: "muted", render: (r) => esc((r.engines || []).join(", ") || "—") },
+    { key: "tps", label: "tok/s", render: (r) => r.tps ? fmt(r.tps, 1) : "—" },
+    { key: "slots", label: "busy", render: (r) => `${r.busy ?? 0}/${r.capacity ?? 0} ${bar(r.busy ?? 0, r.capacity ?? 0)}` },
+    { key: "queue", label: "queue", render: (r) => r.waiting ?? 0 },
+    { key: "ctx", label: "ctx", cls: "muted", render: (r) => r.max_context ? Math.round(r.max_context / 1024) + "K" : "—" },
+    { key: "hit", label: "hit", render: (r) => (r.hit && r.hit.value != null ? `<span class="${r.hit.value > 0.6 ? "ok" : r.hit.value > 0.2 ? "warnc" : ""}">${pct(r.hit.value)}</span>` : "—") },
+  ],
+  schema() { return [columnsSchema(this.columns)]; },
+  mount(body, settings) {
+    const self = REGISTRY.models;
     return {
       update(d) {
-        const rows = (d.models || []).map((m) => `<tr>
-          <td>${esc(m.label)}</td>
-          <td class="muted">${esc((m.engines || []).join(", "))}</td>
-          <td>${m.tps ? fmt(m.tps, 1) : "—"}</td>
-          <td>${m.busy ?? 0}/${m.capacity ?? 0}</td>
-          <td>${m.waiting ?? 0}</td>
-          <td class="muted">${m.max_context ? Math.round(m.max_context / 1024) + "K" : "—"}</td>
-          <td class="muted">${m.hit ? pct(m.hit.value) : "—"}</td>
-        </tr>`).join("");
-        body.innerHTML = `<table><thead><tr><th>model</th><th>engines</th><th>tok/s</th>
-          <th>busy</th><th>queue</th><th>ctx</th><th>hit</th></tr></thead>
-          <tbody>${rows || emptyRow(7, "нет моделей")}</tbody></table>`;
+        body.innerHTML = renderTable(self.columns, settings, d.models || [], "нет моделей");
       },
     };
   },
@@ -90,29 +158,58 @@ REGISTRY.models = {
 
 REGISTRY.engines = {
   title: "Engines",
-  size: { w: 6, h: 4 },
-  schema: [],
-  mount(body) {
+  size: { w: 6, h: 6 },
+  describe: "engine cards: slots and KV bars, live throughput, queue, hardware, cache hit",
+  schema() {
+    return [
+      { key: "history", label: "sparkline samples", type: "number", def: 40 },
+      { key: "compact", label: "compact cards", type: "select", options: ["no", "yes"], def: "no" },
+    ];
+  },
+  mount(body, settings) {
+    const history = new Map();   // engine -> tok/s samples
+    const capacity = Math.max(10, Math.min(200, Number(settings.history) || 40));
+    const compact = settings.compact === "yes";
     return {
       update(d) {
         const cards = Object.entries(d.engines || {}).map(([name, e]) => {
           const badge = !e.enabled ? "disabled" : e.draining ? "drain" : e.up ? "up" : "down";
           const liveInfo = (e.metrics && e.metrics.live) || {};
           const hw = (e.metrics && e.metrics.hardware) || {};
-          const gpu = typeof hw.gpu_util === "number" ? `${Math.round(hw.gpu_util)}%` : "—";
-          const temp = typeof hw.gpu_temp === "number" ? `${Math.round(hw.gpu_temp)}°` : "—";
+          const vllm = (e.metrics && e.metrics.vllm) || {};
+          const tokS = Number(liveInfo.tok_s) || 0;
+          const series = history.get(name) || [];
+          series.push(tokS);
+          while (series.length > capacity) series.shift();
+          history.set(name, series);
+          const peak = Math.max(1, ...series);
+          const spark = `<div class="spark">${series.map((v) => `<i style="height:${Math.max(1, Math.round((v / peak) * 16))}px"></i>`).join("")}</div>`;
+          const slots = e.gate_slots ?? 0;
+          const busy = e.busy ?? 0;
+          const kvNow = typeof vllm.kv_cache_usage === "number" ? vllm.kv_cache_usage : null;
+          const queries = vllm.prefix_cache_queries | 0;
+          const hits = vllm.prefix_cache_hits | 0;
+          const cachePct = queries > 0 ? hits / queries : null;
+          const gpu = typeof hw.gpu_util === "number" ? Math.round(hw.gpu_util) : null;
+          const temp = typeof hw.gpu_temp === "number" ? Math.round(hw.gpu_temp) : null;
+          const tempCls = temp == null ? "" : temp >= 80 ? "bad" : temp >= 65 ? "warnc" : "ok";
+          const live = (liveInfo.requests || []).length;
+          const stage = liveInfo.state === "reading" ? "prefill" : liveInfo.state === "generating" || live > 0 ? "generate" : "idle";
           return `<div class="card">
             <div class="row"><span class="name">${esc(name)}</span>
               <span class="pill ${badge}">${badge}</span>
               ${e.cloud ? '<span class="pill">cloud</span>' : ""}
               <span class="muted" style="margin-left:auto">${esc(e.model || "—")}</span></div>
-            <div class="kv">
-              <div><span class="k">slots</span> ${e.busy ?? 0}/${e.gate_slots ?? 0}</div>
-              <div><span class="k">live tok/s</span> ${fmt(liveInfo.tok_s, 1)}</div>
-              <div><span class="k">queue</span> ${e.queued ?? 0}</div>
-              <div><span class="k">engine</span> ${esc(e.engine || "—")}</div>
-              <div><span class="k">gpu</span> ${gpu}</div>
-              <div><span class="k">temp</span> ${temp}</div>
+            ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
+            <div class="kv" style="margin-top:2px">
+              <div><span class="k">slots</span> ${busy}/${slots}
+                ${bar(busy, slots || 1)}</div>
+              <div><span class="k">live tok/s</span> <b>${fmt(tokS, 1)}</b>${compact ? "" : spark}</div>
+              ${kvNow == null ? "" : `<div><span class="k">kv</span> ${pct(kvNow)}${bar(kvNow, 1, kvNow >= 0.9 ? "bad" : kvNow >= 0.7 ? "warn" : "")}</div>`}
+              <div><span class="k">queue</span> ${e.queued ?? 0}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
+              ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${live})</div>`}
+              ${compact ? "" : `<div><span class="k">gpu</span> ${gpu == null ? "—" : gpu + "%"} <span class="${tempCls}">${temp == null ? "" : temp + "°"}</span></div>`}
+              ${cachePct == null ? "" : `<div><span class="k">cache</span> <span class="${cachePct > 0.6 ? "ok" : cachePct > 0.2 ? "warnc" : ""}">${pct(cachePct)}</span></div>`}
             </div>
             ${e.error ? `<div class="bad" style="margin-top:4px">${esc(String(e.error).slice(0, 90))}</div>` : ""}
           </div>`;
@@ -126,16 +223,25 @@ REGISTRY.engines = {
 REGISTRY.chart = {
   title: "Chart",
   size: { w: 6, h: 4 },
-  schema: [
-    { key: "metric", label: "metric", type: "select", options: ["tps", "queue", "busy", "temp", "cpu", "mem"], def: "tps" },
-    { key: "limit", label: "samples", type: "number", def: 120 },
-  ],
+  describe: "a time series per engine: metric, palette, fixed or automatic scale, area fill",
+  schema() {
+    return [
+      { key: "metric", label: "metric", type: "select", options: ["tps", "queue", "busy", "temp", "cpu", "mem"], def: "tps" },
+      { key: "limit", label: "samples", type: "number", def: 120 },
+      { key: "palette", label: "palette", type: "select", options: ["auto", "vivid", "cool", "warm", "mono"], def: "auto" },
+      { key: "scale", label: "scale", type: "select", options: ["auto", "fixed"], def: "auto" },
+      { key: "max", label: "scale max (fixed)", type: "number", def: 0 },
+      { key: "fill", label: "area fill", type: "select", options: ["on", "off"], def: "on" },
+      { key: "legend", label: "legend", type: "select", options: ["on", "off"], def: "on" },
+    ];
+  },
   mount(body, settings) {
     const metric = settings.metric || "tps";
     const capacity = Math.max(20, Math.min(600, Number(settings.limit) || 120));
     const history = new Map();
-    body.innerHTML = `<canvas height="120"></canvas>`;
+    body.innerHTML = `<canvas height="120"></canvas><div class="legend" style="margin-top:4px"></div>`;
     const canvas = body.querySelector("canvas");
+    const legend = body.querySelector(".legend");
 
     const sample = (d) => {
       const points = new Map();
@@ -162,7 +268,7 @@ REGISTRY.chart = {
       const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
       const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
       const width = Math.max(80, Math.floor(body.clientWidth - padX));
-      const height = Math.max(60, Math.floor(body.clientHeight - padY));
+      const height = Math.max(60, Math.floor(body.clientHeight - padY - 22));
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       canvas.style.width = `${width}px`;
@@ -170,8 +276,11 @@ REGISTRY.chart = {
       const ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
-      let max = 1;
-      for (const series of history.values()) for (const value of series) max = Math.max(max, value);
+      let peak = 1;
+      for (const series of history.values()) for (const value of series) peak = Math.max(peak, value);
+      const fixed = settings.scale === "fixed" ? Number(settings.max) || 0 : 0;
+      const max = fixed > 0 ? fixed : peak;
+      // grid
       ctx.strokeStyle = "rgba(29,42,61,.8)";
       ctx.beginPath();
       for (let i = 0; i <= 3; i++) {
@@ -181,19 +290,51 @@ REGISTRY.chart = {
       }
       ctx.stroke();
       for (const [name, series] of history) {
-        ctx.strokeStyle = colorFor(name);
-        ctx.lineWidth = 1.5;
+        const color = colorFor(name, settings.palette || "auto");
+        // Right-aligned: a fresh board would otherwise draw a short line in
+        // the left corner, and the newest sample must always touch the edge.
+        const step = width / Math.max(1, capacity - 1);
+        const offset = width - (series.length - 1) * step;
+        const point = (value, index) => {
+          const x = offset + index * step;
+          const y = height - (Math.min(value, max) / max) * (height - 6) - 3;
+          return [x, y];
+        };
+        if (settings.fill !== "off") {
+          const gradient = ctx.createLinearGradient(0, 0, 0, height);
+          gradient.addColorStop(0, color + "55");
+          gradient.addColorStop(1, color + "00");
+          ctx.fillStyle = gradient;
+          ctx.beginPath();
+          series.forEach((value, index) => {
+            const [x, y] = point(value, index);
+            if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          const [lastX] = point(series[series.length - 1] || 0, series.length - 1);
+          ctx.lineTo(lastX, height);
+          ctx.lineTo(offset, height);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
         series.forEach((value, index) => {
-          const x = (index / Math.max(1, capacity - 1)) * width;
-          const y = height - (value / max) * (height - 6) - 3;
+          const [x, y] = point(value, index);
           if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
         });
         ctx.stroke();
       }
       ctx.fillStyle = "rgba(127,147,172,.9)";
       ctx.font = "10px ui-sans-serif, system-ui";
-      ctx.fillText(`${metric} · max ${max.toFixed(max >= 10 ? 0 : 1)}`, 4, 11);
+      ctx.fillText(`${metric} · max ${max.toFixed(max >= 10 ? 0 : 1)}${fixed ? " (fixed)" : ""}`, 4, 11);
+      if (settings.legend !== "off") {
+        legend.innerHTML = Array.from(history.keys())
+          .map((name) => `<span><i style="background:${colorFor(name, settings.palette || "auto")}"></i>${esc(name)}</span>`)
+          .join("");
+      } else {
+        legend.innerHTML = "";
+      }
     };
 
     return {
@@ -214,55 +355,52 @@ REGISTRY.chart = {
 REGISTRY.queue = {
   title: "Queue",
   size: { w: 6, h: 4 },
-  schema: [
-    { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
-    { key: "limit", label: "rows", type: "number", def: 12 },
+  describe: "proxy queue per balancer (local or the whole fleet) with slot pressure",
+  columns: [
+    { key: "balancer", label: "balancer", render: (r) => `${esc(r.node)}${r.self ? ' <span class="pill up">this</span>' : ""}` },
+    { key: "queue", label: "queue", render: (r) => r.queue },
+    { key: "busy", label: "busy", render: (r) => `${r.busy}/${r.slots} ${bar(r.busy, r.slots || 1)}` },
+    { key: "nodes", label: "nodes", render: (r) => r.backends },
+    { key: "seen", label: "seen", cls: "muted", render: (r) => `${fmt(r.age, 0)}s` },
   ],
+  schema() {
+    return [
+      { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
+      { key: "limit", label: "rows", type: "number", def: 12 },
+      columnsSchema(this.columns),
+    ];
+  },
   mount(body, settings) {
     const source = settings.source || "local";
     const limit = Math.max(3, Math.min(50, Number(settings.limit) || 12));
+    const self = REGISTRY.queue;
     return {
       update(d) {
         if (source === "all" && fleetQueue) {
-          const self = fleetQueue.self || {};
+          const own = fleetQueue.self || {};
           const rows = [{
-            node: self.node || "—", self: true,
-            queue: self.queue_waiting ?? 0,
-            busy: (self.backends || []).reduce((n, b) => n + (b.busy || 0), 0),
-            slots: (self.backends || []).reduce((n, b) => n + (b.gate_slots || 0), 0),
-            backends: (self.backends || []).length,
+            node: own.node || "—", self: true,
+            queue: own.queue_waiting ?? 0,
+            busy: (own.backends || []).reduce((n, b) => n + (b.busy || 0), 0),
+            slots: (own.backends || []).reduce((n, b) => n + (b.gate_slots || 0), 0),
+            backends: (own.backends || []).length,
             age: 0,
           }];
-          for (const peer of fleetQueue.peers || []) {
-            rows.push({
-              node: peer.node || peer.url || "—", self: false,
-              queue: peer.queue_waiting ?? 0,
-              busy: peer.busy ?? 0, slots: peer.slots ?? 0,
-              backends: peer.up_backends ?? 0,
-              age: peer.seen_ago_s ?? 0,
-            });
-          }
-          body.innerHTML = `<table><thead><tr><th>balancer</th><th>queue</th>
-            <th>busy</th><th>nodes</th><th>seen</th></tr></thead><tbody>
-            ${rows.slice(0, limit).map((r) => `<tr style="${r.self ? "background:rgba(56,217,245,.06)" : ""}">
-              <td>${esc(r.node)}${r.self ? ' <span class="pill up">this</span>' : ""}</td>
-              <td>${r.queue}</td>
-              <td>${r.busy}/${r.slots}</td>
-              <td>${r.backends}</td>
-              <td class="muted">${fmt(r.age, 0)}s</td>
-            </tr>`).join("")}</tbody></table>`;
+          for (const peer of fleetQueue.peers || []) rows.push({
+            node: peer.node || peer.url || "—", self: false,
+            queue: peer.queue_waiting ?? 0,
+            busy: peer.busy ?? 0, slots: peer.slots ?? 0,
+            backends: peer.up_backends ?? 0, age: peer.seen_ago_s ?? 0,
+          });
+          body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет данных флота");
           return;
         }
-        const rows = Object.entries(d.engines || {}).map(([name, e]) => `<tr>
-          <td>${esc(name)}</td>
-          <td>${e.queued ?? 0}</td>
-          <td>${e.waiting ?? 0}</td>
-          <td>${e.outside_slots ?? 0}</td>
-          <td>${e.busy ?? 0}/${e.gate_slots ?? 0}</td>
-        </tr>`).slice(0, limit).join("");
-        body.innerHTML = `<table><thead><tr><th>engine</th><th>queued</th>
-          <th>waiting</th><th>over</th><th>busy</th></tr></thead>
-          <tbody>${rows || emptyRow(5)}</tbody></table>`;
+        const rows = Object.entries(d.engines || {}).map(([name, e]) => ({
+          node: name, self: false, queue: e.queued ?? 0,
+          busy: e.busy ?? 0, slots: e.gate_slots ?? 0,
+          backends: e.waiting ?? 0, age: 0,
+        }));
+        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "пусто");
       },
     };
   },
@@ -271,27 +409,43 @@ REGISTRY.queue = {
 REGISTRY.live = {
   title: "Live requests",
   size: { w: 6, h: 4 },
-  schema: [{ key: "limit", label: "rows", type: "number", def: 12 }],
+  describe: "requests in flight right now, with the client behind each one",
+  columns: [
+    { key: "engine", label: "engine", render: (r) => `<b>${esc(r.engine)}</b>` },
+    { key: "client", label: "client", cls: "muted", render: (r) => esc(r.client) },
+    { key: "model", label: "model", cls: "muted", render: (r) => esc(r.model) },
+    { key: "stage", label: "stage", render: (r) => `<span class="${r.stage === "reading" ? "warnc" : "ok"}">${r.stage === "reading" ? "prefill" : "decode"}</span>` },
+    { key: "prompt", label: "prompt", render: (r) => r.prompt ?? "—" },
+    { key: "gen", label: "gen", render: (r) => r.generated ?? "—" },
+    { key: "tps", label: "tok/s", render: (r) => fmt(r.tok_s, 1) },
+    { key: "s", label: "s", cls: "muted", render: (r) => fmt(r.elapsed_s, 0) },
+  ],
+  schema() {
+    return [
+      { key: "limit", label: "rows", type: "number", def: 12 },
+      columnsSchema(this.columns),
+    ];
+  },
   mount(body, settings) {
     const limit = Math.max(3, Math.min(50, Number(settings.limit) || 12));
+    const self = REGISTRY.live;
     return {
       update(d) {
         const rows = [];
         for (const [name, e] of Object.entries(d.engines || {})) {
           const liveInfo = (e.metrics && e.metrics.live) || {};
-          for (const request of (liveInfo.requests || [])) rows.push({ name, request });
+          for (const request of (liveInfo.requests || [])) {
+            rows.push({
+              engine: name, model: request.model || "—",
+              client: request.user || request.ip || "—",
+              stage: request.state || "reading",
+              prompt: request.prompt_tokens, generated: request.generated,
+              tok_s: request.tok_s, elapsed_s: request.elapsed_s,
+            });
+          }
         }
-        body.innerHTML = `<table><thead><tr><th>engine</th><th>model</th><th>state</th>
-          <th>prompt</th><th>gen</th><th>tok/s</th><th>s</th></tr></thead><tbody>
-          ${rows.slice(0, limit).map(({ name, request }) => `<tr>
-            <td>${esc(name)}</td>
-            <td class="muted">${esc(request.model || "—")}</td>
-            <td class="warnc">${esc(request.state || "—")}</td>
-            <td>${request.prompt_tokens ?? "—"}</td>
-            <td>${request.generated ?? "—"}</td>
-            <td>${fmt(request.tok_s, 1)}</td>
-            <td class="muted">${fmt(request.elapsed_s, 0)}</td>
-          </tr>`).join("") || emptyRow(7, "нет активных запросов")}</tbody></table>`;
+        rows.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
+        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет активных запросов");
       },
     };
   },
@@ -300,13 +454,29 @@ REGISTRY.live = {
 REGISTRY.requests = {
   title: "Request history",
   size: { w: 8, h: 5 },
-  schema: [
-    { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
-    { key: "limit", label: "rows", type: "number", def: 20 },
+  describe: "finished requests with identity, tokens and speed (local or the whole fleet)",
+  columns: [
+    { key: "time", label: "time", render: (r) => clock(r.at) },
+    { key: "node", label: "node", cls: "muted", render: (r) => esc(r.node || "—") },
+    { key: "engine", label: "engine", render: (r) => esc(r.engine) },
+    { key: "ip", label: "ip", cls: "muted", render: (r) => esc(r.ip || "—") },
+    { key: "user", label: "user", cls: "muted", render: (r) => `<span title="${esc(r.hint || "")}">${esc(r.user || r.hint || "—")}</span>` },
+    { key: "prompt", label: "prompt", render: (r) => r.prompt ?? "—" },
+    { key: "out", label: "out", render: (r) => r.out ?? "—" },
+    { key: "tps", label: "tok/s", render: (r) => fmt(r.tps, 1) },
+    { key: "finish", label: "finish", render: (r) => `<span class="${String(r.finish || "").startsWith("HTTP 5") ? "bad" : String(r.finish || "").startsWith("HTTP 4") ? "warnc" : "muted"}">${esc(r.finish || "—")}</span>` },
   ],
+  schema() {
+    return [
+      { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
+      { key: "limit", label: "rows", type: "number", def: 20 },
+      columnsSchema(this.columns),
+    ];
+  },
   mount(body, settings) {
     const source = settings.source || "local";
     const limit = Math.max(5, Math.min(100, Number(settings.limit) || 20));
+    const self = REGISTRY.requests;
 
     const identityFor = (recent, backend, at) => {
       let best = null;
@@ -319,12 +489,17 @@ REGISTRY.requests = {
       return best;
     };
 
+    // Engine-side request history and the balancer's own log describe the same
+    // request twice: merge them by backend+time so the table shows one row
+    // (identity from the log, engine numbers and finish reason from telemetry).
     const localRows = (d) => {
       const rows = [];
       const recent = d.recent || [];
+      const consumed = new Set();
       for (const [name, e] of Object.entries(d.engines || {})) {
         for (const r of ((e.metrics && e.metrics.requests) || [])) {
           const ident = identityFor(recent, name, r.time);
+          if (ident) consumed.add(ident);
           rows.push({
             at: r.time, node: null, engine: name, model: e.label || e.model || "—",
             ip: ident && ident.client_ip, user: ident && ident.user, hint: ident && ident.token_hint,
@@ -333,6 +508,7 @@ REGISTRY.requests = {
         }
       }
       for (const r of recent) {
+        if (consumed.has(r)) continue;
         const path = (r.path || "").split("?")[0];
         if (path !== "/v1/chat/completions" && path !== "/v1/messages") continue;
         rows.push({
@@ -361,26 +537,14 @@ REGISTRY.requests = {
               });
             }
           };
-          const self = fleetRequests.self || {};
-          collect(self, `${self.node || "—"} · this`);
+          const own = fleetRequests.self || {};
+          collect(own, `${own.node || "—"} · this`);
           for (const peer of fleetRequests.peers || []) collect(peer, peer.node || peer.url || "—");
         } else {
           rows = localRows(d);
         }
         rows.sort((a, b) => (b.at || 0) - (a.at || 0));
-        body.innerHTML = `<table><thead><tr><th>time</th><th>node</th><th>engine</th><th>ip</th>
-          <th>user</th><th>prompt</th><th>out</th><th>tok/s</th><th>finish</th></tr></thead><tbody>
-          ${rows.slice(0, limit).map((r) => `<tr>
-            <td>${clock(r.at)}</td>
-            <td class="muted">${esc(r.node || "—")}</td>
-            <td>${esc(r.engine)}</td>
-            <td class="muted">${esc(r.ip || "—")}</td>
-            <td class="muted" title="${esc(r.hint || "")}">${esc(r.user || r.hint || "—")}</td>
-            <td>${r.prompt ?? "—"}</td>
-            <td>${r.out ?? "—"}</td>
-            <td>${fmt(r.tps, 1)}</td>
-            <td>${esc(r.finish || "—")}</td>
-          </tr>`).join("") || emptyRow(9, "нет запросов")}</tbody></table>`;
+        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет запросов");
       },
     };
   },
@@ -388,21 +552,31 @@ REGISTRY.requests = {
 
 REGISTRY.log = {
   title: "Balancer log",
-  size: { w: 4, h: 5 },
-  schema: [{ key: "limit", label: "rows", type: "number", def: 20 }],
+  size: { w: 5, h: 5 },
+  describe: "every request the proxy handled, with status colouring",
+  columns: [
+    { key: "time", label: "time", render: (r) => clock(r.at) },
+    { key: "engine", label: "engine", render: (r) => esc(r.backend || "—") },
+    { key: "path", label: "path", cls: "muted", render: (r) => esc(r.path || "—") },
+    { key: "status", label: "status", render: (r) => {
+      const status = r.status || 0;
+      const cls = status >= 500 ? "bad" : status >= 400 ? "warnc" : status >= 200 ? "ok" : "muted";
+      return `<span class="${cls}">${r.status ?? "—"}</span>`;
+    } },
+    { key: "ms", label: "ms", cls: "muted", render: (r) => r.ms ?? "—" },
+  ],
+  schema() {
+    return [
+      { key: "limit", label: "rows", type: "number", def: 20 },
+      columnsSchema(this.columns),
+    ];
+  },
   mount(body, settings) {
     const limit = Math.max(5, Math.min(100, Number(settings.limit) || 20));
+    const self = REGISTRY.log;
     return {
       update(d) {
-        body.innerHTML = `<table><thead><tr><th>time</th><th>engine</th><th>path</th>
-          <th>status</th><th>ms</th></tr></thead><tbody>
-          ${(d.recent || []).slice(0, limit).map((r) => `<tr>
-            <td>${clock(r.at)}</td>
-            <td>${esc(r.backend || "—")}</td>
-            <td class="muted">${esc((r.path || "").replace("/v1/", ""))}</td>
-            <td class="${(r.status || 0) >= 500 ? "bad" : "ok"}">${r.status ?? "—"}</td>
-            <td class="muted">${r.ms ?? "—"}</td>
-          </tr>`).join("") || emptyRow(5, "пусто")}</tbody></table>`;
+        body.innerHTML = renderTable(self.columns, settings, (d.recent || []).slice(0, limit), "пусто");
       },
     };
   },
@@ -411,19 +585,196 @@ REGISTRY.log = {
 REGISTRY.cloud = {
   title: "Cloud endpoints",
   size: { w: 4, h: 3 },
-  schema: [],
-  mount(body) {
+  describe: "upstream providers outside this fleet: state, models, latency",
+  columns: [
+    { key: "node", label: "node", render: (r) => `<b>${esc(r.node)}</b>` },
+    { key: "state", label: "state", render: (r) => `<span class="${r.up ? "ok" : "bad"}">${r.up ? "up" : "down"}</span>` },
+    { key: "models", label: "models", cls: "muted", render: (r) => esc((r.models || []).slice(0, 3).join(", ") || "—") },
+    { key: "tps", label: "tok/s", render: (r) => fmt(r.tps, 1) },
+  ],
+  schema() {
+    return [columnsSchema(this.columns)];
+  },
+  mount(body, settings) {
+    const self = REGISTRY.cloud;
     return {
       update(d) {
         const rows = Object.entries(d.engines || {})
           .filter(([, e]) => e.cloud)
-          .map(([name, e]) => `<tr>
-            <td>${esc(name)}</td>
-            <td class="${e.up ? "ok" : "bad"}">${e.up ? "up" : "down"}</td>
-            <td class="muted">${esc((e.models || []).slice(0, 3).join(", ") || "—")}</td>
-          </tr>`).join("");
-        body.innerHTML = `<table><thead><tr><th>node</th><th>state</th><th>models</th></tr></thead>
-          <tbody>${rows || emptyRow(3, "облачных точек нет")}</tbody></table>`;
+          .map(([name, e]) => ({ node: name, up: e.up, models: e.models || [], tps: ((e.metrics || {}).live || {}).tok_s }));
+        body.innerHTML = renderTable(self.columns, settings, rows, "облачных точек нет");
+      },
+    };
+  },
+};
+
+REGISTRY.usage = {
+  title: "Token usage",
+  size: { w: 6, h: 5 },
+  describe: "spent tokens per user/key for a window (today or the month), with shares",
+  columns: [
+    { key: "user", label: "user", render: (r) => `<b>${esc(r.user || "— unassigned —")}</b>` },
+    { key: "hint", label: "token", cls: "muted", render: (r) => `<code>${esc(r.hint || r.token_id)}</code>` },
+    { key: "requests", label: "req", render: (r) => r.requests ?? 0 },
+    { key: "prompt", label: "prompt", render: (r) => fmtNumber(r.prompt) },
+    { key: "completion", label: "out", render: (r) => fmtNumber(r.completion) },
+    { key: "tokens", label: "tokens", render: (r) => `<b>${fmtNumber(r.tokens)}</b> ${bar(r.tokens, usagePeak(r))}` },
+    { key: "share", label: "share", cls: "muted", render: (r) => (r.share == null ? "—" : pct(r.share)) },
+  ],
+  schema() {
+    return [
+      { key: "window", label: "window", type: "select", options: ["today", "month"], def: "today" },
+      { key: "limit", label: "rows", type: "number", def: 12 },
+      columnsSchema(this.columns),
+    ];
+  },
+  mount(body, settings) {
+    const window = settings.window || "today";
+    const limit = Math.max(3, Math.min(50, Number(settings.limit) || 12));
+    const self = REGISTRY.usage;
+    return {
+      update(d) {
+        // The usage snapshot is polled separately (see pollUsage) and kept in
+        // `usageData`; the widget only renders what is already there.
+        const payload = usageData && usageData.window === window ? usageData : null;
+        if (!payload) {
+          body.innerHTML = `<div class="muted">нет данных о расходе токенов</div>`;
+          return;
+        }
+        if (payload.store === false) {
+          body.innerHTML = `<div class="muted">${esc(payload.message || "нет общего стора")}</div>`;
+          return;
+        }
+        const all = payload.rows || [];
+        const total = payload.total || {};
+        const rows = all.slice(0, limit).map((row) => ({
+          ...row,
+          share: total.tokens > 0 ? (row.tokens || 0) / total.tokens : null,
+        }));
+        body.innerHTML = `<div class="row" style="margin-bottom:4px">
+            <span class="muted">${esc(window === "month" ? "this month" : "today")}</span>
+            <span class="muted">·</span><span>${fmtNumber(total.tokens)} tok</span>
+            <span class="muted">·</span><span class="muted">${fmtNumber(total.completion)} out / ${fmtNumber(total.prompt)} in</span>
+            <span class="muted">·</span><span class="muted">${total.requests ?? 0} req</span>
+          </div>` + renderTable(self.columns, settings, rows, "за период расхода нет");
+      },
+    };
+  },
+};
+
+REGISTRY.routing = {
+  title: "Routing",
+  size: { w: 8, h: 6 },
+  describe: "client → engine lanes with the live stage (prefill / decode) and cache share",
+  schema() {
+    return [
+      { key: "clients", label: "max clients", type: "number", def: 6 },
+      { key: "animate", label: "flow animation", type: "select", options: ["on", "off"], def: "on" },
+    ];
+  },
+  mount(body, settings) {
+    const maxClients = Math.max(2, Math.min(12, Number(settings.clients) || 6));
+    const animate = settings.animate !== "off";
+    let last = null;
+    return {
+      resize() { if (last) this.update(last); },
+      update(d) {
+        last = d;
+        // Too narrow means the grid has not sized us yet: drawing now would
+        // freeze a squeezed picture until the next tick.
+        if (body.clientWidth < 240) return;
+        const engines = Object.entries(d.engines || {});
+        // In-flight work per engine: the proxy knows the client, the engine
+        // telemetry knows the stage.
+        const lanes = [];
+        for (const [name, e] of engines) {
+          const liveInfo = (e.metrics && e.metrics.live) || {};
+          for (const request of (liveInfo.requests || [])) {
+            lanes.push({
+              engine: name,
+              client: request.user || request.ip || "anonymous",
+              stage: request.state === "decoding" ? "decode" : "prefill",
+              tok_s: request.tok_s, prompt: request.prompt_tokens, generated: request.generated,
+            });
+          }
+        }
+        const clients = [];
+        for (const lane of lanes) if (!clients.includes(lane.client)) clients.push(lane.client);
+        clients.sort((a, b) => lanes.filter((l) => l.client === b).length - lanes.filter((l) => l.client === a).length);
+
+        // Draw at the real pixel size: a fixed viewBox scaled into a wide or
+        // tall widget clipped the engine cards and produced scrollbars.
+        const style = getComputedStyle(body);
+        const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+        const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+        const width = Math.max(320, Math.floor(body.clientWidth - padX));
+        const height = Math.max(120, Math.floor(body.clientHeight - padY - 24));
+        const rows = Math.max(1, Math.max(engines.length, Math.min(clients.length, maxClients)));
+        const rowHeight = Math.max(28, Math.min(56, (height - 26) / rows));
+        const cardWidth = Math.min(220, Math.max(140, width * 0.34));
+        const engineY = new Map();
+        engines.forEach(([name], index) => engineY.set(name, 26 + index * rowHeight + rowHeight / 2));
+        const clientY = new Map();
+        clients.slice(0, maxClients).forEach((name, index) => clientY.set(name, 26 + index * rowHeight + rowHeight / 2));
+
+        const paths = lanes
+          .filter((lane) => clientY.has(lane.client))
+          .map((lane) => {
+            const y0 = clientY.get(lane.client);
+            const y1 = engineY.get(lane.engine);
+            if (y1 == null) return "";
+            const color = lane.stage === "prefill" ? "#ffc857" : "#38d9f5";
+            const cx = width * 0.45;
+            return `<path class="lane${animate ? "" : " static"}" d="M ${Math.round(width * 0.22)} ${y0} C ${cx} ${y0}, ${cx} ${y1}, ${width - cardWidth - 8} ${y1}"
+              stroke="${color}" stroke-width="${lane.tok_s > 40 ? 2.4 : 1.6}" fill="none" opacity=".9"/>`;
+          }).join("");
+
+        const clientLabels = clients.slice(0, maxClients).map((name) => {
+          const y = clientY.get(name);
+          const count = lanes.filter((l) => l.client === name).length;
+          return `<g><circle cx="${Math.round(width * 0.22)}" cy="${y}" r="5" fill="#38d9f5"/>
+            <text x="${Math.round(width * 0.22) - 10}" y="${y + 2}" text-anchor="end" fill="#d7e3f4" font-size="11">${esc(name)}</text>
+            <text x="${Math.round(width * 0.22) - 10}" y="${y + 13}" text-anchor="end" fill="#7f93ac" font-size="9">${count} lane(s)</text></g>`;
+        }).join("");
+
+        const engineCards = engines.map(([name, e]) => {
+          const y = engineY.get(name);
+          const mine = lanes.filter((l) => l.engine === name);
+          const prefill = mine.filter((l) => l.stage === "prefill").length;
+          const decode = mine.length - prefill;
+          const vllm = (e.metrics && e.metrics.vllm) || {};
+          const queries = vllm.prefix_cache_queries | 0;
+          const hits = vllm.prefix_cache_hits | 0;
+          const cache = queries > 0 ? hits / queries : null;
+          const tokS = ((e.metrics || {}).live || {}).tok_s || 0;
+          const slotRatio = (e.busy ?? 0) / Math.max(1, e.gate_slots ?? 1);
+          const x = width - cardWidth;
+          return `<g>
+            <rect x="${x}" y="${y - 17}" width="${cardWidth - 4}" height="34" rx="8"
+              fill="rgba(13,21,34,.95)" stroke="${e.up ? "#24374f" : "#4a2430"}"/>
+            <text x="${x + 8}" y="${y - 3}" fill="#d7e3f4" font-size="11">${esc(name)}${e.up ? "" : " · down"}</text>
+            <text x="${x + 8}" y="${y + 9}" fill="#7f93ac" font-size="9">${fmt(tokS, 1)} tok/s · ${prefill} prefill · ${decode} decode${cache == null ? "" : " · cache " + pct(cache)}</text>
+            <rect x="${x}" y="${y + 20}" width="${cardWidth - 4}" height="3" rx="1.5" fill="#0a1019"/>
+            <rect x="${x}" y="${y + 20}" width="${Math.round((cardWidth - 4) * Math.min(1, slotRatio))}" height="3" rx="1.5"
+              fill="${slotRatio >= 0.9 ? "#ff5b6e" : slotRatio >= 0.6 ? "#ffc857" : "#3ee08f"}"/>
+          </g>`;
+        }).join("");
+
+        const idle = lanes.length === 0;
+        body.innerHTML = `<div style="position:relative">
+            <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="display:block">
+              <text x="0" y="12" fill="#7f93ac" font-size="9">CLIENTS</text>
+              <text x="${width - cardWidth}" y="12" fill="#7f93ac" font-size="9">ENGINES</text>
+              ${clientLabels}
+              ${paths}
+              ${engineCards}
+            </svg>
+            <div class="legend" style="margin-top:6px">
+              <span><i style="background:#ffc857"></i>prefill</span>
+              <span><i style="background:#38d9f5"></i>decode</span>
+              ${idle ? '<span class="muted">нет активных запросов</span>' : ""}
+            </div>
+          </div>`;
       },
     };
   },
@@ -434,15 +785,19 @@ function defaultLayout() {
   return [
     { id: "models", type: "models", x: 0, y: 0, w: 12, h: 3, settings: {} },
     { id: "engines", type: "engines", x: 0, y: 3, w: 6, h: 5, settings: {} },
-    { id: "chart-tps", type: "chart", x: 6, y: 3, w: 6, h: 3, settings: { metric: "tps" } },
-    { id: "queue", type: "queue", x: 6, y: 6, w: 6, h: 3, settings: { source: "local" } },
-    { id: "requests", type: "requests", x: 0, y: 8, w: 8, h: 5, settings: { source: "local" } },
-    { id: "log", type: "log", x: 8, y: 8, w: 4, h: 5, settings: {} },
+    { id: "chart-tps", type: "chart", x: 6, y: 3, w: 6, h: 4, settings: { metric: "tps" } },
+    { id: "queue", type: "queue", x: 6, y: 7, w: 6, h: 3, settings: { source: "all" } },
+    { id: "routing", type: "routing", x: 0, y: 8, w: 7, h: 5, settings: {} },
+    { id: "usage", type: "usage", x: 7, y: 8, w: 5, h: 5, settings: { window: "today" } },
+    { id: "requests", type: "requests", x: 0, y: 13, w: 8, h: 5, settings: { source: "all" } },
+    { id: "log", type: "log", x: 8, y: 13, w: 4, h: 5, settings: {} },
   ];
 }
 
 function clearBoard() {
   if (grid) grid.removeAll(false);
+  for (const observer of observers.values()) observer.disconnect();
+  observers.clear();
   meta.clear();
   live.clear();
   $("#grid").innerHTML = "";
@@ -479,6 +834,13 @@ function addWidget(type, item) {
   wrapper.querySelector(".w-title").textContent = settings.title ? `${title} · ${settings.title}` : title;
   const body = wrapper.querySelector(".w-body");
   live.set(id, def.mount(body, settings));
+  // Keep the header buttons out of gridstack's drag entirely: it takes the
+  // mousedown on the handle (.w-head), calls preventDefault and the click on
+  // ⚙/✕ never happens. `draggable.cancel` alone was not enough.
+  const tools = wrapper.querySelector(".w-tools");
+  for (const type of ["mousedown", "touchstart", "pointerdown"]) {
+    tools.addEventListener(type, (event) => event.stopPropagation());
+  }
   wrapper.querySelector(".w-del").addEventListener("click", (event) => {
     event.stopPropagation();
     removeWidget(id);
@@ -488,12 +850,32 @@ function addWidget(type, item) {
     openSettings(id);
   });
   if (data) live.get(id).update(data);
+  // First paint happens before the grid has given the item its final width.
+  // A ResizeObserver fires exactly when the body gets its real size, which is
+  // more reliable than guessing a delay.
+  if (typeof ResizeObserver === "function") {
+    const bodyEl = wrapper.querySelector(".w-body");
+    const observer = new ResizeObserver(() => {
+      const widget = live.get(id);
+      if (!widget) return;
+      if (widget.resize) widget.resize();
+      else if (data) widget.update(data);
+    });
+    observer.observe(bodyEl);
+    observers.set(id, observer);
+  }
   return id;
 }
 
 function removeWidget(id) {
   const wrapper = document.querySelector(`.grid-stack-item[gs-id="${CSS.escape(id)}"]`);
-  if (wrapper && grid) grid.removeWidget(wrapper, false);
+  // The second argument of removeWidget() is `removeDOM`: passing false left
+  // the element on screen while the widget lost its metadata, so ✕ looked
+  // completely dead.
+  if (wrapper && grid) grid.removeWidget(wrapper, true);
+  else if (wrapper) wrapper.remove();
+  const observer = observers.get(id);
+  if (observer) { observer.disconnect(); observers.delete(id); }
   meta.delete(id);
   live.delete(id);
   schedulePersist();
@@ -518,7 +900,9 @@ function saveLayout() {
   const items = grid.save(false).map((node) => {
     const info = meta.get(node.id) || {};
     return {
-      id: node.id, x: node.x, y: node.y, w: node.w, h: node.h,
+      id: node.id, x: node.x, y: node.y,
+      w: Math.max(2, Math.min(12, node.w || 4)),
+      h: Math.max(2, Math.min(20, node.h || 3)),
       type: info.type || "models", settings: info.settings || {},
     };
   });
@@ -532,6 +916,9 @@ function schedulePersist() {
 
 async function persist() {
   if (!dashStore) return;
+  // A hidden tab lays out at ~0 width; whatever gridstack computes there is
+  // not a layout anyone wants saved.
+  if (loadingBoard || document.hidden) return;
   const layout = saveLayout();
   try {
     const response = await fetch(`/api/dashboards/${encodeURIComponent(dashName)}`, {
@@ -547,6 +934,7 @@ async function persist() {
 }
 
 async function loadBoard(name) {
+  loadingBoard = true;
   dashName = name;
   localStorage.setItem("ib-dash", name);
   history.replaceState(null, "", `#${name}`);
@@ -564,12 +952,24 @@ async function loadBoard(name) {
     : defaultLayout();
   for (const item of widgets) addWidget(item.type || "models", item);
   renderDashSelect();
+  loadingBoard = false;
+  // Widgets measure their own body (canvas, SVG lanes). Right after a load the
+  // grid is still animating into place, so draw once more when it settles.
+  requestAnimationFrame(() => setTimeout(redrawAll, 250));
+}
+
+/// Re-run every widget's update with the last payload (no network needed).
+function redrawAll() {
+  if (!data) return;
+  for (const widget of live.values()) if (widget && widget.update) widget.update(data);
 }
 
 function renderDashSelect() {
   const select = $("#dashSel");
   const options = dashNames.length ? dashNames : ["main"];
-  select.innerHTML = options.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+  select.innerHTML = options
+    .map((name) => `<option value="${esc(name)}">${esc(name)}${name === dashDefault ? " ★" : ""}</option>`)
+    .join("");
   select.value = options.includes(dashName) ? dashName : options[0];
 }
 
@@ -578,6 +978,13 @@ async function refreshDashboards() {
     const payload = await fetch("/api/dashboards", { cache: "no-store" }).then((r) => r.json());
     dashStore = payload.store === true;
     dashNames = payload.names || [];
+    dashDefault = payload.default || null;
+    const hint = $("#noStore");
+    if (hint) {
+      hint.style.display = dashStore ? "none" : "inline-block";
+      hint.title = "no shared store: this board lives in the browser tab only and is lost on reload";
+      hint.textContent = "layouts not saved";
+    }
     /* a fresh browser (no #board in the url, nothing remembered) opens the
        board the team marked as default */
     if (!boardPinned && payload.default) {
@@ -597,19 +1004,35 @@ async function refreshDashboards() {
 // ── settings modal ──────────────────────────────────────────────────────
 let settingsTarget = null;
 
+/// A widget describes its settings as a list or as a function of its columns.
+function schemaOf(def) {
+  if (typeof def.schema === "function") return def.schema();
+  return def.schema || [];
+}
+
 function openSettings(id) {
   const info = meta.get(id);
   if (!info) return;
   const def = REGISTRY[info.type] || REGISTRY.models;
-  const fields = [{ key: "title", label: "заголовок (необязательно)", type: "text" }, ...(def.schema || [])];
+  const fields = [{ key: "title", label: "заголовок (необязательно)", type: "text" }, ...schemaOf(def)];
   settingsTarget = id;
   $("#modalTitle").textContent = `${def.title || info.type} — настройки`;
-  $("#modalFields").innerHTML = fields.map((field) => {
+  const describe = def.describe ? `<div class="muted" style="margin-bottom:8px">${esc(def.describe)}</div>` : "";
+  $("#modalFields").innerHTML = describe + fields.map((field) => {
     const value = info.settings[field.key] ?? field.def ?? "";
     if (field.type === "select") {
       return `<label>${esc(field.label || field.key)}</label>
         <select data-key="${esc(field.key)}">${field.options.map((option) =>
           `<option value="${esc(option)}"${String(option) === String(value) ? " selected" : ""}>${esc(option)}</option>`).join("")}</select>`;
+    }
+    if (field.type === "columns") {
+      // Which columns a table shows. Everything checked (or nothing) = all.
+      const chosen = Array.isArray(info.settings.columns) && info.settings.columns.length
+        ? info.settings.columns
+        : (field.options || []).map(([key]) => key);
+      const boxes = (field.options || []).map(([key, label]) => `<label class="colbox">
+          <input type="checkbox" data-col="${esc(key)}"${chosen.includes(key) ? " checked" : ""}> ${esc(label)}</label>`).join("");
+      return `<label>${esc(field.label || "columns")}</label><div class="colgrid" data-key="columns">${boxes}</div>`;
     }
     const type = field.type === "number" ? "number" : "text";
     return `<label>${esc(field.label || field.key)}</label>
@@ -627,8 +1050,18 @@ function saveSettings() {
   if (!settingsTarget) return closeSettings();
   const info = meta.get(settingsTarget);
   const def = REGISTRY[info.type] || REGISTRY.models;
-  const fields = [{ key: "title", type: "text" }, ...(def.schema || [])];
+  const fields = [{ key: "title", type: "text" }, ...schemaOf(def)];
   for (const field of fields) {
+    if (field.type === "columns") {
+      const box = document.querySelector('#modalFields [data-key="columns"]');
+      if (!box) continue;
+      const all = Array.from(box.querySelectorAll("input[data-col]"));
+      const chosen = all.filter((el) => el.checked).map((el) => el.dataset.col);
+      // All selected is the default: store nothing so new columns appear later.
+      if (chosen.length === all.length) delete info.settings.columns;
+      else info.settings.columns = chosen;
+      continue;
+    }
     const input = document.querySelector(`#modalFields [data-key="${CSS.escape(field.key)}"]`);
     if (!input) continue;
     if (field.type === "number") {
@@ -645,6 +1078,7 @@ function saveSettings() {
   closeSettings();
   remount(id);
   schedulePersist();
+  pollFleet();
 }
 
 // ── polling ─────────────────────────────────────────────────────────────
@@ -653,7 +1087,12 @@ function updateChips(d) {
   const backends = health.backends || [];
   const busy = backends.reduce((n, b) => n + (b.busy || 0), 0);
   const slots = backends.reduce((n, b) => n + (b.gate_slots || 0), 0);
+  const engines = Object.values(data.engines || {});
+  const tps = engines.reduce((sum, e) => sum + (((e.metrics || {}).live || {}).tok_s || 0), 0);
+  const active = engines.reduce((sum, e) => sum + ((((e.metrics || {}).live || {}).requests || []).length), 0);
   const chips = [
+    ["tok/s", tps.toFixed(1)],
+    ["active", active],
     ["queue", health.queue_waiting ?? 0],
     ["slots", `${busy}/${slots}`],
     ["sticky", health.sticky_conversations ?? 0],
@@ -670,6 +1109,13 @@ async function pollDashboard() {
     data = await response.json();
     $("#conn").classList.add("ok");
     updateChips(data);
+    // The very first payload arrives while the grid is still animating into
+    // place: widgets that measure themselves would keep that cold frame until
+    // the next tick. Redraw once the layout has settled.
+    if (!firstPaint) {
+      firstPaint = true;
+      requestAnimationFrame(() => setTimeout(redrawAll, 400));
+    }
     for (const widget of live.values()) {
       if (widget && widget.update) widget.update(data);
     }
@@ -678,7 +1124,41 @@ async function pollDashboard() {
   }
 }
 
+/// Fleet queue/history endpoints fan out to every peer, so they are polled
+/// only while a widget actually shows fleet data.
+function needsFleet() {
+  for (const info of meta.values()) {
+    if ((info.type === "queue" || info.type === "requests")
+        && (info.settings.source || "local") === "all") return true;
+  }
+  return false;
+}
+
+function needsUsage() {
+  for (const info of meta.values()) if (info.type === "usage") return true;
+  return false;
+}
+
+/// Usage is a store aggregate, not a hot-path number: 5 s is plenty.
+async function pollUsage() {
+  if (!needsUsage()) return;
+  const windows = new Set();
+  for (const info of meta.values()) if (info.type === "usage") windows.add(info.settings.window || "today");
+  for (const window of windows) {
+    try {
+      const payload = await fetch(`/api/token-usage?window=${encodeURIComponent(window)}`, { cache: "no-store" }).then((r) => r.json());
+      if (payload && payload.ok !== false) {
+        payload.window = payload.window || window;
+        usageData = payload;
+        usagePeakValue = Math.max(1, ...(payload.rows || []).map((r) => r.tokens || 0));
+        if (data) for (const widget of live.values()) if (widget && widget.update) widget.update(data);
+      }
+    } catch (err) { /* keep the last snapshot */ }
+  }
+}
+
 async function pollFleet() {
+  if (!needsFleet()) return;
   try {
     const [queue, requests] = await Promise.all([
       fetch("/api/fleet/queue", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
@@ -706,11 +1186,21 @@ function boot() {
     cellHeight: 56,
     margin: 6,
     mode: "top",
-    handle: ".w-head",
+    // The whole header is the drag handle, so a mousedown on ⚙/✕ started a
+    // drag and the click never fired: widgets could not be configured or
+    // removed at all. `cancel` keeps the buttons out of the drag.
+    draggable: { handle: ".w-head", cancel: ".w-tools" },
     resizable: { handles: "e,se,s,sw,w" },
     alwaysShowResizeHandle: true,
   });
-  grid.on("change", () => schedulePersist());
+  grid.on("change", () => { schedulePersist(); requestAnimationFrame(redrawAll); });
+  // A widget that owns a canvas has to redraw when its box changes; the poll
+  // above would fix it a second later, which looks like a glitch.
+  grid.on("resizestop", (_event, element) => {
+    const id = element.getAttribute("gs-id");
+    const widget = live.get(id);
+    if (widget && widget.resize) widget.resize();
+  });
 
   $("#dashSel").addEventListener("change", (event) => {
     if (event.target.value) loadBoard(event.target.value);
@@ -732,9 +1222,21 @@ function boot() {
 
   $("#dashDel").addEventListener("click", async () => {
     if (!confirm(`Удалить дашборд «${dashName}»?`)) return;
-    await fetch(`/api/dashboards/${encodeURIComponent(dashName)}`, { method: "DELETE" });
-    dashNames = dashNames.filter((name) => name !== dashName);
-    await loadBoard(dashNames[0] || "main");
+    const removed = dashName;
+    await fetch(`/api/dashboards/${encodeURIComponent(removed)}`, { method: "DELETE" });
+    dashNames = dashNames.filter((name) => name !== removed);
+    const next = dashNames[0] || "main";
+    // A deleted board must not stay "the default" for everyone else.
+    if (dashDefault === removed) {
+      await fetch("/api/dashboards/default", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: next }),
+      });
+      dashDefault = next;
+    }
+    await refreshDashboards().catch(() => {});
+    await loadBoard(next);
+    flash(`«${removed}» удалён`);
   });
 
   $("#dashDefault").addEventListener("click", async () => {
@@ -760,9 +1262,14 @@ function boot() {
   refreshDashboards()
     .then(() => loadBoard(dashName))
     .then(() => pollDashboard());
+  // Another balancer may add, rename or delete a board while this tab is open.
+  setInterval(() => { if (!document.hidden) refreshDashboards().catch(() => {}); }, 30000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshDashboards().catch(() => {}); });
   setInterval(pollDashboard, 1000);
   pollFleet();
   setInterval(pollFleet, 2000);
+  pollUsage();
+  setInterval(pollUsage, 5000);
 }
 
 document.addEventListener("DOMContentLoaded", boot);

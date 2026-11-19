@@ -77,7 +77,9 @@
   details{background:#0a101a;border:1px solid var(--line);border-radius:8px;padding:6px 9px;margin:6px 0}
   summary{cursor:pointer;color:var(--text);font-size:11px}
   code{background:#0a101a;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:10px}
-  textarea{width:100%;min-height:180px;font-family:inherit;font-size:10px;line-height:1.4;white-space:pre}
+  textarea{width:100%;font-family:inherit;font-size:10px;line-height:1.4;white-space:pre}
+  #rawConfig{min-height:180px}
+  .field textarea{min-height:46px}
   .split{display:grid;grid-template-columns:1.25fr .75fr;gap:10px}
   @media (max-width:1200px){.split{grid-template-columns:1fr}.grid3{grid-template-columns:1fr 1fr}}
 </style>
@@ -112,9 +114,8 @@
         <button id="addNodeBtn" class="primary" title="Add a new engine to the routing pool">+ add node</button>
         <button id="applyBtn" class="warn" title="Save the edited config and restart the balancer (about 5 seconds of downtime)">apply &amp; restart</button>
       </div>
-      <div class="muted" style="margin:6px 0">
+      <div class="muted" style="margin:6px 0" id="nodesNote">
         Each row is one backend the balancer can route to. Tests: <b>check</b> probes the node live.
-        Edits are local until <b>apply &amp; restart</b>.
       </div>
       <table>
         <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots</th><th>prio</th><th>status</th><th>models</th><th>actions</th></tr></thead>
@@ -144,7 +145,14 @@
         <div class="field"><label>Model map <span class="hint" data-tip="Client model → upstream model, one per line (client: provider-id). Lets your token model ride on the provider's own id; the response keeps the provider's name.">?</span></label>
           <textarea id="fModelMap" rows="2" placeholder="qwen3.8-flash-next: qwen/qwen3.8-flash-next-2026-11-01"></textarea></div>
         <div class="field"><label>Cloud node <span class="hint" data-tip="Marks an upstream provider this fleet does not run: the dashboard groups it as a cloud point. Routing is the same as openai.">?</span></label>
-          <input type="checkbox" id="fCloud"></div>
+          <input type="checkbox" id="fCloud">
+        </div>
+        <div class="field"><label>Accepts media (vision) <span class="hint" data-tip="Requests carrying images or video are routed only to nodes with this flag; a text-only engine would burn a slot and answer 400. With no vision node enabled the balancer answers 400 no_vision_backend immediately.">?</span></label>
+          <input type="checkbox" id="fVision">
+        </div>
+        <div class="field"><label>Long-context slots <span class="hint" data-tip="Optional side pool for long prompts: 'min_tokens:slots' per line, e.g. 20000:2. A request whose prompt estimate reaches min_tokens may use only that many slots of this node, so one long prefill cannot stall every short request.">?</span></label>
+          <textarea id="fCtxSlots" rows="2" placeholder="20000: 2"></textarea>
+        </div>
         <div class="field"><label>Max context override <span class="hint" data-tip="Only for engines that do not report a context window (LM Studio, MLX-VLM, plain OpenAI). 0 = read from telemetry. Requests longer than this are never routed here.">?</span></label>
           <input id="fMaxCtx" type="number" min="0" value="0"></div>
         <div class="field"><label>Hardware telemetry URL <span class="hint" data-tip="Optional JSON endpoint returning cpu/ram/gpu/temp/power for the dashboard (see telemetry/hw.py). Leave empty if the engine reports its own.">?</span></label>
@@ -180,6 +188,7 @@
         <button id="stickyBtn" title="Forget conversation-to-node pins; clients get rebalanced on their next request">clear sticky</button>
         <span class="muted" id="runtimeNote"></span>
       </div>
+      <div class="muted" id="applyNote" style="margin-top:6px"></div>
     </div>
   </section>
 
@@ -199,11 +208,15 @@
         <div class="field"><label>Dashboard token <span class="hint" data-tip="Protects /dashboard and /api/dashboard with a token (URL ?token=..., cookie, or Authorization: Bearer). Empty = open. Changing it requires restart and ?token= on the new URL.">?</span></label><input id="sToken" type="password" placeholder="*** = keep current, empty = open"></div>
         <div class="field"><label>Admin password <span class="hint" data-tip="Password-only login for /admin (no username). Empty = admin open (dashboard token still applies). Changing it requires restart; sessions end on restart.">?</span></label><input id="sAdminPw" type="password" placeholder="*** = keep current, empty = no password"></div>
       </div>
+      <div class="field" style="margin-top:8px">
+        <label>Fleet peers <span class="hint" data-tip="Other balancers of this fleet, one URL per line (http://host:20129). The roster is shared: every node polls the others for queue, health and history, and skips its own entry. Empty = stand-alone balancer.">?</span></label>
+        <textarea id="sPeers" rows="3" placeholder="http://10.0.44.6:20129&#10;http://10.0.44.10:20129"></textarea>
+      </div>
       <div class="row" style="margin-top:8px">
         <button id="saveSettingsBtn" class="primary">save settings</button>
         <button id="applySettingsBtn" class="warn">apply &amp; restart</button>
       </div>
-      <div class="muted" style="margin-top:6px">Settings are saved into the same config file; structural changes (listen/port/token) only take effect after a restart.</div>
+      <div class="muted" id="settingsNote" style="margin-top:6px"></div>
     </div>
     <div class="panel">
       <h2>Raw config (advanced)</h2>
@@ -268,11 +281,38 @@
         <label><input type="checkbox" id="tokAdmin"> admin (may open this admin with the token)</label>
         <button class="primary" id="createTokenBtn">create token</button>
       </div>
-      <table style="margin-top:10px"><thead><tr>
+      <div class="row" style="margin-top:10px">
+        <input id="tokFilter" placeholder="filter: user, hint, note, model, node" size="34">
+        <span class="muted" id="tokSummary"></span>
+      </div>
+      <table style="margin-top:6px"><thead><tr>
         <th>hint</th><th>user</th><th>note</th><th>enabled</th><th>models</th><th>nodes</th>
         <th>rpm</th><th>conc</th><th>today</th><th>month</th><th>last used</th><th></th>
       </tr></thead><tbody id="tokenRows"></tbody></table>
       <div id="tokenSecret" class="okbox" style="display:none;margin-top:8px"></div>
+    </div>
+
+    <div class="panel" id="tokenEditPanel" style="display:none">
+      <div class="row"><h2 style="margin:0 auto 0 0" id="tokEditTitle">Edit token</h2>
+        <span class="muted" id="tokEditHint"></span></div>
+      <div class="grid3" style="margin-top:8px">
+        <div class="field"><label>user <span class="hint" data-tip="Tokens may be unassigned; a user only groups them and can be disabled fleet-wide.">?</span></label>
+          <select id="eTokUser"></select></div>
+        <div class="field"><label>note</label><input id="eTokNote" placeholder="who/what uses it"></div>
+        <div class="field"><label>models (glob, empty = all)</label><input id="eTokModels" placeholder="qwen3.8-*"></div>
+        <div class="field"><label>nodes (empty = all)</label><input id="eTokBackends" placeholder="atlant, zeus"></div>
+        <div class="field"><label>rpm (0 = no limit)</label><input id="eTokRpm" type="number" min="0"></div>
+        <div class="field"><label>concurrency (0 = no limit)</label><input id="eTokConc" type="number" min="0"></div>
+        <div class="field"><label>tokens/day (0 = no limit)</label><input id="eTokDay" type="number" min="0"></div>
+        <div class="field"><label>tokens/month (0 = no limit)</label><input id="eTokMonth" type="number" min="0"></div>
+        <div class="field"><label>admin access</label><input type="checkbox" id="eTokAdmin"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="saveTokenBtn" class="primary">save token</button>
+        <button id="cancelTokenBtn">cancel</button>
+        <span class="muted">the secret does not change; use rotate for that</span>
+      </div>
+      <div id="tokEditErr" class="errbox"></div>
     </div>
   </section>
 
@@ -281,6 +321,11 @@
     <div class="panel">
       <h2>Balancer</h2>
       <div class="kv" id="diagCards"></div>
+    </div>
+    <div class="panel">
+      <h2>Shared store</h2>
+      <div class="kv" id="storeCards"></div>
+      <div class="muted" id="storeNote" style="margin-top:6px"></div>
     </div>
     <div class="panel">
       <h2>Nodes</h2>
@@ -294,7 +339,7 @@
     </div>
     <div class="panel">
       <h2>Config backups</h2>
-      <div class="muted">A backup is written before every save/rollback. The last ten are kept.</div>
+      <div class="muted">A backup is written before every save or rollback. The balancer prunes its own files to the last ten; backups created by a deploy are left alone.</div>
       <table><thead><tr><th>file</th><th>size</th><th>time</th><th></th></tr></thead><tbody id="backupRows"></tbody></table>
     </div>
   </section>
@@ -382,9 +427,35 @@ function renderWarn() {
   $("#authPill").className = "pill " + (protectedAdmin || auth.token_required ? "up" : "warnc");
 }
 
+/// True when this balancer applies config through the shared store: saves go
+/// live fleet-wide, only listen/port still need a restart.
+function storeMode() { return Boolean(state && state.store && state.store.connected); }
+
 function renderStore() {
   const el = $("#storePill");
   const s = state && state.store;
+  // Wording follows the mode: "apply & restart" is a lie once the store is the
+  // source of truth, and so is "in-flight requests will be interrupted".
+  const live = storeMode();
+  if ($("#applyBtn")) $("#applyBtn").textContent = live ? "save & apply (fleet-wide)" : "apply & restart";
+  if ($("#applyBtn2")) $("#applyBtn2").textContent = live ? "save & apply (fleet-wide)" : "apply & restart";
+  if ($("#applySettingsBtn")) $("#applySettingsBtn").style.display = live ? "none" : "";
+  if ($("#saveSettingsBtn")) $("#saveSettingsBtn").textContent = live ? "save & apply (fleet-wide)" : "save settings";
+  if ($("#nodesNote")) {
+    $("#nodesNote").innerHTML = live
+      ? "Each row is one backend the balancer can route to. Tests: <b>check</b> probes the node live. Edits are local until <b>save &amp; apply</b>, which writes the shared store and reaches every balancer in about a second — no restart."
+      : "Each row is one backend the balancer can route to. Tests: <b>check</b> probes the node live. Edits are local until <b>apply &amp; restart</b>.";
+  }
+  if ($("#applyNote")) {
+    $("#applyNote").innerHTML = live
+      ? "Store mode: the config lives in the bucket as the fleet's source of truth. Saving applies it live on every balancer; only <b>listen/port</b> needs a restart."
+      : "File mode: no shared store configured, this balancer saves its own config.json and restarts to apply it.";
+  }
+  if ($("#settingsNote")) {
+    $("#settingsNote").innerHTML = live
+      ? "Saved into the shared store and applied on every balancer without a restart; only listen/port take effect after a restart."
+      : "Saved into the same config file; structural changes (listen/port/token) take effect after a restart.";
+  }
   if (!s || !s.bucket) {
     el.textContent = "store: file mode";
     el.className = "pill drain";
@@ -400,6 +471,13 @@ function renderStore() {
     el.className = "pill down";
     el.title = (s.error || "the store is unreachable") + " — running from the last snapshot";
   }
+}
+
+/// Write markup only when it differs: a blind innerHTML assignment on every
+/// poll replaces the buttons under the cursor and swallows clicks.
+function setHtml(selector, html) {
+  const el = $(selector);
+  if (el && el.innerHTML !== html) el.innerHTML = html;
 }
 
 function renderNodes() {
@@ -431,7 +509,7 @@ function renderNodes() {
         <button class="danger" data-act="remove" data-i="${i}">remove</button>
       </td></tr>`;
   });
-  $("#nodeRows").innerHTML = rows.join("") || `<tr><td colspan="9" class="muted">no nodes configured</td></tr>`;
+  setHtml("#nodeRows", rows.join("") || `<tr><td colspan="9" class="muted">no nodes configured</td></tr>`);
   $("#runtimeNote").textContent = `${(draft.backends || []).length} nodes · paused=${state.paused ? "yes" : "no"} · queue=${state.queue_waiting ?? 0}`;
   $("#pauseBtn").textContent = state.paused ? "resume admissions" : "pause admissions";
   $("#pauseBtn").className = state.paused ? "warn" : "";
@@ -462,6 +540,8 @@ function openEditor(index) {
   $("#fModels").value = (b.models || []).join(", ");
   $("#fModelMap").value = Object.entries(b.model_map || {}).map(([from, to]) => `${from}: ${to}`).join("\n");
   $("#fCloud").checked = b.cloud === true || b.kind === "cloud";
+  $("#fVision").checked = b.vision === true;
+  $("#fCtxSlots").value = (b.context_slots || []).map((r) => `${r.min_tokens}: ${r.slots}`).join("\n");
   $("#fMaxCtx").value = b.max_context || 0;
   $("#fHw").value = b.hw_url || "";
   $("#fRequests").value = b.requests_url || "";
@@ -503,6 +583,8 @@ function collectNode() {
     models: splitList($("#fModels").value),
     model_map: parseModelMap($("#fModelMap").value),
     cloud: $("#fCloud").checked || $("#fKind").value === "cloud" ? true : undefined,
+    vision: $("#fVision").checked || undefined,
+    context_slots: parseContextSlots($("#fCtxSlots").value),
   };
   Object.keys(node).forEach((k) => { if (node[k] === undefined) delete node[k]; });
   return node;
@@ -521,6 +603,17 @@ function parseModelMap(text) {
   return Object.keys(map).length ? map : undefined;
 }
 
+/// "min_tokens: slots" per line -> [{min_tokens, slots}]; blank lines ignored.
+function parseContextSlots(text) {
+  const rows = [];
+  for (const line of String(text || "").split("\n")) {
+    const m = line.trim().match(/^(\d+)\s*:\s*(\d+)$/);
+    if (m) rows.push({ min_tokens: Number(m[1]), slots: Number(m[2]) });
+  }
+  rows.sort((a, b) => a.min_tokens - b.min_tokens);
+  return rows.length ? rows : undefined;
+}
+
 function saveNode() {
   const node = collectNode();
   if (!node.name) { $("#editorErr").textContent = "Name is required"; $("#editorErr").style.display = "block"; return; }
@@ -534,7 +627,7 @@ function saveNode() {
   dirty = true;
   renderNodes();
   renderRaw();
-  toast("node saved locally — press apply & restart to activate");
+  toast(storeMode() ? "node saved locally — save & apply to roll it out" : "node saved locally — press apply & restart to activate");
 }
 
 async function saveConfig(apply) {
@@ -560,7 +653,6 @@ async function saveConfig(apply) {
 }
 
 async function waitForRestart() {
-  $("#liveMsg") && ($("#liveMsg").textContent = "restarting…");
   showOk("restarting the balancer…");
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -592,6 +684,7 @@ async function loadState() {
 
 function renderSettings() {
   const c = draft || {};
+  $("#sPeers").value = (c.peers || []).join("\n");
   $("#sListen").value = c.listen || "0.0.0.0";
   $("#sPort").value = c.port || 20129;
   $("#sPoll").value = c.poll_interval_s ?? 1;
@@ -605,6 +698,8 @@ function renderSettings() {
 }
 
 function saveSettings(apply) {
+  draft.peers = String($("#sPeers").value || "")
+    .split("\n").map((line) => line.trim()).filter(Boolean);
   draft.listen = $("#sListen").value.trim() || "0.0.0.0";
   draft.port = Number($("#sPort").value || 20129);
   draft.poll_interval_s = Number($("#sPoll").value || 1);
@@ -638,17 +733,40 @@ function renderDiagnostics() {
   ];
   $("#diagCards").innerHTML = cards.map(([k, v]) =>
     `<div class="cell"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
-  $("#diagRows").innerHTML = (state.backends || []).map((b) => `
+  const st = state.store || {};
+  const storeCards = st.bucket
+    ? [
+        ["bucket", st.bucket],
+        ["this node", st.node_id || "—"],
+        ["state", st.connected ? "connected" : "DISCONNECTED"],
+        ["revision", st.revision ?? 0],
+        ["nodes", st.backends ?? 0],
+        ["users / tokens", `${st.users ?? 0} / ${st.tokens ?? 0}`],
+        ["servers", (st.servers || []).length],
+        ["cache", st.cache_path ? "on disk" : "none"],
+      ]
+    : [
+        ["mode", "file"],
+        ["config", state.config_path || "—"],
+      ];
+  $("#storeCards").innerHTML = storeCards.map(([k, v]) =>
+    `<div class="cell"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  $("#storeNote").innerHTML = st.bucket
+    ? (st.connected
+        ? `Every balancer reads this bucket: a save here is live on the fleet in about a second. Servers: ${esc((st.servers || []).join(", "))}${st.error ? " · last error: " + esc(st.error) : ""}`
+        : `The store is unreachable (${esc(st.error || "no error reported")}); this balancer keeps serving from the last snapshot and changes cannot be saved until it returns.`)
+    : "No <code>store</code> section: this balancer saves its own config.json and needs a restart to apply it.";
+  setHtml("#diagRows", (state.backends || []).map((b) => `
     <tr><td><b>${esc(b.name)}</b> <span class="muted">${esc(b.kind)}</span></td>
       <td class="${b.up ? "ok" : "bad"}">${b.up ? "up" : "down"}</td>
       <td class="${b.draining ? "warnc" : "muted"}">${b.draining ? "yes" : "no"}</td>
       <td>${b.inflight ?? 0}</td><td>${b.serving ?? 0}</td><td>${b.max_context || "—"}</td>
       <td>${b.checked_ago_s != null ? b.checked_ago_s.toFixed(1) + "s" : "—"}</td>
       <td class="bad">${esc(b.error || "")}</td></tr>`).join("")
-    || `<tr><td colspan="8" class="muted">no nodes</td></tr>`;
+    || `<tr><td colspan="8" class="muted">no nodes</td></tr>`);
   $("#auditRows").innerHTML = (state.admin_log || []).map((e) => `
     <tr><td>${new Date((e.at || 0) * 1000).toLocaleString()}</td>
-      <td class="${e.action === "login_failed" ? "bad" : "muted"}">${esc(e.action)}</td>
+      <td class="${e.action === "login_failed" ? "bad" : e.action === "token_rejected" ? "warnc" : "muted"}">${esc(e.action)}</td>
       <td class="muted">${esc(JSON.stringify(e.details || {}))}</td></tr>`).join("")
     || `<tr><td colspan="3" class="muted">no admin actions yet</td></tr>`;
   $("#backupRows").innerHTML = (state.backups || []).map((b) => `
@@ -684,10 +802,12 @@ function numOrZero(text) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function tokenRow(t) {
+function tokenRow(t, groupName) {
+  // The API nests tokens under their user without repeating the name.
+  const user = t.user || groupName || "";
   return `<tr>
     <td><code>${esc(t.hint)}</code></td>
-    <td>${esc(t.user || "—")}</td>
+    <td>${esc(user || "—")}</td>
     <td class="muted">${esc(t.note || "")}</td>
     <td class="${t.enabled ? "ok" : "bad"}">${t.enabled ? "on" : "off"}</td>
     <td class="muted">${esc((t.models || []).join(", ") || "all")}</td>
@@ -698,20 +818,51 @@ function tokenRow(t) {
     <td>${(t.month && t.month.tokens) || 0}</td>
     <td class="muted">${esc(t.last_used || "—")}</td>
     <td class="row">
+      <button data-token-edit="${esc(t.id)}">edit</button>
       <button data-token-toggle="${esc(t.id)}" data-enabled="${t.enabled ? "0" : "1"}">${t.enabled ? "disable" : "enable"}</button>
       <button data-token-rotate="${esc(t.id)}">rotate</button>
       <button class="danger" data-token-delete="${esc(t.id)}">delete</button>
     </td></tr>`;
 }
 
-function showSecret(label, token) {
+/// Copy with a fallback: `navigator.clipboard` is only available in a secure
+/// context, and half of our admin pages are plain http:// on a LAN address.
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* fall through to execCommand */ }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "-1000px";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  area.remove();
+  return ok;
+}
+
+function showSecret(label, token, autoCopy) {
   const box = $("#tokenSecret");
   box.style.display = "block";
   box.innerHTML = `<b>${esc(label)}</b> <code>${esc(token)}</code> <button id="copySecretBtn">copy</button> <span class="muted">shown once — store it now</span>`;
-  $("#copySecretBtn").addEventListener("click", () => {
-    if (navigator.clipboard) navigator.clipboard.writeText(token);
-    toast("token copied");
+  $("#copySecretBtn").addEventListener("click", async () => {
+    const ok = await copyText(token);
+    toast(ok ? "token copied to the clipboard" : "copy failed — select the token and press Ctrl+C", !ok);
   });
+  // A freshly created/rotated token is useless if it is not saved, so put it
+  // on the clipboard right away (and say whether that worked).
+  if (autoCopy !== false) {
+    copyText(token).then((ok) => {
+      if (ok) toast("fresh token copied to the clipboard — paste it somewhere safe");
+    });
+  }
 }
 
 async function loadUsers() {
@@ -736,7 +887,7 @@ async function loadUsers() {
     users.map((u) => `<option value="${esc(u.name)}">${esc(u.display || u.name)}</option>`).join("");
   select.value = keep;
 
-  $("#userRows").innerHTML = users.map((u) => {
+  setHtml("#userRows", users.map((u) => {
     const used = (u.tokens || []).reduce((sum, t) => sum + ((t.day && t.day.tokens) || 0), 0);
     return `<tr>
       <td>${esc(u.name)}</td>
@@ -748,12 +899,101 @@ async function loadUsers() {
         <button data-user-toggle="${esc(u.name)}" data-enabled="${u.enabled ? "0" : "1"}">${u.enabled ? "disable" : "enable"}</button>
         <button class="danger" data-user-delete="${esc(u.name)}">delete</button>
       </td></tr>`;
-  }).join("") || '<tr><td colspan="6" class="muted">no users yet</td></tr>';
+  }).join("") || '<tr><td colspan="6" class="muted">no users yet</td></tr>');
 
-  const rows = [];
-  for (const u of users) for (const t of (u.tokens || [])) rows.push(tokenRow(t));
-  for (const t of (usersData.unassigned || [])) rows.push(tokenRow(t));
-  $("#tokenRows").innerHTML = rows.join("") || '<tr><td colspan="12" class="muted">no tokens yet</td></tr>';
+  renderTokenTable();
+}
+
+/// Tokens grouped by user, filtered by the box above the table. The user header
+/// row carries the group's token count and the tokens used today.
+function renderTokenTable() {
+  const data = usersData || {};
+  const filter = String(($("#tokFilter") || {}).value || "").trim().toLowerCase();
+  const groups = [];
+  for (const u of data.users || []) groups.push({ name: u.name, label: u.display || u.name, enabled: u.enabled !== false, tokens: u.tokens || [] });
+  if ((data.unassigned || []).length) groups.push({ name: "", label: "unassigned", enabled: true, tokens: data.unassigned });
+
+  const matches = (t, g) => {
+    if (!filter) return true;
+    const haystack = [g.label, g.name, t.hint, t.note, (t.models || []).join(" "), (t.backends || []).join(" ")]
+      .filter(Boolean).join(" ").toLowerCase();
+    return haystack.includes(filter);
+  };
+
+  let total = 0;
+  let shown = 0;
+  const html = [];
+  for (const group of groups) {
+    total += group.tokens.length;
+    const kept = group.tokens.filter((t) => matches(t, group));
+    shown += kept.length;
+    if (filter && !kept.length) continue;
+    const usedToday = group.tokens.reduce((sum, t) => sum + ((t.day && t.day.tokens) || 0), 0);
+    html.push(`<tr><td colspan="12" style="background:rgba(56,217,245,.05);color:var(--muted)">
+      <b style="color:var(--text)">${esc(group.label)}</b>
+      ${group.name && group.label !== group.name ? `<span class="muted">· ${esc(group.name)}</span>` : ""}
+      ${group.enabled ? "" : '<span class="pill down">disabled</span>'}
+      <span class="muted">· ${group.tokens.length} token(s) · ${usedToday} tokens today</span></td></tr>`);
+    for (const t of kept) html.push(tokenRow(t, group.name));
+  }
+  setHtml("#tokenRows", html.join("") || `<tr><td colspan="12" class="muted">${total ? "nothing matches the filter" : "no tokens yet"}</td></tr>`);
+  if ($("#tokSummary")) $("#tokSummary").textContent = filter ? `${shown} of ${total} token(s)` : `${total} token(s) in ${groups.length} group(s)`;
+}
+
+// ── token editor ────────────────────────────────────────────────────────
+let editingToken = null;
+
+function openTokenEditor(id) {
+  const all = [];
+  for (const u of (usersData && usersData.users) || []) for (const t of (u.tokens || [])) all.push(t);
+  for (const t of (usersData && usersData.unassigned) || []) all.push(t);
+  const token = all.find((t) => t.id === id);
+  if (!token) return;
+  editingToken = token;
+  const select = $("#eTokUser");
+  select.innerHTML = '<option value="">— unassigned —</option>' +
+    ((usersData.users || []).map((u) => `<option value="${esc(u.name)}">${esc(u.display || u.name)}</option>`).join(""));
+  select.value = token.user || "";
+  $("#tokEditTitle").textContent = "Edit token " + token.hint;
+  $("#tokEditHint").textContent = token.last_used ? "last used " + token.last_used : "never used";
+  $("#eTokNote").value = token.note || "";
+  $("#eTokModels").value = (token.models || []).join(", ");
+  $("#eTokBackends").value = (token.backends || []).join(", ");
+  $("#eTokRpm").value = token.rpm || 0;
+  $("#eTokConc").value = token.concurrency || 0;
+  $("#eTokDay").value = token.daily_tokens || 0;
+  $("#eTokMonth").value = token.monthly_tokens || 0;
+  $("#eTokAdmin").checked = token.admin === true;
+  $("#tokEditErr").style.display = "none";
+  $("#tokenEditPanel").style.display = "block";
+  $("#tokenEditPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveToken() {
+  if (!editingToken) return;
+  const body = {
+    user: $("#eTokUser").value || "",
+    note: $("#eTokNote").value.trim(),
+    models: splitList($("#eTokModels").value),
+    backends: splitList($("#eTokBackends").value),
+    rpm: numOrZero($("#eTokRpm").value),
+    concurrency: numOrZero($("#eTokConc").value),
+    daily_tokens: numOrZero($("#eTokDay").value),
+    monthly_tokens: numOrZero($("#eTokMonth").value),
+    admin: $("#eTokAdmin").checked,
+  };
+  try {
+    await api("/api/admin/tokens/" + encodeURIComponent(editingToken.id), {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    $("#tokenEditPanel").style.display = "none";
+    editingToken = null;
+    showOk("token updated fleet-wide");
+    loadUsers();
+  } catch (e) {
+    $("#tokEditErr").textContent = String(e.message || e);
+    $("#tokEditErr").style.display = "block";
+  }
 }
 
 $("#saveAuthModeBtn").addEventListener("click", async () => {
@@ -806,7 +1046,9 @@ document.addEventListener("click", async (event) => {
   const el = event.target.closest("button");
   if (!el) return;
   try {
-    if (el.dataset.tokenToggle) {
+    if (el.dataset.tokenEdit) {
+      openTokenEditor(el.dataset.tokenEdit);
+    } else if (el.dataset.tokenToggle) {
       await api("/api/admin/tokens/" + encodeURIComponent(el.dataset.tokenToggle), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: el.dataset.enabled === "1" }) });
       loadUsers();
     } else if (el.dataset.tokenRotate) {
@@ -830,6 +1072,10 @@ document.addEventListener("click", async (event) => {
     showErr(e.message || String(e));
   }
 });
+
+$("#saveTokenBtn").addEventListener("click", saveToken);
+$("#cancelTokenBtn").addEventListener("click", () => { $("#tokenEditPanel").style.display = "none"; editingToken = null; });
+$("#tokFilter").addEventListener("input", renderTokenTable);
 
 $("#addNodeBtn").addEventListener("click", () => openEditor(null));
 $("#saveNodeBtn").addEventListener("click", saveNode);
@@ -857,10 +1103,13 @@ $("#testNodeBtn").addEventListener("click", async () => {
   }
 });
 
-$("#applyBtn").addEventListener("click", () => { if (confirm("Save the config and restart the balancer? In-flight requests will be interrupted.")) saveConfig(true); });
-$("#applyBtn2").addEventListener("click", () => { if (confirm("Save the config and restart the balancer? In-flight requests will be interrupted.")) saveConfig(true); });
+const applyConfirm = () => storeMode()
+  ? "Save the config into the shared store? Every balancer applies it in about a second; nothing restarts."
+  : "Save the config and restart the balancer? In-flight requests will be interrupted.";
+$("#applyBtn").addEventListener("click", () => { if (confirm(applyConfirm())) saveConfig(true); });
+$("#applyBtn2").addEventListener("click", () => { if (confirm(applyConfirm())) saveConfig(true); });
 $("#saveSettingsBtn").addEventListener("click", () => saveSettings(false));
-$("#applySettingsBtn").addEventListener("click", () => { if (confirm("Save settings and restart?")) saveSettings(true); });
+$("#applySettingsBtn").addEventListener("click", () => { if (confirm(applyConfirm())) saveSettings(true); });
 
 $("#nodeRows").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("button[data-act]");
@@ -869,7 +1118,7 @@ $("#nodeRows").addEventListener("click", async (ev) => {
   const act = btn.dataset.act;
   if (act === "edit") return openEditor(i);
   if (act === "remove") {
-    if (!confirm("Remove node '" + (draft.backends[i] || {}).name + "' from the config? Apply & restart to activate.")) return;
+    if (!confirm("Remove node '" + (draft.backends[i] || {}).name + "' from the config?" + (storeMode() ? " Save & apply to roll it out." : " Apply & restart to activate."))) return;
     draft.backends.splice(i, 1); dirty = true; renderNodes(); renderRaw(); return;
   }
   if (act === "drain") {

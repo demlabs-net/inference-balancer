@@ -835,6 +835,30 @@ impl Drop for LogGuard {
             self.name, self.path, self.status, ms
         );
         let mut telemetry = self.telemetry.summary(self.started, self.prompt_est);
+        // Engines that stream without a final `usage` chunk leave the output
+        // count at zero: fall back to what the proxy actually saw, otherwise
+        // the request log shows nothing and the token quota undercounts.
+        let missing_output = telemetry
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0;
+        if missing_output {
+            if let Some(handle) = self._live.as_ref() {
+                let observed = handle
+                    .request
+                    .snapshot()
+                    .get("generated")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if observed > 0 {
+                    if let Some(object) = telemetry.as_object_mut() {
+                        object.insert("output_tokens".to_string(), json!(observed));
+                        object.insert("tokens_approx".to_string(), json!(true));
+                    }
+                }
+            }
+        }
         if let Some(object) = telemetry.as_object_mut() {
             if let Some(identity) = self.identity.to_json().as_object() {
                 for (key, value) in identity {
@@ -882,6 +906,10 @@ struct LiveRequest {
     id: u64,
     model: Option<String>,
     prompt_tokens: Option<u32>,
+    /// Who is asking: the routing widget draws client → engine lanes, and a
+    /// lane without an identity is just a number.
+    user: Option<String>,
+    ip: Option<String>,
     started: Instant,
     first_token: Mutex<Option<Instant>>,
     chunks: AtomicU64,
@@ -922,6 +950,8 @@ impl LiveRequest {
             "request_id": format!("proxy-{}", self.id),
             "state": if first.is_some() { "decoding" } else { "reading" },
             "model": self.model,
+            "user": self.user,
+            "ip": self.ip,
             "prompt_tokens": self.prompt_tokens,
             "generated": generated,
             "tok_s": tok_s,
@@ -943,6 +973,8 @@ impl LiveStore {
         backend: String,
         model: Option<String>,
         prompt_tokens: Option<u32>,
+        user: Option<String>,
+        ip: Option<String>,
         started: Instant,
     ) -> LiveHandle {
         let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -950,6 +982,8 @@ impl LiveStore {
             id,
             model,
             prompt_tokens,
+            user,
+            ip,
             started,
             first_token: Mutex::new(None),
             chunks: AtomicU64::new(0),
@@ -2270,6 +2304,27 @@ impl Balancer {
                             } else {
                                 map.insert("hardware".to_string(), hardware);
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // Our own in-flight rows carry the client identity; the engine's
+        // /metrics does not. Merge them in so the routing widget can draw
+        // client → engine lanes for Strata engines too.
+        if let Some(detail) = detail.as_mut() {
+            let live_rows = self.live_store.snapshot(&backend.name);
+            if !live_rows.is_empty() {
+                if let Some(map) = detail.as_object_mut() {
+                    match map.get_mut("live").and_then(Value::as_object_mut) {
+                        Some(live) => {
+                            live.insert("requests".to_string(), Value::Array(live_rows));
+                        }
+                        None => {
+                            map.insert(
+                                "live".to_string(),
+                                json!({"requests": Value::Array(live_rows)}),
+                            );
                         }
                     }
                 }
@@ -4052,6 +4107,113 @@ async fn recent_list(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct UsageQuery {
+    /// `today` (default) or `month`; both windows come from the store keys.
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// Token usage of the whole fleet for one window: what each user's key spent,
+/// with prompts and completions apart. The store already holds one absolute
+/// counter per node and token, so this is a sum, not a scan of the log.
+async fn token_usage_api(
+    State(balancer): State<Arc<Balancer>>,
+    Query(query): Query<UsageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return axum::Json(json!({
+            "ok": true, "store": false, "window": "today", "rows": [], "total": Value::Null,
+            "message": "no shared store: per-token usage needs the fleet bucket"
+        }))
+        .into_response();
+    };
+    let window_key = match query.window.as_deref() {
+        Some("month") => utc_month(),
+        _ => utc_day(),
+    };
+    let snapshot = store.snapshot();
+    // token id -> summed usage across nodes for this window
+    let mut per_token: std::collections::BTreeMap<String, store::Usage> = Default::default();
+    for (key, usage) in &snapshot.usage {
+        // usage.<node>.<token>.<window>
+        let mut parts = key.rsplitn(3, '.');
+        let Some(key_window) = parts.next() else {
+            continue;
+        };
+        let Some(token) = parts.next() else { continue };
+        if key_window != window_key {
+            continue;
+        }
+        let entry = per_token.entry(token.to_string()).or_default();
+        entry.prompt = entry.prompt.saturating_add(usage.prompt);
+        entry.completion = entry.completion.saturating_add(usage.completion);
+        entry.requests = entry.requests.saturating_add(usage.requests);
+    }
+    // This node publishes every 5 s; fold in its live counters so the widget
+    // does not lag behind what the dashboard already shows.
+    {
+        let local = balancer
+            .usage_local
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        for (key, usage) in local.iter() {
+            let (token, window) = key.split_once('.').unwrap_or((key.as_str(), ""));
+            if window != window_key {
+                continue;
+            }
+            let entry = per_token.entry(token.to_string()).or_default();
+            // The local counter is absolute for this node and may already be in
+            // the sum above; take the larger instead of double counting.
+            entry.prompt = entry.prompt.max(usage.prompt);
+            entry.completion = entry.completion.max(usage.completion);
+            if usage.requests > 0 {
+                entry.requests = entry.requests.max(usage.requests);
+            }
+        }
+    }
+    let mut rows: Vec<Value> = per_token
+        .into_iter()
+        .map(|(id, usage)| {
+            let token = snapshot.tokens.get(&id);
+            json!({
+                "token_id": id,
+                "hint": token.map(|t| t.hint.clone()).unwrap_or_default(),
+                "user": token.and_then(|t| t.user.clone()),
+                "note": token.and_then(|t| t.note.clone()),
+                "requests": usage.requests,
+                "prompt": usage.prompt,
+                "completion": usage.completion,
+                "tokens": usage.tokens(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b["tokens"].as_u64().cmp(&a["tokens"].as_u64()));
+    let prompt: u64 = rows.iter().filter_map(|r| r["prompt"].as_u64()).sum();
+    let completion: u64 = rows.iter().filter_map(|r| r["completion"].as_u64()).sum();
+    let requests: u64 = rows.iter().filter_map(|r| r["requests"].as_u64()).sum();
+    axum::Json(json!({
+        "ok": true,
+        "store": true,
+        "window": if window_key == utc_month() { "month" } else { "today" },
+        "window_key": window_key,
+        "rows": rows,
+        "total": {
+            "requests": requests,
+            "prompt": prompt,
+            "completion": completion,
+            "tokens": prompt.saturating_add(completion),
+            "tokens_today": prompt.saturating_add(completion),
+        },
+        "now": unix_now(),
+    }))
+    .into_response()
+}
+
 /// Request history from every balancer that answers `/api/recent` in time.
 /// The widget's "all" mode merges these and marks the local rows.
 async fn fleet_requests(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
@@ -4650,7 +4812,17 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
         .dashboard_token
         .as_deref()
         .is_some_and(|t| !t.is_empty());
-    let (mut config, config_error) = read_config_checked(&balancer.config_path);
+    // In store mode the bucket, not the file, is the truth: showing the file
+    // would present stale tunables/peers and let an admin save them back over
+    // a newer fleet-wide change.
+    let (mut config, config_error) = match balancer.store.as_ref() {
+        Some(store) => {
+            let mut live = balancer.cfg.clone();
+            apply_snapshot_to_cfg(&mut live, &store.snapshot());
+            (serde_json::to_value(&live).unwrap_or(Value::Null), None)
+        }
+        None => read_config_checked(&balancer.config_path),
+    };
     redact_config(&mut config);
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -6986,6 +7158,8 @@ fn relay(
             name.to_string(),
             model.map(str::to_string),
             prompt_est,
+            ctx.identity.user.clone(),
+            ctx.identity.client_ip.clone(),
             started,
         )
     });
@@ -7245,6 +7419,7 @@ async fn main() -> anyhow::Result<()> {
                 .delete(dashboard_delete),
         )
         .route("/api/fleet/queue", get(fleet_queue))
+        .route("/api/token-usage", get(token_usage_api))
         .route("/api/fleet/requests", get(fleet_requests))
         .route("/api/recent", get(recent_list))
         .route("/balancer/metrics", get(prometheus_metrics))
@@ -8769,11 +8944,15 @@ mod tests {
             "mera".to_string(),
             Some("m".to_string()),
             Some(42),
+            Some("alice".to_string()),
+            Some("10.0.0.7".to_string()),
             Instant::now(),
         );
         handle.request.touch(8);
         let rows = store.snapshot("mera");
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["user"], "alice");
+        assert_eq!(rows[0]["ip"], "10.0.0.7");
         assert_eq!(rows[0]["prompt_tokens"], 42);
         assert_eq!(rows[0]["generated"], 2);
         assert_eq!(rows[0]["model"], "m");

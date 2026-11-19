@@ -72,12 +72,32 @@
   .kv div { font-size: 10px; }
   .kv .k { color: var(--muted); }
   object, canvas { width: 100%; display: block; }
+  /* live numbers, bars and lanes */
+  .bar { height: 5px; border-radius: 999px; background: #0a1019; border: 1px solid var(--line); overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width .45s ease; }
+  .bar.warn > i { background: linear-gradient(90deg, var(--amber), #ff8a5b); }
+  .bar.bad > i { background: linear-gradient(90deg, var(--red), #ff8a5b); }
+  .grid-stack-item-content { transition: box-shadow .2s, border-color .2s; }
+  .grid-stack-item:hover .grid-stack-item-content { box-shadow: 0 8px 28px rgba(0,0,0,.45); border-color: #24374f; }
+  .card { transition: border-color .2s, background .2s; }
+  .card:hover { border-color: #24374f; background: rgba(13, 21, 34, .92); }
+  .spark { display: flex; align-items: flex-end; gap: 1px; height: 16px; }
+  .spark i { flex: 1; background: rgba(56, 217, 245, .55); min-height: 1px; border-radius: 1px 1px 0 0; }
+  @keyframes laneflow { to { stroke-dashoffset: -24; } }
+  .lane { stroke-dasharray: 5 7; animation: laneflow 1.1s linear infinite; }
+  @keyframes pulsedot { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+  .pulse { animation: pulsedot 1.6s ease-in-out infinite; }
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 10px; color: var(--muted); }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
   .modal { position: fixed; inset: 0; background: rgba(3, 7, 12, .72); display: none; align-items: center; justify-content: center; z-index: 60; }
   .modal.open { display: flex; }
   .modal-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; width: min(440px, 92vw); }
   .modal-box h3 { margin: 0 0 10px; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
   .modal-box label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 10px; }
   .modal-box input, .modal-box select { width: 100%; }
+  .colgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; }
+  .colbox { display: flex !important; align-items: center; gap: 5px; margin: 0 !important; color: var(--text) !important; }
+  .colbox input { width: auto !important; }
   .modal-box .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
   .flash { position: fixed; right: 12px; bottom: 12px; background: #0d1520; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; opacity: 0; transition: opacity .2s; z-index: 70; }
   .flash.show { opacity: 1; }
@@ -95,6 +115,7 @@
   <button id="dashDefault" title="open this dashboard by default">★</button>
   <select id="addSel" title="widget type"></select>
   <button id="addBtn" title="add the selected widget">add widget</button>
+  <span class="chip warnc" id="noStore" style="display:none" title="no shared store">layouts not saved</span>
   <a class="lnk" href="/admin">admin</a>
   <span class="dot" id="conn" title="polling"></span>
 </header>
