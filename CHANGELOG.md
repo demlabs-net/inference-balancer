@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.1 — 2026-11-19
+
+Dashboard iteration after the first round of feedback.
+
+- Widgets can finally be removed: `removeWidget(el, false)` kept the DOM (the
+  argument is `removeDOM`), and gridstack's header drag swallowed the click on
+  ⚙/✕ — now the element goes away and the tools block is out of the drag.
+- Tables choose their columns in the widget settings; the chart got palettes,
+  a fixed scale, an area fill and a legend.
+- New **Token usage** widget backed by `GET /api/token-usage?window=today|month`
+  (per user/key requests, prompt, completion, share).
+- New **Routing** widget: client → engine lanes coloured by stage (prefill vs
+  decode) with per-engine prefill/decode counts, live throughput, slot/KV bars
+  and the prefix-cache share. In-flight requests now carry the client
+  (`user`/`ip`); Strata engines merge those rows into their telemetry.
+- Polish: slot/KV bars, per-engine sparklines, header KPI chips, hover states,
+  right-aligned chart series, status colours in the log, one row per request in
+  the history (engine telemetry merged with the balancer log).
+- Boards are only saved from a visible tab and never mid-load (a background tab
+  used to persist a half-built board and flatten the shared layout); geometry is
+  clamped, widgets redraw on `ResizeObserver`.
+- Token accounting fixes: streaming responses without a final `usage` chunk
+  fall back to the chunks the proxy observed (quotas and the usage widget stop
+  undercounting), zero-valued usage fields are treated as "not reported", the
+  Anthropic `/v1/messages` shape (`input_tokens`/`output_tokens`,
+  `message_start.message.usage`, `content`/`delta.text`, `stop_reason`) is
+  parsed at all, and a restart no longer resets this node's counters — they are
+  seeded from its own `usage.<node>.*` keys, so the fleet total and the daily
+  quota survive a deploy.
+- Admin: store-aware wording, a Shared store panel, a Fleet peers editor,
+  `vision`/`context_slots` in the node editor, tokens grouped by user with
+  filtering and in-place editing, clipboard copy with an `execCommand` fallback
+  (the admin is plain http), and tables that re-render only when their markup
+  changed. `admin_state` reports the live store config, not the file.
+
+91 unit tests.
+
 ## 0.2.0 — 2026-11-19
 
 Product release: the balancer becomes a fleet, not a single proxy.

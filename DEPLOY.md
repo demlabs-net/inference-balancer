@@ -131,6 +131,9 @@ curl -s http://127.0.0.1:20129/health | python3 -c 'import json,sys; d=json.load
 | очередь виджета показывает узел дважды | устаревший бакет/бинарь без `node` в `/health` — обновить все узлы |
 | после деплоя старый дашборд | браузер держит `dashboard.js`: ассеты идут `no-cache`+ETag, нужен обычный reload |
 | `401 wrong password` при верном пароле | `admin_password` в конфиге не развернулся: проверить `ADMIN_PASSWORD` в env и рестарт |
+| «unknown API token» у клиента | в логе балансера строка `rejected an unknown API token (ib_…)` — сравнить hint со списком токенов; в админке тот же отказ виден как `token_rejected` в audit |
+| виджет Token usage пуст | `/api/token-usage?window=today` — если `store:false`, у узла нет стора; если `rows:[]` — расхода ещё не публиковали (раз в 5 с) |
+| Routing без линий | линии рисуются только по живым запросам **этого** узла; при простое так и должно быть, у движков в карточке видно `0 prefill · 0 decode` |
 
 ## Правила, которые лучше не нарушать
 

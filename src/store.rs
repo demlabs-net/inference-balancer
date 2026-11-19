@@ -721,6 +721,13 @@ fn token_key(id: &str) -> String {
     entity_key(KEY_TOKEN_PREFIX, id)
 }
 
+/// Prefix of one node's own usage keys (`usage.<node>.`). The balancer seeds
+/// its in-memory counters from it at startup, so a restart neither resets the
+/// daily quota nor overwrites the fleet's totals with zeros.
+pub(crate) fn usage_prefix_for_node(node: &str) -> String {
+    format!("{KEY_USAGE_PREFIX}{}.", entity_key("", node))
+}
+
 fn usage_key(node: &str, token: &str, window: &str) -> String {
     let node = entity_key("", node);
     format!("{KEY_USAGE_PREFIX}{node}.{token}.{window}")

@@ -22,10 +22,6 @@ function pct(value) {
   return typeof value === "number" ? `${Math.round(value * 100)}%` : "—";
 }
 
-function emptyRow(cols, text = "нет данных") {
-  return `<tr><td colspan="${cols}" class="muted">${text}</td></tr>`;
-}
-
 /// 1234567 -> "1.23M": token counters are large and nobody reads six digits.
 function fmtNumber(value) {
   const n = Number(value);
@@ -36,10 +32,9 @@ function fmtNumber(value) {
   return String(Math.round(n));
 }
 
-/// Token usage snapshot for the usage widget (its own slow poll).
-let usageData = null;
-let usagePeakValue = 1;
-function usagePeak() { return usagePeakValue; }
+/// Token usage snapshots keyed by window: two usage widgets (today + month)
+/// must not overwrite each other's payload.
+const usageByWindow = new Map();
 
 function clock(seconds) {
   if (!seconds) return "—";
@@ -360,7 +355,7 @@ REGISTRY.queue = {
     { key: "balancer", label: "balancer", render: (r) => `${esc(r.node)}${r.self ? ' <span class="pill up">this</span>' : ""}` },
     { key: "queue", label: "queue", render: (r) => r.queue },
     { key: "busy", label: "busy", render: (r) => `${r.busy}/${r.slots} ${bar(r.busy, r.slots || 1)}` },
-    { key: "nodes", label: "nodes", render: (r) => r.backends },
+    { key: "nodes", label: "nodes", render: (r) => (r.backends == null ? "—" : r.backends) },
     { key: "seen", label: "seen", cls: "muted", render: (r) => `${fmt(r.age, 0)}s` },
   ],
   schema() {
@@ -395,10 +390,12 @@ REGISTRY.queue = {
           body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет данных флота");
           return;
         }
+        // One engine: "queue" is what the engine itself holds, "nodes" makes no
+        // sense for a single backend, and the age is always now.
         const rows = Object.entries(d.engines || {}).map(([name, e]) => ({
           node: name, self: false, queue: e.queued ?? 0,
           busy: e.busy ?? 0, slots: e.gate_slots ?? 0,
-          backends: e.waiting ?? 0, age: 0,
+          backends: null, age: 0,
         }));
         body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "пусто");
       },
@@ -618,7 +615,7 @@ REGISTRY.usage = {
     { key: "requests", label: "req", render: (r) => r.requests ?? 0 },
     { key: "prompt", label: "prompt", render: (r) => fmtNumber(r.prompt) },
     { key: "completion", label: "out", render: (r) => fmtNumber(r.completion) },
-    { key: "tokens", label: "tokens", render: (r) => `<b>${fmtNumber(r.tokens)}</b> ${bar(r.tokens, usagePeak(r))}` },
+    { key: "tokens", label: "tokens", render: (r) => `<b>${fmtNumber(r.tokens)}</b> ${bar(r.tokens, r.peak || 1)}` },
     { key: "share", label: "share", cls: "muted", render: (r) => (r.share == null ? "—" : pct(r.share)) },
   ],
   schema() {
@@ -634,9 +631,8 @@ REGISTRY.usage = {
     const self = REGISTRY.usage;
     return {
       update(d) {
-        // The usage snapshot is polled separately (see pollUsage) and kept in
-        // `usageData`; the widget only renders what is already there.
-        const payload = usageData && usageData.window === window ? usageData : null;
+        // pollUsage keeps one payload per window; the widget only renders.
+        const payload = usageByWindow.get(window) || null;
         if (!payload) {
           body.innerHTML = `<div class="muted">загружаю расход токенов…</div>`;
           return;
@@ -649,6 +645,7 @@ REGISTRY.usage = {
         const total = payload.total || {};
         const rows = all.slice(0, limit).map((row) => ({
           ...row,
+          peak: payload.peak || 1,
           share: total.tokens > 0 ? (row.tokens || 0) / total.tokens : null,
         }));
         body.innerHTML = `<div class="row" style="margin-bottom:4px">
@@ -1150,8 +1147,8 @@ async function pollUsage() {
       const payload = await fetch(`/api/token-usage?window=${encodeURIComponent(window)}`, { cache: "no-store" }).then((r) => r.json());
       if (payload && payload.ok !== false) {
         payload.window = payload.window || window;
-        usageData = payload;
-        usagePeakValue = Math.max(1, ...(payload.rows || []).map((r) => r.tokens || 0));
+        payload.peak = Math.max(1, ...(payload.rows || []).map((r) => r.tokens || 0));
+        usageByWindow.set(window, payload);
         if (data) for (const widget of live.values()) if (widget && widget.update) widget.update(data);
       }
     } catch (err) { /* keep the last snapshot */ }

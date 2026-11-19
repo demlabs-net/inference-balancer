@@ -44,7 +44,7 @@ free slot on an engine that serves a different model does not satisfy it.
 | Shared store | NATS JetStream KV as the fleet's source of truth: nodes, tunables, peers, users, tokens, quotas, dashboard layouts; applied live by every node without a restart, with an on-disk cache for NATS outages |
 | Access control | `auth_mode: open \| token`; per-token model and node allowlists (glob), `rpm`, concurrency, daily/monthly token quotas (fleet-wide), enable/disable, rotation, one-time secret display |
 | Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, proxy-observed prompt/output tokens, TTFT, decode rate, finish reason, hardware merge from `hw_url`, request log with `ip` / `user` / token hint |
-| Dashboard | WYSIWYG widget board (gridstack): models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints; several named boards shared across the fleet, one of them the default |
+| Dashboard | WYSIWYG widget board (gridstack): models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, **token usage** and a **routing** view (client → engine lanes coloured by stage, with the prefix-cache share); per-widget column selection, chart palettes/scales; several named boards shared across the fleet, one of them the default |
 | Admin | node CRUD + live probe, enable/disable, drain/undrain, fleet queue and history, **Users & tokens** tab, cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
 | Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), optional dashboard token, secrets never echoed back, admin audit log, graceful drain on SIGTERM for streaming clients |
 
@@ -169,10 +169,22 @@ store, so a board built on one balancer opens the same on every other node;
 `#board-name` in the URL selects one.
 
 Widgets: models, engines, chart (tps/queue/busy/temp/cpu/mem), queue, live
-requests, request history, balancer log, cloud endpoints. Queue and history
-switch between the local node (`source: local`) and the whole fleet
-(`source: all`), where the current balancer is highlighted and every row is
-labelled with its node — and history rows carry the client IP, user and token.
+requests, request history, balancer log, cloud endpoints, token usage and
+routing. Queue and history switch between the local node (`source: local`) and
+the whole fleet (`source: all`), where the current balancer is highlighted and
+every row is labelled with its node — and history rows carry the client IP,
+user and token.
+
+**Token usage** shows what each key spent in a window (`today`/`month`, chosen
+in the widget settings): requests, prompt, completion, total and share.
+
+**Routing** draws the live picture: clients on the left, engines on the right,
+one animated lane per in-flight request coloured by its stage (amber = prefill,
+cyan = decode), and per-engine cards with the prefill/decode split, live
+throughput, slot and KV bars and the prefix-cache share.
+
+Every table widget lists its columns in the settings modal (`⚙`); the chart has
+palettes, a fixed or automatic scale, an area fill and a legend.
 
 ## Admin API
 
@@ -201,6 +213,7 @@ POST /api/admin/auth              {mode: open|token}
 GET  /api/dashboards              GET/PUT/DELETE /api/dashboards/:name
 POST /api/dashboards/default
 GET  /api/fleet/queue             GET /api/fleet/requests      GET /api/recent
+GET  /api/token-usage?window=today|month     (per-key spend for a window)
 ```
 
 Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
@@ -211,7 +224,9 @@ Unix-socket nodes). The balancer's own Prometheus metrics are at
 
 `/health` reports `ok` only when at least one node is usable, per-node slots,
 queue and engine status; every node also reports its `node` name, which is how
-the fleet roster knows which peer is itself.
+the fleet roster knows which peer is itself. `/api/dashboard` additionally
+carries the in-flight requests together with the client that made them
+(`user`/`ip`) — that is what the routing widget draws.
 
 ## Node configuration
 

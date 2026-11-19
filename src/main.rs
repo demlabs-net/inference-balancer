@@ -653,14 +653,76 @@ impl RequestTelemetry {
     }
 
     fn observe_value(&mut self, value: &Value) {
-        if let Some(usage) = value.get("usage") {
-            if let Some(n) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+        // Anthropic puts the first usage block inside `message_start.message`.
+        let usage_block = value
+            .get("usage")
+            .or_else(|| value.get("message").and_then(|m| m.get("usage")));
+        if let Some(usage) = usage_block {
+            // OpenAI says prompt/completion, Anthropic (/v1/messages) says
+            // input/output. Without the second pair the whole Claude-style
+            // path logged an estimate and no output at all.
+            // A zero here means "not reported" (the Anthropic shim sends
+            // input_tokens: 0), and taking it literally would replace the
+            // prompt estimate with a fake 0.
+            if let Some(n) = usage
+                .get("prompt_tokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
                 self.prompt_tokens = Some(n);
             }
-            if let Some(n) = usage.get("completion_tokens").and_then(Value::as_u64) {
+            if let Some(n) = usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
                 self.output_tokens = Some(n);
                 if let Some(live) = &self.live {
                     live.set_usage(n);
+                }
+            }
+        }
+        // Anthropic finish: `stop_reason` at the top level or inside `delta`.
+        if let Some(reason) = value
+            .get("stop_reason")
+            .or_else(|| value.get("delta").and_then(|d| d.get("stop_reason")))
+            .and_then(Value::as_str)
+        {
+            if !reason.is_empty() {
+                self.finish = Some(reason.to_string());
+            }
+        }
+        // Anthropic text: content blocks (non-stream) or `delta.text` (stream).
+        let mut anthropic_text = Vec::new();
+        if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    anthropic_text.push(text);
+                }
+            }
+        }
+        if let Some(text) = value
+            .get("delta")
+            .and_then(|d| d.get("text"))
+            .and_then(Value::as_str)
+        {
+            anthropic_text.push(text);
+        }
+        if !anthropic_text.is_empty() {
+            let mut chars = 0usize;
+            for text in anthropic_text {
+                chars += text.chars().count();
+            }
+            if chars > 0 {
+                self.output_chars += chars;
+                let now = Instant::now();
+                self.first_token.get_or_insert(now);
+                self.last_token = Some(now);
+                self.chunks += 1;
+                if let Some(live) = &self.live {
+                    live.touch(chars);
                 }
             }
         }
@@ -3478,10 +3540,44 @@ impl Balancer {
         published.saturating_add(local)
     }
 
+    /// Load this node's own published counters into memory at startup: the
+    /// publisher sends absolute totals, so starting from zero after a restart
+    /// would both lose today's spend and shrink the fleet total.
+    fn seed_usage_from_snapshot(&self, snapshot: &store::Snapshot) {
+        let node = self.store_node_id();
+        if node.is_empty() {
+            return;
+        }
+        let prefix = store::usage_prefix_for_node(&node);
+        let mut local = self.usage_local.write().unwrap_or_else(|p| p.into_inner());
+        for (key, usage) in &snapshot.usage {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            // rest is "<token>.<window>"; both halves are dotted exactly once.
+            if !rest.contains('.') {
+                continue;
+            }
+            let entry = local.entry(rest.to_string()).or_default();
+            if usage.tokens() > entry.tokens() {
+                *entry = *usage;
+            }
+        }
+    }
+
     fn store_node_id(&self) -> String {
         self.store
             .as_ref()
             .map(|store| store.status().node_id)
+            .filter(|id| !id.is_empty())
+            // Before the store is attached (startup seeding) the config still
+            // knows who this node is.
+            .or_else(|| {
+                self.cfg
+                    .store
+                    .as_ref()
+                    .and_then(|section| section.node_id.clone())
+            })
             .unwrap_or_default()
     }
 
@@ -4107,6 +4203,31 @@ async fn recent_list(
         .into_response()
 }
 
+/// Sum the fleet's `usage.<node>.<token>.<window>` keys per token. Pure so the
+/// aggregation can be tested without a NATS client or an HTTP request.
+fn usage_by_token(
+    snapshot: &store::Snapshot,
+    window_key: &str,
+) -> std::collections::BTreeMap<String, store::Usage> {
+    let mut per_token: std::collections::BTreeMap<String, store::Usage> = Default::default();
+    for (key, usage) in &snapshot.usage {
+        // usage.<node>.<token>.<window>; the token id never contains a dot.
+        let mut parts = key.rsplitn(3, '.');
+        let Some(key_window) = parts.next() else {
+            continue;
+        };
+        let Some(token) = parts.next() else { continue };
+        if key_window != window_key {
+            continue;
+        }
+        let entry = per_token.entry(token.to_string()).or_default();
+        entry.prompt = entry.prompt.saturating_add(usage.prompt);
+        entry.completion = entry.completion.saturating_add(usage.completion);
+        entry.requests = entry.requests.saturating_add(usage.requests);
+    }
+    per_token
+}
+
 #[derive(Deserialize)]
 struct UsageQuery {
     /// `today` (default) or `month`; both windows come from the store keys.
@@ -4138,22 +4259,7 @@ async fn token_usage_api(
     };
     let snapshot = store.snapshot();
     // token id -> summed usage across nodes for this window
-    let mut per_token: std::collections::BTreeMap<String, store::Usage> = Default::default();
-    for (key, usage) in &snapshot.usage {
-        // usage.<node>.<token>.<window>
-        let mut parts = key.rsplitn(3, '.');
-        let Some(key_window) = parts.next() else {
-            continue;
-        };
-        let Some(token) = parts.next() else { continue };
-        if key_window != window_key {
-            continue;
-        }
-        let entry = per_token.entry(token.to_string()).or_default();
-        entry.prompt = entry.prompt.saturating_add(usage.prompt);
-        entry.completion = entry.completion.saturating_add(usage.completion);
-        entry.requests = entry.requests.saturating_add(usage.requests);
-    }
+    let mut per_token = usage_by_token(&snapshot, &window_key);
     // This node publishes every 5 s; fold in its live counters so the widget
     // does not lag behind what the dashboard already shows.
     {
@@ -7359,6 +7465,7 @@ async fn main() -> anyhow::Result<()> {
         // token was created must know that token before the first request,
         // not only after the next store event.
         balancer.apply_snapshot(&store.snapshot()).await;
+        balancer.seed_usage_from_snapshot(&store.snapshot());
         let mut updates = store.subscribe();
         let target = Arc::clone(&balancer);
         tokio::spawn(async move {
@@ -8905,6 +9012,112 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_restart_continues_the_usage_counters_from_the_store() {
+        let balancer = test_balancer(); // no store: store_node_id() is empty
+        let mut snapshot = store::Snapshot::default();
+        snapshot.usage.insert(
+            "usage.self.aaa.2026-11-19".to_string(),
+            store::Usage {
+                prompt: 500,
+                completion: 50,
+                requests: 5,
+            },
+        );
+        balancer.seed_usage_from_snapshot(&snapshot);
+        assert!(
+            balancer.usage_local.read().unwrap().is_empty(),
+            "without a node id nothing is seeded"
+        );
+
+        // With a node id the own counters are restored and keep counting up.
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"n","base_url":"http://n.test","default_slots":1}]}"#,
+        )
+        .unwrap();
+        cfg.store = Some(store::StoreSection {
+            servers: vec!["nats://127.0.0.1:4222".to_string()],
+            user: None,
+            password: None,
+            bucket: "ib-config".to_string(),
+            node_id: Some("atlant".to_string()),
+            seed_from_config: false,
+            cache_path: None,
+            replicas: None,
+        });
+        let balancer = Balancer::new(cfg).unwrap();
+        let mut snapshot = store::Snapshot::default();
+        snapshot.usage.insert(
+            "usage.atlant.aaa.2026-11-19".to_string(),
+            store::Usage {
+                prompt: 500,
+                completion: 50,
+                requests: 5,
+            },
+        );
+        snapshot.usage.insert(
+            "usage.zeus.aaa.2026-11-19".to_string(),
+            store::Usage {
+                prompt: 999,
+                completion: 1,
+                requests: 1,
+            },
+        );
+        balancer.seed_usage_from_snapshot(&snapshot);
+        {
+            let local = balancer.usage_local.read().unwrap();
+            let own = local.get("aaa.2026-11-19").expect("own counter seeded");
+            assert_eq!(own.prompt, 500, "only this node's keys are seeded");
+            assert_eq!(own.requests, 5);
+        }
+        balancer
+            .usage_local
+            .write()
+            .unwrap()
+            .entry("aaa.2026-11-19".to_string())
+            .or_default()
+            .add(100, 10);
+        let local = balancer.usage_local.read().unwrap();
+        assert_eq!(local.get("aaa.2026-11-19").unwrap().prompt, 600);
+    }
+
+    #[test]
+    fn token_usage_sums_the_fleet_and_ignores_other_windows() {
+        let mut snapshot = store::Snapshot::default();
+        let day = "2026-11-19";
+        let month = "2026-11";
+        for (node, token, window, prompt, completion, requests) in [
+            ("atlant", "aaa", day, 100u64, 10u64, 2u64),
+            ("zeus", "aaa", day, 50, 5, 1),
+            ("atlant", "bbb", day, 7, 0, 1),
+            // a different window must not leak into "today"
+            ("atlant", "aaa", month, 1000, 100, 9),
+            // a node name with a slug hash must still resolve to the token
+            ("mira_mac_studio-d1c49fd4", "aaa", day, 3, 1, 1),
+        ] {
+            snapshot.usage.insert(
+                format!("usage.{node}.{token}.{window}"),
+                store::Usage {
+                    prompt,
+                    completion,
+                    requests,
+                },
+            );
+        }
+        let per_token = usage_by_token(&snapshot, day);
+        assert_eq!(per_token.len(), 2, "one entry per token in this window");
+        let aaa = per_token.get("aaa").expect("token aaa");
+        assert_eq!(aaa.prompt, 153);
+        assert_eq!(aaa.completion, 16);
+        assert_eq!(aaa.requests, 4);
+        assert_eq!(aaa.tokens(), 169);
+        assert_eq!(per_token.get("bbb").map(|u| u.tokens()), Some(7));
+        // the month window keeps its own totals
+        let monthly = usage_by_token(&snapshot, month);
+        assert_eq!(monthly.get("aaa").map(|u| u.prompt), Some(1000));
+        assert!(usage_by_token(&snapshot, "2026-12").is_empty());
+    }
+
     #[test]
     fn token_hint_is_safe_for_arbitrary_client_input() {
         let hint = token_hint("ib_d9a52e11aa22bb33cc44dd55ee66ff7707ad");
@@ -9063,6 +9276,40 @@ mod tests {
         assert_eq!(summary["prompt_tokens"], 4);
         assert_eq!(summary["output_tokens"], 1);
         assert_eq!(summary["finish"], "length");
+        assert_eq!(summary["tokens_estimated"], false);
+    }
+
+    #[test]
+    fn proxy_telemetry_reads_anthropic_usage_and_text() {
+        // Non-streaming /v1/messages: input/output token names and a content array.
+        let mut telemetry = RequestTelemetry::default();
+        telemetry.observe(
+            br#"{"type":"message","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":15,"output_tokens":42}}"#,
+        );
+        let summary = telemetry.summary(Instant::now(), Some(9));
+        assert_eq!(
+            summary["prompt_tokens"], 15,
+            "prompt must come from input_tokens"
+        );
+        assert_eq!(
+            summary["output_tokens"], 42,
+            "out must come from output_tokens"
+        );
+        assert_eq!(summary["finish"], "end_turn");
+        assert_eq!(summary["tokens_estimated"], false);
+
+        // Streaming: message_start carries input tokens, deltas carry text and
+        // message_delta carries stop_reason + output tokens.
+        let mut sse = RequestTelemetry::new("text/event-stream");
+        sse.observe(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n",
+        );
+        sse.observe(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n");
+        sse.observe(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n");
+        let summary = sse.summary(Instant::now(), Some(40));
+        assert_eq!(summary["prompt_tokens"], 11);
+        assert_eq!(summary["output_tokens"], 7);
+        assert_eq!(summary["finish"], "end_turn");
         assert_eq!(summary["tokens_estimated"], false);
     }
 
