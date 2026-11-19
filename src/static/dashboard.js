@@ -638,7 +638,7 @@ REGISTRY.usage = {
         // `usageData`; the widget only renders what is already there.
         const payload = usageData && usageData.window === window ? usageData : null;
         if (!payload) {
-          body.innerHTML = `<div class="muted">нет данных о расходе токенов</div>`;
+          body.innerHTML = `<div class="muted">загружаю расход токенов…</div>`;
           return;
         }
         if (payload.store === false) {
@@ -850,6 +850,7 @@ function addWidget(type, item) {
     openSettings(id);
   });
   if (data) live.get(id).update(data);
+  if (type === "usage") pollUsage();
   // First paint happens before the grid has given the item its final width.
   // A ResizeObserver fires exactly when the body gets its real size, which is
   // more reliable than guessing a delay.
@@ -1261,14 +1262,13 @@ function boot() {
 
   refreshDashboards()
     .then(() => loadBoard(dashName))
-    .then(() => pollDashboard());
+    .then(() => { pollDashboard(); pollUsage(); });
   // Another balancer may add, rename or delete a board while this tab is open.
   setInterval(() => { if (!document.hidden) refreshDashboards().catch(() => {}); }, 30000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshDashboards().catch(() => {}); });
   setInterval(pollDashboard, 1000);
   pollFleet();
   setInterval(pollFleet, 2000);
-  pollUsage();
   setInterval(pollUsage, 5000);
 }
 
