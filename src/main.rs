@@ -3540,6 +3540,35 @@ impl Balancer {
         published.saturating_add(local)
     }
 
+    /// Boards used to be fleet-wide (`dashboard.<name>`). They are per node now
+    /// (`board.<node>.<name>`), so the first start after the upgrade copies the
+    /// legacy layouts into this node's own namespace — every balancer gets an
+    /// editable copy instead of sharing one.
+    async fn migrate_boards(self: &Arc<Self>, store: &Arc<store::Store>) {
+        let node = self.node_label();
+        if node.is_empty() {
+            return;
+        }
+        let snapshot = store.snapshot();
+        let prefix = format!("{node}.");
+        for (name, layout) in &snapshot.dashboards {
+            if !snapshot.boards.contains_key(&format!("{prefix}{name}")) {
+                if let Err(err) = store.put_board(&node, name, layout).await {
+                    eprintln!("[balancer] store: board migration {name} failed: {err:#}");
+                }
+            }
+        }
+        if !snapshot.board_defaults.contains_key(&node) {
+            let fallback = snapshot
+                .settings
+                .dashboard_default
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            let _ = store.put_board_default(&node, &fallback).await;
+        }
+    }
+
     /// Load this node's own published counters into memory at startup: the
     /// publisher sends absolute totals, so starting from zero after a restart
     /// would both lose today's spend and shrink the fleet total.
@@ -4034,17 +4063,27 @@ async fn dashboards_list(State(balancer): State<Arc<Balancer>>, headers: HeaderM
         .into_response();
     };
     let snapshot = store.snapshot();
-    let names: Vec<String> = snapshot.dashboards.keys().cloned().collect();
+    let node = balancer.node_label();
+    let prefix = format!("{node}.");
+    let mut names: Vec<String> = snapshot
+        .boards
+        .keys()
+        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+        .collect();
+    names.sort();
+    let default = snapshot
+        .board_defaults
+        .get(&node)
+        .cloned()
+        .filter(|name| !name.is_empty())
+        .or_else(|| names.first().cloned())
+        .unwrap_or_else(|| "main".to_string());
     axum::Json(json!({
         "ok": true,
         "store": true,
+        "node": node,
         "names": names,
-        "default": snapshot
-            .settings
-            .dashboard_default
-            .clone()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "main".to_string()),
+        "default": default,
     }))
     .into_response()
 }
@@ -4057,10 +4096,14 @@ async fn dashboard_get(
     if !dashboard_allowed(&balancer, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
-    let layout = balancer
-        .store
-        .as_ref()
-        .and_then(|store| store.snapshot().dashboards.get(&name).cloned());
+    let node = balancer.node_label();
+    let layout = balancer.store.as_ref().and_then(|store| {
+        store
+            .snapshot()
+            .boards
+            .get(&format!("{node}.{name}"))
+            .cloned()
+    });
     axum::Json(json!({"ok": true, "name": name, "layout": layout})).into_response()
 }
 
@@ -4095,7 +4138,8 @@ async fn dashboard_put(
         );
         object.insert("updated_at".to_string(), json!(unix_now()));
     }
-    match store.put_dashboard(&name, &layout).await {
+    let node = balancer.node_label();
+    match store.put_board(&node, &name, &layout).await {
         Ok(_) => axum::Json(json!({"ok": true, "name": name})).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4120,7 +4164,8 @@ async fn dashboard_delete(
         )
             .into_response();
     };
-    match store.delete_dashboard(&name).await {
+    let node = balancer.node_label();
+    match store.delete_board(&node, &name).await {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4135,7 +4180,7 @@ struct DefaultDashboardBody {
     name: String,
 }
 
-/// Which dashboard opens first for everyone.
+/// Which dashboard opens first on THIS balancer (boards are per node).
 async fn dashboard_set_default(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
@@ -4151,9 +4196,8 @@ async fn dashboard_set_default(
         )
             .into_response();
     };
-    let mut settings = store.snapshot().settings;
-    settings.dashboard_default = Some(body.name.clone());
-    match store.put_settings(&settings).await {
+    let node = balancer.node_label();
+    match store.put_board_default(&node, &body.name).await {
         Ok(_) => axum::Json(json!({"ok": true, "default": body.name})).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4299,6 +4343,28 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
         }));
     }
     out
+}
+
+/// LM Studio's model catalog, so LM-Studio-native clients work against the
+/// balancer. Their health check asks for models whose `state` is `loaded`.
+async fn lmstudio_models(State(balancer): State<Arc<Balancer>>) -> Response {
+    let models = balancer.served_models().await;
+    let data: Vec<Value> = models
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "type": "llm",
+                "publisher": "inference-balancer",
+                "arch": "unknown",
+                "compatibility_type": "gguf",
+                "quantization": "unknown",
+                "state": "loaded",
+            })
+        })
+        .collect();
+    axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -7669,6 +7735,7 @@ async fn main() -> anyhow::Result<()> {
         // not only after the next store event.
         balancer.apply_snapshot(&store.snapshot()).await;
         balancer.seed_usage_from_snapshot(&store.snapshot());
+        balancer.migrate_boards(&store).await;
         let mut updates = store.subscribe();
         let target = Arc::clone(&balancer);
         tokio::spawn(async move {
@@ -7730,6 +7797,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/fleet/queue", get(fleet_queue))
         .route("/api/fleet/engines", get(fleet_engines))
+        // LM Studio compatibility: its SDK health check lists /api/v0/models.
+        .route("/api/v0/models", get(lmstudio_models))
         .route("/api/token-usage", get(token_usage_api))
         .route("/api/fleet/requests", get(fleet_requests))
         .route("/api/recent", get(recent_list))

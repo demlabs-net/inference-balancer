@@ -103,7 +103,9 @@ password must match, `node_id` must be unique per node:
 ```
 
 - Keys: `settings`, `backend.<name>`, `user.<name>`, `token.<id>`,
-  `usage.<node>.<token>.<window>`, `dashboard.<name>`.
+  `usage.<node>.<token>.<window>`, `board.<node>.<name>`, `board_default.<node>`
+  (per-node dashboard layouts; the pre-0.2.2 fleet-wide `dashboard.<name>` is
+  migrated into every node's own namespace on first start).
 - Any node may edit anything: a change made in one admin applies everywhere in
   about a second (the watcher applies the diff in-process; only `listen/port`
   needs a restart).
@@ -165,8 +167,9 @@ limited and logged exactly like local engines.
 `/dashboard` is a widget board: drag by the header, resize from the edges, `⚙`
 for per-widget settings, `✕` to remove, `widget type` + `add widget` for new
 ones. Boards are named (`+`, `−`, `★` = default) and stored in the shared
-store, so a board built on one balancer opens the same on every other node;
-`#board-name` in the URL selects one.
+store, but **per balancer**: `board.<node>.<name>` and `board_default.<node>`,
+so each node keeps its own `main` board and its own default, and an edit on one
+node leaves the others untouched. `#board-name` in the URL selects one.
 
 Widgets: models, engines, chart (tps/queue/busy/temp/cpu/mem), queue, live
 requests, request history, balancer log, cloud endpoints, token usage and
@@ -175,8 +178,10 @@ the whole fleet (`source: all`), where the current balancer is highlighted and
 every row is labelled with its node — and history rows carry the client IP,
 user and token.
 
-**Token usage** shows what each key spent in a window (`today`/`month`, chosen
-in the widget settings): requests, prompt, completion, total and share.
+**Token usage** shows what was spent in a window (`today`/`month`, chosen in
+the widget settings): requests, prompt, completion, total and share — either
+**by user** (one row per user, summing their keys) or **by token** (one row per
+key, with its hint); the switch is `group by` in the settings.
 
 **Routing** draws the live picture: clients on the left, engines on the right,
 one animated lane per in-flight request coloured by its stage (amber = prefill,
@@ -214,6 +219,7 @@ GET  /api/dashboards              GET/PUT/DELETE /api/dashboards/:name
 POST /api/dashboards/default
 GET  /api/fleet/queue             GET /api/fleet/requests      GET /api/recent
 GET  /api/token-usage?window=today|month     (per-key spend for a window)
+GET  /api/v0/models                          (LM Studio catalog shim)
 ```
 
 Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
@@ -221,6 +227,11 @@ Proxy endpoints: `/v1/*` (inference), `/healthz`, `/health`, `/api/dashboard`,
 node's own UI/API through the balancer (admin session required; also works for
 Unix-socket nodes). The balancer's own Prometheus metrics are at
 `/balancer/metrics`; `/metrics` remains a passthrough to the backends.
+
+`/api/v0/models` is the LM Studio catalog shape (every served model reported as
+`state: "loaded"`), because LM-Studio-native clients check their engine health
+with it — the marketing stack's provider, for instance, never lists models
+without it.
 
 `/health` reports `ok` only when at least one node is usable, per-node slots,
 queue and engine status; every node also reports its `node` name, which is how

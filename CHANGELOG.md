@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.2 — 2026-11-20
+
+Per-node dashboards, token usage by user or by key, and a store-watch bug that
+could swallow a write made at startup.
+
+- **Boards are per balancer.** Layouts moved from the fleet-wide
+  `dashboard.<name>` to `board.<node>.<name>`, with `board_default.<node>` for
+  the default one, so every node keeps its own `main` and its own default; the
+  first start after the upgrade copies the legacy layouts into each node's
+  namespace. `GET /api/dashboards` reports the node it answered for.
+- **Lost-write bug in the store watcher.** `kv.watch_all()` subscribes with
+  `DeliverPolicy::New` and replays nothing, so a write landing between the
+  startup `snapshot_from_kv()` read and the consumer creation was invisible to
+  that node until the key changed again — which is how `board.zeus.main`
+  disappeared on zeus while `board.zeus.ops`, written a second later, survived.
+  The watcher now replays the latest value per subject (`LastPerSubject`) and
+  then follows, which also heals a snapshot cached during an outage. Board
+  writes additionally write through to the local snapshot, so a save is visible
+  to the next request instead of one watch round trip later.
+- **Token usage: `group by user | token`.** The widget aggregates per user by
+  default (`N token(s)` in the token column); the `token` mode lists one row per
+  key with its hint and forces the token column back on even when a saved
+  column set hides it.
+- **`GET /api/v0/models`** answers in the LM Studio catalog shape (models as
+  `state: "loaded"`), so LM-Studio-native clients and their health checks work
+  against the balancer.
+- 92 unit tests.
+
 ## 0.2.1 — 2026-11-19
 
 Dashboard iteration after the first round of feedback.

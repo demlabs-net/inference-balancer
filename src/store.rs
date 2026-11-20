@@ -32,7 +32,13 @@ const KEY_BACKEND_PREFIX: &str = "backend.";
 const KEY_USER_PREFIX: &str = "user.";
 const KEY_TOKEN_PREFIX: &str = "token.";
 const KEY_USAGE_PREFIX: &str = "usage.";
+/// Legacy fleet-wide boards (`dashboard.<name>`). Read once at startup and
+/// copied into each node's own namespace.
 const KEY_DASHBOARD_PREFIX: &str = "dashboard.";
+/// Per-node boards (`board.<node>.<name>`): every balancer keeps its own set.
+const KEY_BOARD_PREFIX: &str = "board.";
+/// Per-node default board (`board_default.<node>`).
+const KEY_BOARD_DEFAULT_PREFIX: &str = "board_default.";
 const CACHE_SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Bootstrap section of `config.json`: how to reach the shared store. Absent
@@ -195,8 +201,12 @@ pub(crate) struct Snapshot {
     /// Per-node token usage, keyed by the full KV key
     /// `usage.<node>.<token>.<window>`; the fleet total is the sum.
     pub usage: BTreeMap<String, Usage>,
-    /// Named dashboard layouts, opaque to the server (`dashboard.<name>`).
+    /// Legacy fleet-wide layouts (`dashboard.<name>`), kept for migration.
     pub dashboards: BTreeMap<String, serde_json::Value>,
+    /// Per-node layouts, keyed `<node>.<name>` (`board.<node>.<name>`).
+    pub boards: BTreeMap<String, serde_json::Value>,
+    /// Per-node default board name (`board_default.<node>`).
+    pub board_defaults: BTreeMap<String, String>,
 }
 
 impl Snapshot {
@@ -510,23 +520,69 @@ impl Store {
             .context("store: put usage")
     }
 
-    /// Store a named dashboard layout. The server treats it as opaque JSON;
-    /// the browser owns its shape.
-    pub async fn put_dashboard(
+    /// Per-node board: `board.<node>.<name>`. The node id is slugged, the board
+    /// name is kept verbatim after the dot.
+    pub async fn put_board(
         &self,
+        node: &str,
         name: &str,
         layout: &serde_json::Value,
     ) -> anyhow::Result<u64> {
-        let key = entity_key(KEY_DASHBOARD_PREFIX, name);
-        self.kv
-            .put(key, bytes::Bytes::from(serde_json::to_vec(layout)?))
+        let key = format!("{KEY_BOARD_PREFIX}{}.{name}", entity_key("", node));
+        let value = serde_json::to_vec(layout)?;
+        let revision = self
+            .kv
+            .put(key.clone(), bytes::Bytes::from(value.clone()))
             .await
-            .context("store: put dashboard")
+            .context("store: put board")?;
+        // Write-through: the dashboard saves a layout and re-reads the list
+        // immediately, so waiting for the watch's echo raced the UI (a board
+        // created with `+` was missing from the list for a moment). The echo
+        // is value-compared in `apply_entry`, so it does not publish twice.
+        self.apply_local(&key, &value);
+        Ok(revision)
     }
 
-    pub async fn delete_dashboard(&self, name: &str) -> anyhow::Result<()> {
-        self.delete_key(&entity_key(KEY_DASHBOARD_PREFIX, name), "dashboard")
+    pub async fn delete_board(&self, node: &str, name: &str) -> anyhow::Result<()> {
+        let key = format!("{KEY_BOARD_PREFIX}{}.{name}", entity_key("", node));
+        self.delete_key(&key, "board").await?;
+        self.apply_local_delete(&key);
+        Ok(())
+    }
+
+    pub async fn put_board_default(&self, node: &str, name: &str) -> anyhow::Result<u64> {
+        let key = format!("{KEY_BOARD_DEFAULT_PREFIX}{}", entity_key("", node));
+        let value = serde_json::to_vec(&name)?;
+        let revision = self
+            .kv
+            .put(key.clone(), bytes::Bytes::from(value.clone()))
             .await
+            .context("store: put board default")?;
+        self.apply_local(&key, &value);
+        Ok(revision)
+    }
+
+    /// Put a key the caller has just written into the in-memory snapshot, so a
+    /// save is visible to this node's own next request instead of one watch
+    /// round trip later.
+    fn apply_local(&self, key: &str, value: &[u8]) {
+        let changed = {
+            let mut snapshot = self.inner.snapshot.write().unwrap();
+            apply_entry(&mut snapshot, key, value)
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn apply_local_delete(&self, key: &str) {
+        let changed = {
+            let mut snapshot = self.inner.snapshot.write().unwrap();
+            remove_entry(&mut snapshot, key)
+        };
+        if changed {
+            self.publish();
+        }
     }
 
     async fn delete_key(&self, key: &str, what: &str) -> anyhow::Result<()> {
@@ -589,7 +645,17 @@ impl Store {
     async fn watch_loop(self: Arc<Self>) {
         let mut backoff = Duration::from_millis(500);
         loop {
-            match self.kv.watch_all().await {
+            // `watch_all()` subscribes with DeliverPolicy::New — it replays
+            // nothing. Every write that lands between the startup read
+            // (`snapshot_from_kv`) and the consumer being created is then
+            // silently lost until that key changes again; that is exactly how
+            // `board.zeus.main` vanished on zeus while `board.zeus.ops`,
+            // written a second later, survived. LastPerSubject replays the
+            // latest value of every key first and follows live changes after,
+            // so there is no gap, and it also heals a snapshot cached during
+            // an outage. Replayed entries are value-compared in
+            // `apply_entry`, so repeats are free.
+            match self.kv.watch_many_with_history([">"]).await {
                 Ok(mut watch) => {
                     backoff = Duration::from_millis(500);
                     {
@@ -753,6 +819,8 @@ fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
         || key.starts_with(KEY_TOKEN_PREFIX)
         || key.starts_with(KEY_USAGE_PREFIX)
         || key.starts_with(KEY_DASHBOARD_PREFIX)
+        || key.starts_with(KEY_BOARD_PREFIX)
+        || key.starts_with(KEY_BOARD_DEFAULT_PREFIX)
     {
         return key_backend(snapshot, key, value);
     }
@@ -827,6 +895,41 @@ fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
             }
         }
     }
+    if let Some(rest) = key.strip_prefix(KEY_BOARD_DEFAULT_PREFIX) {
+        return match serde_json::from_slice::<String>(value) {
+            Ok(name) => {
+                let same = snapshot
+                    .board_defaults
+                    .get(rest)
+                    .is_some_and(|old| *old == name);
+                snapshot.board_defaults.insert(rest.to_string(), name);
+                !same
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: board_default {rest} is not valid JSON: {err}");
+                false
+            }
+        };
+    }
+    if let Some(rest) = key.strip_prefix(KEY_BOARD_PREFIX) {
+        // `board.<node>.<name>`; neither a node id nor a slugged name has dots.
+        let Some((node, name)) = rest.split_once('.') else {
+            eprintln!("[balancer] store: board key {key} has no board name");
+            return false;
+        };
+        let id = format!("{node}.{name}");
+        return match serde_json::from_slice::<serde_json::Value>(value) {
+            Ok(layout) => {
+                let same = snapshot.boards.get(&id).is_some_and(|old| old == &layout);
+                snapshot.boards.insert(id, layout);
+                !same
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: board {key} is not valid JSON: {err}");
+                false
+            }
+        };
+    }
     if let Some(key_name) = key.strip_prefix(KEY_DASHBOARD_PREFIX) {
         match serde_json::from_slice::<serde_json::Value>(value) {
             Ok(layout) => {
@@ -856,6 +959,12 @@ fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
     }
     if let Some(name) = key.strip_prefix(KEY_DASHBOARD_PREFIX) {
         return snapshot.dashboards.remove(name).is_some();
+    }
+    if let Some(node) = key.strip_prefix(KEY_BOARD_DEFAULT_PREFIX) {
+        return snapshot.board_defaults.remove(node).is_some();
+    }
+    if let Some(rest) = key.strip_prefix(KEY_BOARD_PREFIX) {
+        return snapshot.boards.remove(rest).is_some();
     }
     // The key is derived from the name (slugged when needed), so match the
     // stored entries by their own key rather than parsing the suffix.
@@ -957,6 +1066,10 @@ fn load_cache(path: &Path) -> Option<Snapshot> {
         usage: BTreeMap<String, Usage>,
         #[serde(default)]
         dashboards: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        boards: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        board_defaults: BTreeMap<String, String>,
     }
     let raw = std::fs::read(path).ok()?;
     let cached: Cached = serde_json::from_slice(&raw).ok()?;
@@ -967,6 +1080,8 @@ fn load_cache(path: &Path) -> Option<Snapshot> {
         tokens: cached.tokens,
         usage: cached.usage,
         dashboards: cached.dashboards,
+        boards: cached.boards,
+        board_defaults: cached.board_defaults,
     })
 }
 
@@ -982,6 +1097,8 @@ fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()> {
         tokens: &'a BTreeMap<String, TokenCfg>,
         usage: &'a BTreeMap<String, Usage>,
         dashboards: &'a BTreeMap<String, serde_json::Value>,
+        boards: &'a BTreeMap<String, serde_json::Value>,
+        board_defaults: &'a BTreeMap<String, String>,
     }
     let body = serde_json::to_vec_pretty(&Cached {
         settings: &snapshot.settings,
@@ -990,6 +1107,8 @@ fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()> {
         tokens: &snapshot.tokens,
         usage: &snapshot.usage,
         dashboards: &snapshot.dashboards,
+        boards: &snapshot.boards,
+        board_defaults: &snapshot.board_defaults,
     })?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
@@ -1150,6 +1269,33 @@ mod tests {
         assert_eq!(snapshot.usage_total("tok2", "2026-11-18").requests, 2);
         assert_eq!(snapshot.usage_total("tok1", "2026-11").requests, 2);
         assert_eq!(snapshot.usage_total("tok1", "2026-12").requests, 0);
+    }
+
+    #[test]
+    fn boards_are_per_node_and_defaults_are_per_node_too() {
+        let mut snapshot = Snapshot::default();
+        let layout = serde_json::json!({"version": 1, "widgets": []});
+        let encoded = serde_json::to_vec(&layout).unwrap();
+        assert!(apply_entry(&mut snapshot, "board.atlant.main", &encoded));
+        assert!(apply_entry(&mut snapshot, "board.zeus.main", &encoded));
+        // The same name on two nodes is two independent boards.
+        assert!(snapshot.boards.contains_key("atlant.main"));
+        assert!(snapshot.boards.contains_key("zeus.main"));
+        // Keeping the same value reports "no change".
+        assert!(!apply_entry(&mut snapshot, "board.atlant.main", &encoded));
+        let default = serde_json::to_vec("ops").unwrap();
+        assert!(apply_entry(&mut snapshot, "board_default.atlant", &default));
+        assert_eq!(
+            snapshot.board_defaults.get("atlant"),
+            Some(&"ops".to_string())
+        );
+        assert!(!snapshot.board_defaults.contains_key("zeus"));
+        assert!(remove_entry(&mut snapshot, "board.zeus.main"));
+        assert!(!snapshot.boards.contains_key("zeus.main"));
+        assert!(
+            snapshot.boards.contains_key("atlant.main"),
+            "other nodes are untouched"
+        );
     }
 
     #[test]
