@@ -567,8 +567,14 @@ REGISTRY.queue = {
         // peers), so one payload feeds both modes.
         const waiting = [];
         const running = [];
+        let queuedTotal = 0;
+        let runningTotal = 0;
         const collect = (live, node) => {
           if (!live) return;
+          const counts = live.counts || {};
+          // Server counts, not row lengths: a peer caps its list at 200 rows.
+          queuedTotal += typeof counts.waiting === "number" ? counts.waiting : (live.waiting || []).length;
+          runningTotal += typeof counts.running === "number" ? counts.running : (live.running || []).length;
           for (const row of live.waiting || []) waiting.push(decorate(row, node));
           for (const row of live.running || []) running.push(decorate(row, node));
         };
@@ -585,10 +591,12 @@ REGISTRY.queue = {
         }
         waiting.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
         running.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
-        const rows = waiting.concat(running).slice(0, limit);
+        // Serving rows first: with a deep queue the `limit` would otherwise cut
+        // exactly the requests the user wants to see moving.
+        const rows = running.concat(waiting).slice(0, limit);
         const head = `<div class="row" style="margin-bottom:4px">
-            <span class="pill">queued ${waiting.length}</span>
-            <span class="muted">·</span><span class="ok">running ${running.length}</span>
+            <span class="pill">queued ${queuedTotal}</span>
+            <span class="muted">·</span><span class="ok">running ${runningTotal}</span>
             <span class="muted">·</span><span class="muted">цвет = запрос (те же цвета в Routing)</span>
           </div>`;
         body.innerHTML = head + renderTable(self.columns, settings, rows, "очередь пуста: все запросы сразу получили слот");
@@ -1422,8 +1430,12 @@ async function pollUsage() {
   }
 }
 
+let fleetPolling = false;
 async function pollFleet() {
-  if (!needsFleet()) return;
+  // The fan-out can take ~1.5 s; the interval is 2 s, so a slow fleet must not
+  // stack a second poll on top of the first.
+  if (fleetPolling || !needsFleet()) return;
+  fleetPolling = true;
   try {
     const [queue, requests, engines] = await Promise.all([
       fetch("/api/fleet/queue", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
@@ -1435,6 +1447,8 @@ async function pollFleet() {
     if (engines) fleetEngines = engines;
   } catch (err) {
     /* keep the last fleet snapshot */
+  } finally {
+    fleetPolling = false;
   }
 }
 

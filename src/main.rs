@@ -2201,11 +2201,15 @@ impl Balancer {
             .lock()
             .map(|map| map.values().map(|p| p.snapshot()).collect())
             .unwrap_or_default();
+        let waiting_total = waiting.len();
         waiting.sort_by(|a, b| {
             let left = a.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0);
             let right = b.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0);
             right.total_cmp(&left)
         });
+        // A pathological backlog must not turn every 2 s poll into a megabyte:
+        // the board shows the oldest 200 and the true count travels separately.
+        waiting.truncate(200);
         let mut running = Vec::new();
         for backend in self.backends() {
             for row in self.live_store.snapshot(&backend.name) {
@@ -2220,6 +2224,7 @@ impl Balancer {
             "node": self.node_label(),
             "waiting": waiting,
             "running": running,
+            "counts": { "waiting": waiting_total, "running": running.len() },
         })
     }
 
