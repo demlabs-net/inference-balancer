@@ -3,6 +3,9 @@
 
 Usage: merge_config.py CURRENT.json NEW.json
 - keeps admin_password / dashboard_token / queue_timeout_s / shutdown_drain_s from CURRENT
+- keeps host-specific settings (trust_forwarded_for, local_overrides): whether a
+  node sits behind a proxy and which addresses only make sense on that host are
+  properties of the host, not of the repo config
 - if CURRENT has a literal backend api_key and /etc/inference-balancer.env is
   missing or empty, writes that key to the env file and leaves the new config's
   `${...}` placeholder in place
@@ -28,7 +31,7 @@ new = json.load(open(new_path))
 for secret in ("admin_password", "dashboard_token"):
     if cur.get(secret) and not new.get(secret):
         new[secret] = cur[secret]
-for runtime_key in ("queue_timeout_s", "shutdown_drain_s"):
+for runtime_key in ("queue_timeout_s", "shutdown_drain_s", "trust_forwarded_for", "local_overrides"):
     if runtime_key not in new and runtime_key in cur:
         new[runtime_key] = cur[runtime_key]
 
