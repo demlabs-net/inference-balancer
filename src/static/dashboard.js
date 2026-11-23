@@ -357,7 +357,7 @@ REGISTRY.engines = {
         ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
         <div class="kv" style="margin-top:2px">
           ${row("slots", `${e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy}/${slots}${e.nodes && e.nodes.length > 1 ? ` <span class="muted">· ${e.busy} in flight</span>` : ""}`, slots ? (e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy) / slots : null, (e.busy_max || e.busy) >= slots && slots > 0 ? "bad" : "")}
-          <div><span class="k">live tok/s</span> <b>${fmt(tokS, 1)}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
+          <div><span class="k">live tok/s</span> <b>${tokS > 0 ? fmt(tokS, 1) : (e.live_count > 0 ? "…" : "—")}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
           ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
           <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
           ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${e.live_count})</div>`}

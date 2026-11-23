@@ -1186,6 +1186,9 @@ struct Balancer {
     /// Those waiters with their identity, for the queue view (id → request).
     pending: Mutex<HashMap<u64, PendingRequest>>,
     pending_seq: AtomicU64,
+    /// Engines whose `/metrics` answers JSON instead of Prometheus (MTPLX):
+    /// fetching it every poll would pull hundreds of kilobytes per second.
+    metrics_json: StdRwLock<HashSet<String>>,
     /// Wakes queued waiters when a guard releases a slot.
     slot_freed: Arc<Notify>,
     /// vLLM/OpenAI backends: last rate sample and a light EMA, so a counter
@@ -1279,6 +1282,7 @@ impl Balancer {
             queued_here: AtomicU32::new(0),
             pending: Mutex::new(HashMap::new()),
             pending_seq: AtomicU64::new(0),
+            metrics_json: StdRwLock::new(HashSet::new()),
             slot_freed: Arc::new(Notify::new()),
             vllm_rate: RwLock::new(HashMap::new()),
             recent: Arc::new(Mutex::new(VecDeque::new())),
@@ -2552,16 +2556,35 @@ impl Balancer {
         // often have none, and the gate still works from proxy reservations.
         let mut text = String::new();
         let mut metrics_available = false;
-        if let Ok((code, _, body)) = self.fetch_bytes(backend, "/metrics", 5.0).await {
-            if (200..300).contains(&code) {
-                if let Ok(s) = String::from_utf8(body.to_vec()) {
-                    if s.contains("vllm:")
-                        || s.contains("lmstudio:")
-                        || s.contains("infernix_")
-                        || s.contains("tensorfold:")
-                    {
-                        text = s;
-                        metrics_available = true;
+        // MTPLX answers /metrics with a large JSON document (no Prometheus
+        // series at all): pulling it at the poll rate is hundreds of kilobytes
+        // a second for nothing. Remember such a backend and stop asking.
+        let json_metrics = {
+            let known = self.metrics_json.read().unwrap_or_else(|p| p.into_inner());
+            known.contains(&backend.name)
+        };
+        if !json_metrics {
+            if let Ok((code, _, body)) = self.fetch_bytes(backend, "/metrics", 5.0).await {
+                if (200..300).contains(&code) {
+                    if let Ok(s) = String::from_utf8(body.to_vec()) {
+                        if s.contains("vllm:")
+                            || s.contains("lmstudio:")
+                            || s.contains("infernix_")
+                            || s.contains("tensorfold:")
+                        {
+                            text = s;
+                            metrics_available = true;
+                        } else if s.trim_start().starts_with('{') {
+                            let mut known =
+                                self.metrics_json.write().unwrap_or_else(|p| p.into_inner());
+                            if known.insert(backend.name.clone()) {
+                                eprintln!(
+                                    "[balancer] {}: /metrics is JSON, not Prometheus — engine \
+                                     metrics off (kv unknown, rate from the proxy live rows)",
+                                    backend.name
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2768,15 +2791,24 @@ impl Balancer {
             gen_now = gen_now.max(out);
         }
         let live_requests = self.live_store.snapshot(&backend.name);
+        // An engine without Prometheus (MTPLX) reports no throughput and no
+        // running count: the proxy's own rows are then the only source.
+        let live_rows = live_requests.len() as u32;
+        let proxy_tok_s: f64 = live_requests
+            .iter()
+            .filter_map(|row| row.get("tok_s").and_then(Value::as_f64))
+            .sum();
+        let shown_tok_s = if tok_s > 0.0 { tok_s } else { proxy_tok_s };
+        let shown_running = running_u.max(live_rows);
         let mut detail = json!({
             "live": {
                 "state": if running_u > 0 { if slot_state == "reading" { "reading" } else { "generating" } } else { "idle" },
                 "queued": 0,
-                "running": running_u,
+                "running": shown_running,
                 "waiting": waiting.ceil().max(0.0) as u32,
                 "parallel": slots,
-                "outside_slots": running_u.saturating_sub(slots),
-                "tok_s": tok_s,
+                "outside_slots": shown_running.saturating_sub(slots),
+                "tok_s": shown_tok_s,
                 "prefill_tok_s_mean": prefill_tok_s,
                 "slots": slot_objs,
                 "requests": live_requests
@@ -2785,7 +2817,7 @@ impl Balancer {
             "vllm_model_ids": ids.clone(),
             "vllm": {
                 "metrics_available": metrics_available,
-                "kv_cache_usage": kv_usage,
+                "kv_cache_usage": if metrics_available { json!(kv_usage) } else { Value::Null },
                 "spec_draft_tokens": draft_tokens,
                 "spec_accepted_tokens": accepted,
                 "prefix_cache_queries": pc_queries,
