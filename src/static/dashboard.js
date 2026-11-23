@@ -162,6 +162,37 @@ function fmtBytes(value) {
   return Math.round(n / 1024) + "K";
 }
 
+/// The same request must look the same on every widget: the queue lists it with
+/// a colour chip and the routing lane is drawn in that colour. The hue is
+/// derived from the request id, so no state has to be shared between widgets.
+function requestColor(node, id) {
+  // Balancer + request id: ids are per balancer ("proxy-4" exists on all three),
+  // and two different requests must not share a colour.
+  const text = `${node || ""}:${id || ""}`;
+  // FNV-1a plus an avalanche step: sequential ids ("queue-2", "queue-3") must
+  // land on distant hues, not on neighbouring ones that all read as orange.
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, 0x5bd1e995) >>> 0;
+  hash ^= hash >>> 15;
+  return `hsl(${hash % 360} 72% 60%)`;
+}
+
+function requestChip(node, id) {
+  return `<i class="reqdot" style="background:${requestColor(node, id)}"></i>`;
+}
+
+function stateBadge(state) {
+  if (state === "queued") return `<span class="pill">queued</span>`;
+  if (state === "reading") return `<span class="warnc">prefill</span>`;
+  if (state === "decoding") return `<span class="ok">decode</span>`;
+  return `<span class="muted">${esc(state || "—")}</span>`;
+}
+
 /// One shape for local telemetry and for the fleet rows, so a card renders the
 /// same whether it came from `/api/dashboard` or `/api/fleet/engines`.
 function flatEngine(name, e, node) {
@@ -233,7 +264,7 @@ function mergeEngines(rows, localNode) {
   for (const row of rows) {
     const current = byName.get(row.name);
     if (!current) {
-      const live = [...(row.live || [])];
+      const live = (row.live || []).map((r) => ({ ...r, node: row.node || "" }));
       byName.set(row.name, {
         ...row,
         live,
@@ -254,7 +285,9 @@ function mergeEngines(rows, localNode) {
       const key = liveKey(request);
       if (current._liveKeys.has(key)) continue;
       current._liveKeys.add(key);
-      current.live.push(request);
+      // Remember which balancer reported the request: its colour key is
+      // `node:request_id`, the same one the queue chip uses.
+      current.live.push({ ...request, node: row.node || "" });
     }
     current.live_count = Math.max(current.live_count, current.live.length);
     current.tok_s = Math.max(current.tok_s || 0, row.tok_s || 0);
@@ -499,55 +532,66 @@ REGISTRY.chart = {
 
 REGISTRY.queue = {
   title: "Queue",
-  size: { w: 6, h: 4 },
-  describe: "proxy queue per balancer (local or the whole fleet) with slot pressure",
+  size: { w: 7, h: 5 },
+  describe: "current requests: who waits for a slot (queued) and what is already running — the colours match the routing lanes",
   columns: [
-    { key: "balancer", label: "balancer", render: (r) => `${esc(r.node)}${r.self ? ' <span class="pill up">this</span>' : ""}` },
-    { key: "queue", label: "queue", render: (r) => r.queue },
-    { key: "busy", label: "busy", render: (r) => `${r.busy}/${r.slots} ${bar(r.busy, r.slots || 1)}` },
-    { key: "nodes", label: "nodes", render: (r) => (r.backends == null ? "—" : r.backends) },
-    { key: "seen", label: "seen", cls: "muted", render: (r) => `${fmt(r.age, 0)}s` },
+    { key: "chip", label: "", render: (r) => requestChip(r.node, r.request_id) },
+    { key: "state", label: "state", render: (r) => stateBadge(r.state) },
+    { key: "client", label: "client", cls: "muted", render: (r) => esc(r.client) },
+    { key: "model", label: "model", cls: "muted", render: (r) => esc(r.model || "—") },
+    { key: "engine", label: "engine", render: (r) => esc(r.engine || "—") },
+    { key: "waited", label: "s", render: (r) => fmt(r.elapsed_s, 0) },
+    { key: "tps", label: "tok/s", render: (r) => (r.state === "queued" ? "—" : fmt(r.tok_s, 1)) },
+    { key: "node", label: "balancer", cls: "muted", render: (r) => esc(r.node || "—") },
   ],
   schema() {
     return [
       { key: "source", label: "source", type: "select", options: ["local", "all"], def: "local" },
-      { key: "limit", label: "rows", type: "number", def: 12 },
+      { key: "limit", label: "rows", type: "number", def: 14 },
       columnsSchema(this.columns),
     ];
   },
   mount(body, settings) {
     const source = settings.source || "local";
-    const limit = Math.max(3, Math.min(50, Number(settings.limit) || 12));
+    const limit = Math.max(3, Math.min(80, Number(settings.limit) || 14));
     const self = REGISTRY.queue;
+    const decorate = (row, node) => ({
+      ...row,
+      node,
+      client: row.user || row.ip || "anonymous",
+      model: row.model || "—",
+    });
     return {
-      update(d) {
-        if (source === "all" && fleetQueue) {
-          const own = fleetQueue.self || {};
-          const rows = [{
-            node: own.node || "—", self: true,
-            queue: own.queue_waiting ?? 0,
-            busy: (own.backends || []).reduce((n, b) => n + (b.busy || 0), 0),
-            slots: (own.backends || []).reduce((n, b) => n + (b.gate_slots || 0), 0),
-            backends: (own.backends || []).length,
-            age: 0,
-          }];
-          for (const peer of fleetQueue.peers || []) rows.push({
-            node: peer.node || peer.url || "—", self: false,
-            queue: peer.queue_waiting ?? 0,
-            busy: peer.busy ?? 0, slots: peer.slots ?? 0,
-            backends: peer.up_backends ?? 0, age: peer.seen_ago_s ?? 0,
-          });
-          body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет данных флота");
+      update() {
+        // `/api/fleet/queue` carries every balancer's own live snapshot (self and
+        // peers), so one payload feeds both modes.
+        const waiting = [];
+        const running = [];
+        const collect = (live, node) => {
+          if (!live) return;
+          for (const row of live.waiting || []) waiting.push(decorate(row, node));
+          for (const row of live.running || []) running.push(decorate(row, node));
+        };
+        const own = (fleetQueue && fleetQueue.self) || null;
+        if (own) {
+          collect(own.live, own.node);
+          if (source === "all") {
+            for (const peer of fleetQueue.peers || []) collect(peer.live, peer.node || peer.url);
+          }
+        }
+        if (!own) {
+          body.innerHTML = `<div class="muted">загружаю очередь…</div>`;
           return;
         }
-        // One engine: "queue" is what the engine itself holds, "nodes" makes no
-        // sense for a single backend, and the age is always now.
-        const rows = Object.entries(d.engines || {}).map(([name, e]) => ({
-          node: name, self: false, queue: e.queued ?? 0,
-          busy: e.busy ?? 0, slots: e.gate_slots ?? 0,
-          backends: null, age: 0,
-        }));
-        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "пусто");
+        waiting.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
+        running.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
+        const rows = waiting.concat(running).slice(0, limit);
+        const head = `<div class="row" style="margin-bottom:4px">
+            <span class="pill">queued ${waiting.length}</span>
+            <span class="muted">·</span><span class="ok">running ${running.length}</span>
+            <span class="muted">·</span><span class="muted">цвет = запрос (те же цвета в Routing)</span>
+          </div>`;
+        body.innerHTML = head + renderTable(self.columns, settings, rows, "очередь пуста: все запросы сразу получили слот");
       },
     };
   },
@@ -558,6 +602,7 @@ REGISTRY.live = {
   size: { w: 6, h: 4 },
   describe: "requests in flight right now, with the client behind each one",
   columns: [
+    { key: "chip", label: "", render: (r) => requestChip(r.node, r.request_id) },
     { key: "engine", label: "engine", render: (r) => `<b>${esc(r.engine)}</b>` },
     { key: "client", label: "client", cls: "muted", render: (r) => esc(r.client) },
     { key: "model", label: "model", cls: "muted", render: (r) => esc(r.model) },
@@ -583,6 +628,8 @@ REGISTRY.live = {
           const liveInfo = (e.metrics && e.metrics.live) || {};
           for (const request of (liveInfo.requests || [])) {
             rows.push({
+              request_id: request.request_id,
+              node: (d.health && d.health.node) || request.node || "",
               engine: name, model: request.model || "—",
               client: request.user || request.ip || "—",
               stage: request.state || "reading",
@@ -865,6 +912,7 @@ REGISTRY.routing = {
         if (body.clientWidth < 240) return;
         // Local or whole fleet, flattened to one shape.
         let engines;
+        const localNode = (d.health && d.health.node) || "";
         if (source === "all") {
           const fleet = fleetEngineRows();
           if (!fleet) {
@@ -883,6 +931,7 @@ REGISTRY.routing = {
           for (const request of (e.live || [])) {
             lanes.push({
               engine: name,
+              id: `${request.node || localNode}:${request.request_id}`,
               client: request.user || request.ip || "anonymous",
               stage: request.state === "decoding" ? "decode" : "prefill",
               tok_s: request.tok_s, prompt: request.prompt_tokens, generated: request.generated,
@@ -914,10 +963,13 @@ REGISTRY.routing = {
             const y0 = clientY.get(lane.client);
             const y1 = engineY.get(lane.engine);
             if (y1 == null) return "";
-            const color = lane.stage === "prefill" ? "#ffc857" : "#38d9f5";
+            // The lane wears the request's colour (the same chip the queue
+            // shows); the stage is the line style — dashed prefill, solid decode.
+            const color = requestColor(lane.id);
+            const dash = lane.stage === "prefill" ? ' stroke-dasharray="5 4"' : "";
             const cx = width * 0.45;
             return `<path class="lane${animate ? "" : " static"}" d="M ${Math.round(width * 0.22)} ${y0} C ${cx} ${y0}, ${cx} ${y1}, ${width - cardWidth - 8} ${y1}"
-              stroke="${color}" stroke-width="${lane.tok_s > 40 ? 2.4 : 1.6}" fill="none" opacity=".9"/>`;
+              stroke="${color}" stroke-width="${lane.tok_s > 40 ? 2.4 : 1.6}" fill="none" opacity=".9"${dash}/>`;
           }).join("");
 
         const clientLabels = clients.slice(0, maxClients).map((name) => {
@@ -958,8 +1010,9 @@ REGISTRY.routing = {
               ${engineCards}
             </svg>
             <div class="legend" style="margin-top:6px">
-              <span><i style="background:#ffc857"></i>prefill</span>
-              <span><i style="background:#38d9f5"></i>decode</span>
+              <span class="muted">цвет линии = запрос (как в Queue)</span>
+              <span><i style="background:#7f93ac"></i>пунктир — prefill</span>
+              <span><i style="background:#7f93ac"></i>сплошная — decode</span>
               ${idle ? '<span class="muted">нет активных запросов</span>' : ""}
             </div>
           </div>`;
@@ -977,8 +1030,8 @@ function defaultLayout() {
       settings: { columns: ["model", "engines", "tps", "slots", "hit"] } },
     { id: "engines", type: "engines", x: 0, y: 3, w: 7, h: 8, settings: { source: "all" } },
     { id: "chart-tps", type: "chart", x: 7, y: 3, w: 5, h: 4, settings: { metric: "tps" } },
-    { id: "queue", type: "queue", x: 7, y: 7, w: 5, h: 4,
-      settings: { source: "all", columns: ["balancer", "queue", "busy"] } },
+    { id: "queue", type: "queue", x: 7, y: 7, w: 5, h: 6,
+      settings: { source: "all", columns: ["chip", "state", "client", "model", "engine", "waited", "node"] } },
     { id: "routing", type: "routing", x: 0, y: 11, w: 7, h: 6,
       settings: { source: "all", clients: 5 } },
     { id: "usage", type: "usage", x: 7, y: 11, w: 5, h: 6,
@@ -1326,7 +1379,10 @@ async function pollDashboard() {
 /// only while a widget actually shows fleet data.
 function needsFleet() {
   for (const info of meta.values()) {
-    if (["queue", "requests", "engines", "routing"].includes(info.type)
+    // The queue view lists requests, and its rows live in `/api/fleet/queue`
+    // (self + peers) even in local mode.
+    if (info.type === "queue") return true;
+    if (["requests", "engines", "routing"].includes(info.type)
         && (info.settings.source || "local") === "all") return true;
   }
   return false;

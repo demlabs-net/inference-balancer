@@ -82,6 +82,9 @@
   object, canvas { width: 100%; display: block; }
   /* live numbers, bars and lanes */
   .bar { height: 5px; border-radius: 999px; background: #0a1019; border: 1px solid var(--line); overflow: hidden; }
+  /* A request keeps one colour across Queue, Live and Routing: a dot in the
+     table, the lane stroke on the board. */
+  .reqdot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; vertical-align: middle; box-shadow: 0 0 0 2px rgba(255,255,255,.05); }
   .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width .45s ease; }
   .bar.warn > i { background: linear-gradient(90deg, var(--amber), #ff8a5b); }
   .bar.bad > i { background: linear-gradient(90deg, var(--red), #ff8a5b); }

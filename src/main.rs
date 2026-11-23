@@ -1029,6 +1029,35 @@ struct LiveStore {
     by_backend: Mutex<HashMap<String, Vec<Arc<LiveRequest>>>>,
 }
 
+/// A request that has not been admitted to an engine yet. It has no backend,
+/// so the queue view shows who is asking and how long they have been waiting —
+/// the identity the routing board colours its lanes with.
+struct PendingRequest {
+    id: u64,
+    model: Option<String>,
+    user: Option<String>,
+    ip: Option<String>,
+    est_tokens: u32,
+    started: Instant,
+}
+
+impl PendingRequest {
+    fn snapshot(&self) -> Value {
+        json!({
+            "request_id": format!("queue-{}", self.id),
+            "state": "queued",
+            "model": self.model,
+            "user": self.user,
+            "ip": self.ip,
+            "prompt_tokens": self.est_tokens,
+            "generated": 0,
+            "tok_s": Value::Null,
+            "elapsed_s": self.started.elapsed().as_secs_f64(),
+            "approx": true,
+        })
+    }
+}
+
 impl LiveStore {
     fn register(
         self: &Arc<Self>,
@@ -1154,6 +1183,9 @@ struct Balancer {
     completed: Arc<AtomicU64>,
     /// Requests waiting in this proxy's own queue (no backend slot available).
     queued_here: AtomicU32,
+    /// Those waiters with their identity, for the queue view (id → request).
+    pending: Mutex<HashMap<u64, PendingRequest>>,
+    pending_seq: AtomicU64,
     /// Wakes queued waiters when a guard releases a slot.
     slot_freed: Arc<Notify>,
     /// vLLM/OpenAI backends: last rate sample and a light EMA, so a counter
@@ -1245,6 +1277,8 @@ impl Balancer {
             long_inflight: StdRwLock::new(long_inflight),
             completed: Arc::new(AtomicU64::new(0)),
             queued_here: AtomicU32::new(0),
+            pending: Mutex::new(HashMap::new()),
+            pending_seq: AtomicU64::new(0),
             slot_freed: Arc::new(Notify::new()),
             vllm_rate: RwLock::new(HashMap::new()),
             recent: Arc::new(Mutex::new(VecDeque::new())),
@@ -2158,6 +2192,37 @@ impl Balancer {
 
     /// Queue depth of every peer, fresh only. The queue widget's "all
     /// balancers" mode uses it and highlights the local node.
+    /// What this balancer is doing right now: the waiters (queue) and the
+    /// requests being served (live). One shape for the queue widget and the
+    /// routing board, which colours lanes by `request_id`.
+    fn live_snapshot(&self) -> Value {
+        let mut waiting: Vec<Value> = self
+            .pending
+            .lock()
+            .map(|map| map.values().map(|p| p.snapshot()).collect())
+            .unwrap_or_default();
+        waiting.sort_by(|a, b| {
+            let left = a.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0);
+            let right = b.get("elapsed_s").and_then(Value::as_f64).unwrap_or(0.0);
+            right.total_cmp(&left)
+        });
+        let mut running = Vec::new();
+        for backend in self.backends() {
+            for row in self.live_store.snapshot(&backend.name) {
+                let mut row = row;
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("engine".to_string(), Value::from(backend.name.clone()));
+                }
+                running.push(row);
+            }
+        }
+        json!({
+            "node": self.node_label(),
+            "waiting": waiting,
+            "running": running,
+        })
+    }
+
     fn peer_queue_snapshot(&self) -> Vec<Value> {
         let views = self.peer_views.lock().unwrap_or_else(|p| p.into_inner());
         let queues = self.peer_queue.read().unwrap_or_else(|p| p.into_inner());
@@ -4285,6 +4350,9 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
                 rows.iter()
                     .map(|r| {
                         json!({
+                            // The id keeps a request's colour stable across the
+                            // queue, the live list and the routing lanes.
+                            "request_id": r.get("request_id"),
                             "user": r.get("user"),
                             "ip": r.get("ip"),
                             "state": r.get("state"),
@@ -4439,16 +4507,86 @@ async fn fleet_queue(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let health = balancer.health().await;
+    // The queue view lists requests, not just their count: ask every peer for
+    // its own waiting/running rows with a short budget (the widget polls fast).
+    let peers_urls = balancer
+        .peers
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let auth = headers.get(header::AUTHORIZATION).cloned();
+    let me = balancer.node_label();
+    let fetches = peers_urls.into_iter().map(|url| {
+        let client = balancer.client.clone();
+        let auth = auth.clone();
+        let me = me.clone();
+        async move {
+            let mut request = client
+                .get(format!("{url}/api/live"))
+                .timeout(Duration::from_millis(1500));
+            if let Some(value) = auth {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            let live = match request.send().await {
+                Ok(response) => response.json::<Value>().await.ok(),
+                Err(_) => None,
+            };
+            // A peer answering with our own node name is this balancer itself.
+            match live {
+                Some(payload) => {
+                    let node = payload.get("node").and_then(Value::as_str).unwrap_or("");
+                    if node.is_empty() || node == me {
+                        None
+                    } else {
+                        Some(payload)
+                    }
+                }
+                None => None,
+            }
+        }
+    });
+    let peer_live: Vec<Value> = futures_util::future::join_all(fetches)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut peers = balancer.peer_queue_snapshot();
+    for peer in peers.iter_mut() {
+        let node = peer.get("node").and_then(Value::as_str).unwrap_or("");
+        if let Some(live) = peer_live
+            .iter()
+            .find(|l| l.get("node").and_then(Value::as_str) == Some(node))
+        {
+            if let Some(obj) = peer.as_object_mut() {
+                obj.insert("live".to_string(), live.clone());
+            }
+        }
+    }
     axum::Json(json!({
         "ok": true,
         "self": {
             "node": balancer.node_label(),
             "queue_waiting": health.get("queue_waiting").cloned().unwrap_or(Value::from(0)),
             "backends": health.get("backends").cloned().unwrap_or(Value::Null),
+            "live": balancer.live_snapshot(),
         },
-        "peers": balancer.peer_queue_snapshot(),
+        "peers": peers,
     }))
     .into_response()
+}
+
+/// This balancer's current requests: the queue (who waits, how long) and the
+/// live ones (who is served, on which engine). The queue widget lists them and
+/// the routing board colours lanes by the same `request_id`.
+async fn live_requests_api(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let mut body = balancer.live_snapshot();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    axum::Json(body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -7013,6 +7151,7 @@ async fn proxy_handler(
         req_model.as_deref(),
         need_vision,
         allowed.as_ref(),
+        Some(&ctx),
     )
     .await
     {
@@ -7077,6 +7216,7 @@ async fn proxy_handler(
                         req_model.as_deref(),
                         need_vision,
                         allowed.as_ref(),
+                        Some(&ctx),
                     )
                     .await
                     {
@@ -7117,6 +7257,7 @@ async fn proxy_handler(
                         req_model.as_deref(),
                         need_vision,
                         allowed.as_ref(),
+                        Some(&ctx),
                     )
                     .await
                     {
@@ -7153,6 +7294,7 @@ async fn proxy_handler(
                             req_model.as_deref(),
                             need_vision,
                             allowed.as_ref(),
+                            Some(&ctx),
                         ),
                     )
                     .await
@@ -7204,15 +7346,46 @@ impl Drop for TokenSlot {
 /// Counts requests parked in the proxy queue (waiting for a slot).
 struct QueueGuard {
     balancer: Arc<Balancer>,
+    /// Row in `pending`, so the dashboard can name the waiter (not just count it).
+    pending_id: Option<u64>,
 }
 impl QueueGuard {
-    fn enter(balancer: Arc<Balancer>) -> Self {
+    /// Count the waiter and remember who it is: what the queue view lists.
+    fn enter_pending(
+        balancer: Arc<Balancer>,
+        model: Option<&str>,
+        user: Option<&str>,
+        ip: Option<&str>,
+        est_tokens: u32,
+    ) -> Self {
+        let id = balancer.pending_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut map) = balancer.pending.lock() {
+            map.insert(
+                id,
+                PendingRequest {
+                    id,
+                    model: model.map(str::to_string),
+                    user: user.map(str::to_string),
+                    ip: ip.map(str::to_string),
+                    est_tokens,
+                    started: Instant::now(),
+                },
+            );
+        }
         balancer.queued_here.fetch_add(1, Ordering::AcqRel);
-        Self { balancer }
+        Self {
+            balancer,
+            pending_id: Some(id),
+        }
     }
 }
 impl Drop for QueueGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.pending_id {
+            if let Ok(mut map) = self.balancer.pending.lock() {
+                map.remove(&id);
+            }
+        }
         self.balancer.queued_here.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -7230,10 +7403,14 @@ async fn reserve_with_queue(
     model: Option<&str>,
     vision: bool,
 ) -> Option<(String, InflightGuard)> {
-    reserve_with_queue_with(balancer, key, est_tokens, exclude, model, vision, None).await
+    reserve_with_queue_with(
+        balancer, key, est_tokens, exclude, model, vision, None, None,
+    )
+    .await
 }
 
 /// The queued admission path with a token's backend allowlist.
+#[allow(clippy::too_many_arguments)]
 async fn reserve_with_queue_with(
     balancer: &Arc<Balancer>,
     key: Option<&str>,
@@ -7242,6 +7419,7 @@ async fn reserve_with_queue_with(
     model: Option<&str>,
     vision: bool,
     allow: Option<&HashSet<String>>,
+    ctx: Option<&RequestContext>,
 ) -> Option<(String, InflightGuard)> {
     if let Some(done) = balancer
         .try_reserve_for_with(key, est_tokens, exclude, model, vision, allow)
@@ -7249,7 +7427,15 @@ async fn reserve_with_queue_with(
     {
         return Some(done);
     }
-    let _queued = QueueGuard::enter(Arc::clone(balancer));
+    // Only now is the request really waiting: remember who waits and since when.
+    let (user, ip) = match ctx {
+        Some(ctx) => (
+            ctx.identity.user.as_deref(),
+            ctx.identity.client_ip.as_deref(),
+        ),
+        None => (None, None),
+    };
+    let _queued = QueueGuard::enter_pending(Arc::clone(balancer), model, user, ip, est_tokens);
     balancer
         .reserve_for_with(key, est_tokens, exclude, model, vision, allow)
         .await
@@ -7796,6 +7982,7 @@ async fn main() -> anyhow::Result<()> {
                 .delete(dashboard_delete),
         )
         .route("/api/fleet/queue", get(fleet_queue))
+        .route("/api/live", get(live_requests_api))
         .route("/api/fleet/engines", get(fleet_engines))
         // LM Studio compatibility: its SDK health check lists /api/v0/models.
         .route("/api/v0/models", get(lmstudio_models))
