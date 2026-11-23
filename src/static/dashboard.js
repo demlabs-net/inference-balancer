@@ -219,6 +219,60 @@ function flatEngine(name, e, node) {
   };
 }
 
+/// The fleet view must not repeat an engine per balancer: every balancer holds
+/// the same roster (the store is shared), so the same four engines showed up
+/// three times. Merge rows per engine, summing what each balancer keeps
+/// separately (its own slot reservations and queue) and taking the largest
+/// engine-level reading (throughput, KV, hardware) — that is the same number on
+/// every balancer.
+function mergeEngines(rows, localNode) {
+  // A request is served by one balancer, but engine-side telemetry can show the
+  // same in-flight row on every balancer: de-duplicate by id when merging lanes.
+  const liveKey = (r) => r.id || [r.state, r.started_at || r.at, r.prompt_tokens, r.user || r.ip].join("|");
+  const byName = new Map();
+  for (const row of rows) {
+    const current = byName.get(row.name);
+    if (!current) {
+      const live = [...(row.live || [])];
+      byName.set(row.name, {
+        ...row,
+        live,
+        live_count: live.length,
+        busy_max: row.busy || 0,
+        nodes: row.node ? [row.node] : [],
+        local_node: localNode || null,
+        _liveKeys: new Set(live.map(liveKey)),
+      });
+      continue;
+    }
+    if (row.node && !current.nodes.includes(row.node)) current.nodes.push(row.node);
+    current.busy += row.busy;
+    current.busy_max = Math.max(current.busy_max || 0, row.busy || 0);
+    current.queued += row.queued;
+    current.waiting += row.waiting;
+    for (const request of row.live || []) {
+      const key = liveKey(request);
+      if (current._liveKeys.has(key)) continue;
+      current._liveKeys.add(key);
+      current.live.push(request);
+    }
+    current.live_count = Math.max(current.live_count, current.live.length);
+    current.tok_s = Math.max(current.tok_s || 0, row.tok_s || 0);
+    current.gate_slots = Math.max(current.gate_slots || 0, row.gate_slots || 0);
+    for (const key of ["kv", "cache", "cpu", "gpu_util", "gpu_temp", "gpu_power",
+                       "ram_used", "ram_total", "swap_used", "swap_total", "vram_used", "vram_total"]) {
+      if (row[key] != null) current[key] = current[key] == null ? row[key] : Math.max(current[key], row[key]);
+    }
+    current.up = current.up || row.up;
+    current.enabled = current.enabled || row.enabled;
+    current.draining = current.draining || row.draining;
+    if (!current.error && row.error) current.error = row.error;
+  }
+  const out = Array.from(byName.values());
+  for (const row of out) delete row._liveKeys;
+  return out;
+}
+
 REGISTRY.engines = {
   title: "Engines",
   size: { w: 7, h: 7 },
@@ -265,9 +319,11 @@ REGISTRY.engines = {
           <span class="pill ${badge}">${badge}</span>
           ${e.cloud ? '<span class="pill">cloud</span>' : ""}
           <span class="muted" style="margin-left:auto">${esc(e.model || "—")}</span></div>
+        ${e.nodes && e.nodes.length ? `<div class="muted" style="margin:1px 0 3px">served by ${e.nodes
+          .map((n) => (n === e.local_node ? `<b>${esc(n)}</b>` : esc(n))).join(" · ")}</div>` : ""}
         ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
         <div class="kv" style="margin-top:2px">
-          ${row("slots", `${e.busy}/${slots}`, slots ? e.busy / slots : null, e.busy >= slots && slots > 0 ? "bad" : "")}
+          ${row("slots", `${e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy}/${slots}${e.nodes && e.nodes.length > 1 ? ` <span class="muted">· ${e.busy} in flight</span>` : ""}`, slots ? (e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy) / slots : null, (e.busy_max || e.busy) >= slots && slots > 0 ? "bad" : "")}
           <div><span class="k">live tok/s</span> <b>${fmt(tokS, 1)}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
           ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
           <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
@@ -292,7 +348,10 @@ REGISTRY.engines = {
             body.innerHTML = `<div class="muted">флот недоступен</div>`;
             return;
           }
-          rows = fleet.slice(0, limit).map((e) => flatEngine(e.name, e, e.node));
+          // Every balancer reports the same roster: one card per engine, with the
+          // balanceers that serve it listed on the card.
+          const flat = fleet.map((e) => flatEngine(e.name, e, e.node));
+          rows = mergeEngines(flat, fleetEngines && fleetEngines.node).slice(0, limit);
         } else {
           rows = Object.entries(d.engines || {}).map(([name, e]) => flatEngine(name, e, null));
         }
@@ -300,23 +359,7 @@ REGISTRY.engines = {
           body.innerHTML = `<div class="muted">нет узлов</div>`;
           return;
         }
-        if (source === "all") {
-          // Group by node so "4 engines on 3 balancers" reads as a topology.
-          const byNode = new Map();
-          for (const row of rows) {
-            if (!byNode.has(row.node)) byNode.set(row.node, []);
-            byNode.get(row.node).push(row);
-          }
-          body.innerHTML = Array.from(byNode.entries())
-            .map(([node, list]) => `<div class="nodegroup">
-                <div class="nodehead"><span class="pill up">${esc(node || "—")}</span>
-                  <span class="muted">${list.filter((e) => e.up).length}/${list.length} up</span></div>
-                ${list.map(card).join("")}
-              </div>`)
-            .join("");
-        } else {
-          body.innerHTML = rows.map(card).join("");
-        }
+        body.innerHTML = rows.map(card).join("");
       },
     };
   },
@@ -828,7 +871,8 @@ REGISTRY.routing = {
             body.innerHTML = `<div class="muted">флот недоступен</div>`;
             return;
           }
-          engines = fleet.map((e) => [`${e.node}·${e.name}`, flatEngine(e.name, e, e.node)]);
+          engines = mergeEngines(fleet.map((e) => flatEngine(e.name, e, e.node)),
+            fleetEngines && fleetEngines.node).map((e) => [e.name, e]);
         } else {
           engines = Object.entries(d.engines || {}).map(([name, e]) => [name, flatEngine(name, e, null)]);
         }

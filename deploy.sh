@@ -43,9 +43,9 @@ ssh "$HOST" "set -e
   done
   systemctl restart $UNIT
   # Startup waits for the store: NATS connect plus the first snapshot can take
-  # a good ten seconds, so poll instead of a fixed sleep (a premature check
-  # used to cause a bogus rollback).
-  for i in \$(seq 1 30); do
+  # half a minute when the first NATS server is slow, so poll generously instead
+  # of a fixed sleep — a 30 s window caused a bogus rollback.
+  for i in \$(seq 1 90); do
     code=\$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/healthz || true)
     [ \"\$code\" = 200 ] && [ \"\$(systemctl is-active $UNIT)\" = active ] && break
     sleep 1
