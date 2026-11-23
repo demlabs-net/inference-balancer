@@ -76,7 +76,7 @@
       "name": "Mira Mac Studio",
       "order": 3,
       "base_url": "http://10.0.44.4:8010",
-      "default_slots": 2,
+      "default_slots": 4,
       "kind": "vllm",
       "label": "qwen3.8-27b-lr",
       "max_context": 262144,
