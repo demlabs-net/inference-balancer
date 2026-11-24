@@ -1237,6 +1237,43 @@ struct Balancer {
     store: Option<Arc<store::Store>>,
 }
 
+/// Replace the engine's own in-flight rows with the ones this balancer proxied
+/// and return how many engine-native rows stayed unaccounted for.
+///
+/// An engine also sees requests the balancer never proxied — a peer balancer's
+/// traffic, or a client calling the engine directly. The engine's rows carry no
+/// client, so drawing them in Routing produced "anonymous" lanes; the count is
+/// kept in `engine_only` so a genuine bypass is still visible as a number.
+fn replace_engine_live(detail: &mut Option<Value>, live_rows: Vec<Value>) -> u64 {
+    let Some(detail) = detail.as_mut() else {
+        return 0;
+    };
+    let ours = live_rows.len() as u64;
+    let Some(map) = detail.as_object_mut() else {
+        return 0;
+    };
+    let engine_native = map
+        .get("live")
+        .and_then(|live| live.get("requests"))
+        .and_then(Value::as_array)
+        .map(|rows| rows.len() as u64)
+        .unwrap_or(0);
+    let unaccounted = engine_native.saturating_sub(ours);
+    match map.get_mut("live").and_then(Value::as_object_mut) {
+        Some(live) => {
+            live.insert("requests".to_string(), Value::Array(live_rows));
+            live.insert("engine_only".to_string(), json!(unaccounted));
+        }
+        None => {
+            map.insert(
+                "live".to_string(),
+                json!({"requests": Value::Array(live_rows), "engine_only": 0}),
+            );
+        }
+    }
+    unaccounted
+}
+
 impl Balancer {
     #[cfg(test)]
     fn new(cfg: Config) -> anyhow::Result<Arc<Self>> {
@@ -2446,26 +2483,10 @@ impl Balancer {
             }
         }
         // Our own in-flight rows carry the client identity; the engine's
-        // /metrics does not. Merge them in so the routing widget can draw
-        // client → engine lanes for Strata engines too.
-        if let Some(detail) = detail.as_mut() {
-            let live_rows = self.live_store.snapshot(&backend.name);
-            if !live_rows.is_empty() {
-                if let Some(map) = detail.as_object_mut() {
-                    match map.get_mut("live").and_then(Value::as_object_mut) {
-                        Some(live) => {
-                            live.insert("requests".to_string(), Value::Array(live_rows));
-                        }
-                        None => {
-                            map.insert(
-                                "live".to_string(),
-                                json!({"requests": Value::Array(live_rows)}),
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        // /metrics does not. Replace the engine list with ours *always* — even
+        // when we have none, so a peer's traffic never draws as an anonymous
+        // lane here (it has its own lane on the balancer that proxied it).
+        replace_engine_live(&mut detail, self.live_store.snapshot(&backend.name));
         let reported_context = status
             .get("context")
             .and_then(|c| c.get("max_positions"))
@@ -4444,6 +4465,9 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             "gpu_mem_total": gpu_mem_total,
             "load1": hw.get("load").and_then(|l| l.get("load1")),
             "live": requests,
+            // In-flight rows the engine reported but this balancer never
+            // proxied (a peer balancer's traffic, or a direct call).
+            "engine_only": live.get("engine_only"),
             "error": state.error,
         }));
     }
@@ -8177,6 +8201,74 @@ mod tests {
         let (name, guard) = balancer.try_reserve(key, 0, None).await?;
         drop(guard);
         Some(name)
+    }
+
+    /// A peer balancer's in-flight request is visible in the engine's own
+    /// /metrics, but this balancer never proxied it. It must not surface here
+    /// as a live row — Routing drew those as "anonymous" lanes — only as a
+    /// count (`engine_only`), and the engine's other live fields must survive.
+    #[test]
+    fn engine_native_rows_never_become_anonymous_live_rows() {
+        let mut detail = Some(json!({
+            "live": {
+                "running": 2,
+                "requests": [
+                    {"request_id": "61fe9d34a85e", "prompt_tokens": 81606},
+                    {"request_id": "0f915a73fc8c", "prompt_tokens": 40436}
+                ]
+            }
+        }));
+        let ours = vec![json!({
+            "request_id": "proxy-1", "user": "sales-0", "ip": "192.168.122.248"
+        })];
+        let unaccounted = replace_engine_live(&mut detail, ours);
+        assert_eq!(unaccounted, 1, "one engine row had no proxy row behind it");
+        let live = detail.as_ref().unwrap().get("live").unwrap();
+        assert_eq!(live.get("engine_only").and_then(Value::as_u64), Some(1));
+        assert_eq!(live.get("running").and_then(Value::as_u64), Some(2));
+        let rows = live
+            .get("requests")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("user").and_then(Value::as_str), Some("sales-0"));
+        assert!(rows
+            .iter()
+            .all(|r| r.get("user").is_some() || r.get("ip").is_some()));
+    }
+
+    /// With no proxied rows at all (every request came through a peer), the
+    /// engine's rows are dropped and only counted.
+    #[test]
+    fn engine_native_rows_are_dropped_when_nothing_was_proxied_here() {
+        let mut detail = Some(json!({"live": {"requests": [{"request_id": "native-1"}]}}));
+        let unaccounted = replace_engine_live(&mut detail, Vec::new());
+        assert_eq!(unaccounted, 1);
+        let live = detail.as_ref().unwrap().get("live").unwrap();
+        assert_eq!(
+            live.get("requests").and_then(Value::as_array).map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(live.get("engine_only").and_then(Value::as_u64), Some(1));
+    }
+
+    /// An engine that reported no live block gains ours instead of panicking,
+    /// and its other sections are left alone.
+    #[test]
+    fn missing_live_block_gains_our_rows() {
+        let mut detail = Some(json!({"hardware": {"cpu": 3}}));
+        replace_engine_live(
+            &mut detail,
+            vec![json!({"request_id": "proxy-2", "user": "mgmt"})],
+        );
+        let live = detail.as_ref().unwrap().get("live").unwrap();
+        assert_eq!(
+            live.get("requests").and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(live.get("engine_only").and_then(Value::as_u64), Some(0));
+        assert!(detail.as_ref().unwrap().get("hardware").is_some());
     }
 
     #[tokio::test]

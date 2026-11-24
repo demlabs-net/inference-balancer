@@ -234,6 +234,9 @@ function flatEngine(name, e, node) {
     stage: live.state || e.stage || null,
     live_count: (live.requests || e.live || []).length,
     live: live.requests || e.live || [],
+    // Rows the engine itself reports that this balancer never proxied: a peer
+    // balancer's request (it draws its own lane there) or a direct call.
+    engine_only: num(live.engine_only, e.engine_only) || 0,
     kv: num(vllm.kv_cache_usage, e.kv),
     cache: queries && queries > 0 && hits != null ? hits / queries : num(e.cache),
     cpu,
@@ -270,6 +273,7 @@ function mergeEngines(rows, localNode) {
         live,
         live_count: live.length,
         busy_max: row.busy || 0,
+        engine_only: row.engine_only || 0,
         nodes: row.node ? [row.node] : [],
         local_node: localNode || null,
         _liveKeys: new Set(live.map(liveKey)),
@@ -290,6 +294,9 @@ function mergeEngines(rows, localNode) {
       current.live.push({ ...request, node: row.node || "" });
     }
     current.live_count = Math.max(current.live_count, current.live.length);
+    // Each balancer reports the rows it did NOT proxy; the same foreign request
+    // is seen by every balancer, so take the largest count, not the sum.
+    current.engine_only = Math.max(current.engine_only || 0, row.engine_only || 0);
     current.tok_s = Math.max(current.tok_s || 0, row.tok_s || 0);
     current.gate_slots = Math.max(current.gate_slots || 0, row.gate_slots || 0);
     for (const key of ["kv", "cache", "cpu", "gpu_util", "gpu_temp", "gpu_power",
@@ -360,6 +367,7 @@ REGISTRY.engines = {
           <div><span class="k">live tok/s</span> <b>${tokS > 0 ? fmt(tokS, 1) : (e.live_count > 0 ? "…" : "—")}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
           ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
           <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
+          ${e.engine_only > 0 ? `<div><span class="k">вне балансера</span> ${e.engine_only} <span class="muted" title="движок видит запросы, которых не проксировал этот балансер: трафик другого балансера или прямой вызов мимо гейта">ⓘ</span></div>` : ""}
           ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${e.live_count})</div>`}
           ${e.cpu == null ? "" : row("cpu", `${Math.round(e.cpu)}%`, e.cpu / 100, e.cpu >= 90 ? "bad" : e.cpu >= 70 ? "warn" : "")}
           ${e.ram_total ? row("ram", `${fmtBytes(e.ram_used)}/${fmtBytes(e.ram_total)}`, ramRatio, ramRatio >= 0.92 ? "bad" : ramRatio >= 0.8 ? "warn" : "") : ""}
@@ -937,10 +945,14 @@ REGISTRY.routing = {
         const lanes = [];
         for (const [name, e] of engines) {
           for (const request of (e.live || [])) {
+            // Only lanes we can attribute: the backend reports its own proxied
+            // rows. An engine-native row with no client/ip would otherwise draw
+            // as an "anonymous" lane for traffic a peer balancer proxied.
+            if (!request.user && !request.ip) continue;
             lanes.push({
               engine: name,
               id: `${request.node || localNode}:${request.request_id}`,
-              client: request.user || request.ip || "anonymous",
+              client: request.user || request.ip,
               stage: request.state === "decoding" ? "decode" : "prefill",
               tok_s: request.tok_s, prompt: request.prompt_tokens, generated: request.generated,
             });
