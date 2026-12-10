@@ -1,0 +1,280 @@
+[
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 2000,
+  "clients": 1,
+  "prompt_tokens": 3593,
+  "decode_med": 33.8,
+  "ttft_med": 0.72,
+  "aggregate_med": 27.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     33.9
+    ],
+    "ttft": [
+     0.74
+    ],
+    "aggregate": 27.1,
+    "prompt_tokens": 3593
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     33.8
+    ],
+    "ttft": [
+     0.7
+    ],
+    "aggregate": 27.3,
+    "prompt_tokens": 3540
+   }
+  ]
+ },
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 2000,
+  "clients": 4,
+  "prompt_tokens": 3562,
+  "decode_med": 23.7,
+  "ttft_med": 1.86,
+  "aggregate_med": 64.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     22.3,
+     20.8,
+     25.2,
+     27.4
+    ],
+    "ttft": [
+     1.58,
+     1.24,
+     2.14,
+     2.5
+    ],
+    "aggregate": 64.3,
+    "prompt_tokens": 3562
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     22.2,
+     20.6,
+     27.3,
+     25.0
+    ],
+    "ttft": [
+     1.59,
+     1.23,
+     2.52,
+     2.14
+    ],
+    "aggregate": 64.0,
+    "prompt_tokens": 3566
+   }
+  ]
+ },
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 2000,
+  "clients": 8,
+  "prompt_tokens": 3571,
+  "decode_med": 16.8,
+  "ttft_med": 3.17,
+  "aggregate_med": 84.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     12.9,
+     16.3,
+     23.5,
+     13.4,
+     14.7,
+     17.2,
+     19.4,
+     21.7
+    ],
+    "ttft": [
+     1.24,
+     2.99,
+     5.01,
+     1.58,
+     2.28,
+     3.34,
+     4.04,
+     4.61
+    ],
+    "aggregate": 84.8,
+    "prompt_tokens": 3571
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     12.9,
+     13.5,
+     14.8,
+     16.4,
+     19.6,
+     17.3,
+     21.9,
+     23.5
+    ],
+    "ttft": [
+     1.24,
+     1.58,
+     2.28,
+     3.0,
+     4.05,
+     3.34,
+     4.61,
+     4.97
+    ],
+    "aggregate": 85.1,
+    "prompt_tokens": 3526
+   }
+  ]
+ },
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 9000,
+  "clients": 1,
+  "prompt_tokens": 15805,
+  "decode_med": 33.8,
+  "ttft_med": 3.12,
+  "aggregate_med": 16.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     33.7
+    ],
+    "ttft": [
+     3.13
+    ],
+    "aggregate": 16.1,
+    "prompt_tokens": 15805
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     33.8
+    ],
+    "ttft": [
+     3.12
+    ],
+    "aggregate": 16.2,
+    "prompt_tokens": 15852
+   }
+  ]
+ },
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 9000,
+  "clients": 4,
+  "prompt_tokens": 15776,
+  "decode_med": 17.8,
+  "ttft_med": 8.88,
+  "aggregate_med": 26.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     14.7,
+     20.7,
+     11.0,
+     27.4
+    ],
+    "ttft": [
+     7.82,
+     9.9,
+     5.43,
+     11.24
+    ],
+    "aggregate": 26.1,
+    "prompt_tokens": 15776
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     14.8,
+     11.0,
+     27.8,
+     20.9
+    ],
+    "ttft": [
+     7.84,
+     5.43,
+     11.28,
+     9.95
+    ],
+    "aggregate": 26.1,
+    "prompt_tokens": 15920
+   }
+  ]
+ },
+ {
+  "tag": "spark-baseline-20261210",
+  "tokens": 9000,
+  "clients": 8,
+  "prompt_tokens": 15644,
+  "decode_med": 8.8,
+  "ttft_med": 14.46,
+  "aggregate_med": 29.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     5.0,
+     6.6,
+     5.7,
+     7.8,
+     24.9,
+     9.8,
+     19.2,
+     13.3
+    ],
+    "ttft": [
+     5.48,
+     10.47,
+     7.96,
+     12.95,
+     22.41,
+     15.81,
+     21.04,
+     18.6
+    ],
+    "aggregate": 29.3,
+    "prompt_tokens": 15644
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     5.0,
+     6.5,
+     5.7,
+     7.9,
+     24.7,
+     9.8,
+     18.9,
+     13.2
+    ],
+    "ttft": [
+     5.48,
+     10.43,
+     7.93,
+     13.29,
+     22.42,
+     15.79,
+     21.04,
+     18.6
+    ],
+    "aggregate": 29.2,
+    "prompt_tokens": 15939
+   }
+  ]
+ }
+]

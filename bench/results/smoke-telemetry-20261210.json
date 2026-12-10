@@ -1,0 +1,24 @@
+[
+ {
+  "tag": "smoke",
+  "tokens": 1000,
+  "clients": 1,
+  "prompt_tokens": 1852,
+  "decode_med": 31.2,
+  "ttft_med": 0.39,
+  "aggregate_med": 23.1,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     31.2
+    ],
+    "ttft": [
+     0.39
+    ],
+    "aggregate": 23.1,
+    "prompt_tokens": 1852
+   }
+  ]
+ }
+]
