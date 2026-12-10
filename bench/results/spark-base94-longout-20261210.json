@@ -1,0 +1,158 @@
+[
+ {
+  "tag": "spark-base94-longout-20261210",
+  "tokens": 2000,
+  "clients": 1,
+  "prompt_tokens": 3539,
+  "decode_med": 33.2,
+  "ttft_med": 1.15,
+  "aggregate_med": 29.9,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     33.1
+    ],
+    "ttft": [
+     1.69
+    ],
+    "aggregate": 28.3,
+    "prompt_tokens": 3539
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     33.3
+    ],
+    "ttft": [
+     0.61
+    ],
+    "aggregate": 31.5,
+    "prompt_tokens": 3531
+   }
+  ]
+ },
+ {
+  "tag": "spark-base94-longout-20261210",
+  "tokens": 2000,
+  "clients": 4,
+  "prompt_tokens": 3606,
+  "decode_med": 28.9,
+  "ttft_med": 3.29,
+  "aggregate_med": 69.2,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     30.4,
+     28.2,
+     20.9,
+     29.3
+    ],
+    "ttft": [
+     4.28,
+     4.28,
+     1.47,
+     4.28
+    ],
+    "aggregate": 65.5,
+    "prompt_tokens": 3606
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     31.1,
+     24.1,
+     31.9,
+     27.1
+    ],
+    "ttft": [
+     2.88,
+     1.27,
+     2.87,
+     1.74
+    ],
+    "aggregate": 72.8,
+    "prompt_tokens": 3569
+   }
+  ]
+ },
+ {
+  "tag": "spark-base94-longout-20261210",
+  "tokens": 9000,
+  "clients": 1,
+  "prompt_tokens": 15824,
+  "decode_med": 33.7,
+  "ttft_med": 4.43,
+  "aggregate_med": 21.4,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     33.7
+    ],
+    "ttft": [
+     6.23
+    ],
+    "aggregate": 17.2,
+    "prompt_tokens": 15824
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     33.7
+    ],
+    "ttft": [
+     2.62
+    ],
+    "aggregate": 25.7,
+    "prompt_tokens": 15737
+   }
+  ]
+ },
+ {
+  "tag": "spark-base94-longout-20261210",
+  "tokens": 9000,
+  "clients": 4,
+  "prompt_tokens": 15853,
+  "decode_med": 20.8,
+  "ttft_med": 16.73,
+  "aggregate_med": 35.7,
+  "rows": [
+   {
+    "round": 0,
+    "per_req_decode": [
+     16.8,
+     32.0,
+     11.6,
+     23.2
+    ],
+    "ttft": [
+     17.89,
+     26.3,
+     10.89,
+     24.29
+    ],
+    "aggregate": 30.6,
+    "prompt_tokens": 15853
+   },
+   {
+    "round": 1,
+    "per_req_decode": [
+     25.8,
+     31.3,
+     17.4,
+     14.2
+    ],
+    "ttft": [
+     14.48,
+     15.95,
+     10.28,
+     5.52
+    ],
+    "aggregate": 40.8,
+    "prompt_tokens": 15950
+   }
+  ]
+ }
+]
