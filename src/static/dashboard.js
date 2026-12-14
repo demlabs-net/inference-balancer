@@ -128,6 +128,23 @@ function columnsSchema(all, extra) {
   };
 }
 
+/// Client-facing model aliases (`auto-big`, `auto-medium`) are what the agents
+/// ask for; the dashboard shows the backend's display label — the full model
+/// name with its quantization. One model must read the same in every widget.
+let modelLabels = new Map();
+function rememberModels(models) {
+  const next = new Map();
+  for (const group of models || []) {
+    if (!group || !group.label) continue;
+    next.set(group.label, group.label);
+    for (const name of group.models || []) next.set(name, group.label);
+  }
+  modelLabels = next;
+}
+function modelName(name) {
+  return (name && modelLabels.get(name)) || name || "—";
+}
+
 REGISTRY.models = {
   title: "Models",
   size: { w: 12, h: 3 },
@@ -135,11 +152,22 @@ REGISTRY.models = {
   columns: [
     { key: "model", label: "model", render: (r) => `<b>${esc(r.label)}</b>` },
     { key: "engines", label: "engines", cls: "muted", render: (r) => esc((r.engines || []).join(", ") || "—") },
-    { key: "tps", label: "tok/s", render: (r) => r.tps ? fmt(r.tps, 1) : "—" },
+    { key: "tps", label: "tok/s", render: (r) => r.tps ? fmt(r.tps, 1) : (r.busy > 0 ? `<span class="loader"></span><span class="dots"><i></i><i></i><i></i></span>` : "—") },
     { key: "slots", label: "busy", render: (r) => `${r.busy ?? 0}/${r.capacity ?? 0} ${bar(r.busy ?? 0, r.capacity ?? 0)}` },
     { key: "queue", label: "queue", render: (r) => r.waiting ?? 0 },
     { key: "ctx", label: "ctx", cls: "muted", render: (r) => r.max_context ? Math.round(r.max_context / 1024) + "K" : "—" },
-    { key: "hit", label: "hit", render: (r) => (r.hit && r.hit.value != null ? `<span class="${r.hit.value > 0.6 ? "ok" : r.hit.value > 0.2 ? "warnc" : ""}">${pct(r.hit.value)}</span>` : "—") },
+    { key: "hit", label: "hit", render: (r) => {
+      if (!r.hit || r.hit.value == null) return "—";
+      // "hit" means different things per engine: vLLM publishes lifetime
+      // prefix-cache counters (they restart with the engine and climb back),
+      // Strata publishes per-request expert-cache hit rates (last requests).
+      const hint = r.hit.kind === "prefix"
+        ? "prefix-кэш, за всё время с запуска движка (после рестарта растёт с нуля)"
+        : r.hit.kind === "expert"
+          ? "expert-кэш, среднее по последним 12 запросам"
+          : "смешанный показатель кэша по узлам модели";
+      return `<span class="${r.hit.value > 0.6 ? "ok" : r.hit.value > 0.2 ? "warnc" : ""}" title="${esc(hint)}">${pct(r.hit.value)}</span>`;
+    } },
   ],
   schema() { return [columnsSchema(this.columns)]; },
   mount(body, settings) {
@@ -193,6 +221,40 @@ function stateBadge(state) {
   return `<span class="muted">${esc(state || "—")}</span>`;
 }
 
+/// A request that has been admitted but has no measured rate yet is in a stage,
+/// not at "0.0 tok/s": prefill (reading the prompt), the first decode step, or
+/// waiting for a slot. The widget shows that stage instead of a fake zero.
+function stageWord(stage) {
+  if (stage === "reading") return "prefill";
+  if (stage === "generating") return "decode";
+  if (stage === "queued") return "queued";
+  return "busy";
+}
+
+function stageLoader(stage, label) {
+  const word = label || stageWord(stage);
+  const cls = stage === "reading" ? "prefill" : stage === "generating" ? "decode" : "queued";
+  const color = cls === "prefill" ? "warnc" : cls === "decode" ? "ok" : "muted";
+  // The dots sit inside the coloured span so they inherit the stage colour.
+  return `<span class="loader ${cls}"></span><span class="${color}"> ${word}<span class="dots"><i></i><i></i><i></i></span></span>`;
+}
+
+/// Engine throughput for one engine block. Strata 0.1.70 reports a null
+/// aggregate while a fresh prefill resets its window (`state: "reading"`), yet
+/// the decoding slots still publish their own rates: the sum is then the honest
+/// reading. An engine-published aggregate wins whenever it is positive, so a
+/// vLLM node (which has no per-slot rows) is unaffected.
+function liveTokS(live) {
+  const own = live && typeof live.tok_s === "number" && Number.isFinite(live.tok_s) ? live.tok_s : null;
+  if (own != null && own > 0) return own;
+  let sum = 0;
+  for (const slot of (live && live.slots) || []) {
+    if (typeof slot.tok_s === "number" && Number.isFinite(slot.tok_s)) sum += slot.tok_s;
+  }
+  if (sum > 0) return sum;
+  return own;
+}
+
 /// One shape for local telemetry and for the fleet rows, so a card renders the
 /// same whether it came from `/api/dashboard` or `/api/fleet/engines`.
 function flatEngine(name, e, node) {
@@ -216,6 +278,7 @@ function flatEngine(name, e, node) {
   };
   const queries = num(vllm.prefix_cache_queries);
   const hits = num(vllm.prefix_cache_hits);
+  const busyNow = num(e.busy_max, e.busy) || 0;
   return {
     name: name || e.name,
     node: node || null,
@@ -230,8 +293,20 @@ function flatEngine(name, e, node) {
     gate_slots: num(e.gate_slots) || 0,
     queued: num(e.queued) || 0,
     waiting: num(e.waiting) || 0,
-    tok_s: num(live.tok_s, e.tok_s),
-    stage: live.state || e.stage || null,
+    tok_s: liveTokS(live) ?? num(e.tok_s),
+    // An engine without per-request telemetry (MTPLX) reports `idle` even
+    // while it serves: the proxy's own rows then say whether it prefills or
+    // decodes. An engine-reported stage wins whenever it is not idle.
+    stage: live.state && live.state !== "idle"
+      ? live.state
+      : (e.stage && e.stage !== "idle"
+        ? e.stage
+        : (live.requests || e.live || []).length
+          ? ((live.requests || e.live || []).some((r) => r.state === "reading") ? "reading" : "generating")
+          // A slot is reserved but the engine has not sent response headers
+          // yet (MTPLX buffers them until its first token): the request can
+          // only be reading its prompt, so "prefill" is the honest stage.
+          : (busyNow > 0 ? "reading" : null)),
     live_count: (live.requests || e.live || []).length,
     live: live.requests || e.live || [],
     // Rows the engine itself reports that this balancer never proxied: a peer
@@ -263,6 +338,10 @@ function mergeEngines(rows, localNode) {
   // A request is served by one balancer, but engine-side telemetry can show the
   // same in-flight row on every balancer: de-duplicate by id when merging lanes.
   const liveKey = (r) => r.id || [r.state, r.started_at || r.at, r.prompt_tokens, r.user || r.ip].join("|");
+  // Engines without their own per-request telemetry (MTPLX) derive the stage
+  // from the proxy rows, so the stage differs per balancer: an active stage on
+  // any balancer must win over another balancer's idle.
+  const stageRank = (s) => (s === "generating" ? 3 : s === "reading" ? 2 : s === "idle" ? 1 : 0);
   const byName = new Map();
   for (const row of rows) {
     const current = byName.get(row.name);
@@ -283,6 +362,7 @@ function mergeEngines(rows, localNode) {
     if (row.node && !current.nodes.includes(row.node)) current.nodes.push(row.node);
     current.busy += row.busy;
     current.busy_max = Math.max(current.busy_max || 0, row.busy || 0);
+    if (stageRank(row.stage) > stageRank(current.stage)) current.stage = row.stage;
     current.queued += row.queued;
     current.waiting += row.waiting;
     for (const request of row.live || []) {
@@ -348,6 +428,11 @@ REGISTRY.engines = {
       const badge = !e.enabled ? "disabled" : e.draining ? "drain" : e.up ? "up" : "down";
       const tokS = e.tok_s || 0;
       const slots = e.gate_slots || 0;
+      const inflight = (e.busy_max ?? e.busy) || 0;
+      // An engine can be working with no measured rate yet (prefill, first
+      // decode step, or traffic this balancer did not proxy). The stage is the
+      // honest reading then — a "0.0" would say "idle" and be wrong.
+      const pending = tokS <= 0 && (e.live_count > 0 || inflight > 0);
       const stage = e.stage === "reading" ? "prefill" : e.stage === "generating" || e.live_count > 0 ? "generate" : "idle";
       const tempCls = e.gpu_temp == null ? "" : e.gpu_temp >= 80 ? "bad" : e.gpu_temp >= 65 ? "warnc" : "ok";
       const ramRatio = e.ram_total ? e.ram_used / e.ram_total : null;
@@ -358,13 +443,13 @@ REGISTRY.engines = {
         <div class="row"><span class="name">${esc(e.name)}</span>
           <span class="pill ${badge}">${badge}</span>
           ${e.cloud ? '<span class="pill">cloud</span>' : ""}
-          <span class="muted" style="margin-left:auto">${esc(e.model || "—")}</span></div>
+          <span class="muted" style="margin-left:auto">${esc(e.label || e.model || "—")}</span></div>
         ${e.nodes && e.nodes.length ? `<div class="muted" style="margin:1px 0 3px">served by ${e.nodes
           .map((n) => (n === e.local_node ? `<b>${esc(n)}</b>` : esc(n))).join(" · ")}</div>` : ""}
         ${compact ? "" : `<div class="muted" style="margin:2px 0 4px">${esc(e.engine || "—")}${e.label ? " · " + esc(e.label) : ""}</div>`}
         <div class="kv" style="margin-top:2px">
-          ${row("slots", `${e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy}/${slots}${e.nodes && e.nodes.length > 1 ? ` <span class="muted">· ${e.busy} in flight</span>` : ""}`, slots ? (e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy) / slots : null, (e.busy_max || e.busy) >= slots && slots > 0 ? "bad" : "")}
-          <div><span class="k">live tok/s</span> <b>${tokS > 0 ? fmt(tokS, 1) : (e.live_count > 0 ? "…" : "—")}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
+          ${row("slots", `${e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy}/${slots}${e.nodes && e.nodes.length > 1 ? ` <span class="muted">· ${e.busy_max || 0} in flight</span>` : ""}`, slots ? (e.nodes && e.nodes.length > 1 ? (e.busy_max || 0) : e.busy) / slots : null, (e.busy_max || e.busy) >= slots && slots > 0 ? "bad" : "")}
+          <div><span class="k">live tok/s</span> <b>${tokS > 0 ? fmt(tokS, 1) : (pending ? stageLoader(e.stage) : "—")}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
           ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
           <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
           ${e.engine_only > 0 ? `<div><span class="k">вне балансера</span> ${e.engine_only} <span class="muted" title="движок видит запросы, которых не проксировал этот балансер: трафик другого балансера или прямой вызов мимо гейта">ⓘ</span></div>` : ""}
@@ -432,15 +517,17 @@ REGISTRY.chart = {
     const sample = (d) => {
       const points = new Map();
       for (const [name, e] of Object.entries(d.engines || {})) {
-        const hw = (e.metrics && e.metrics.hardware) || {};
-        const liveInfo = (e.metrics && e.metrics.live) || {};
+        // One normalisation (flatEngine) for every widget: the Mac sidecar's
+        // GiB-shaped memory block and Strata's null tok_s must read the same
+        // here as on the engine card.
+        const fe = flatEngine(name, e, null);
         let value = 0;
-        if (metric === "tps") value = Number(liveInfo.tok_s) || 0;
-        else if (metric === "queue") value = Number(e.queued) || 0;
-        else if (metric === "busy") value = Number(e.busy) || 0;
-        else if (metric === "temp") value = Number(hw.gpu_temp) || 0;
-        else if (metric === "cpu") value = Number(hw.cpu) || 0;
-        else if (metric === "mem") value = Number(hw.ram_used) || 0;
+        if (metric === "tps") value = fe.tok_s || 0;
+        else if (metric === "queue") value = fe.queued || 0;
+        else if (metric === "busy") value = fe.busy || 0;
+        else if (metric === "temp") value = fe.gpu_temp || 0;
+        else if (metric === "cpu") value = fe.cpu || 0;
+        else if (metric === "mem") value = fe.ram_used || 0;
         points.set(name, value);
       }
       return points;
@@ -525,6 +612,11 @@ REGISTRY.chart = {
 
     return {
       update(d) {
+        // A backend removed from the roster must not keep a dead flat line in
+        // the legend forever.
+        for (const name of Array.from(history.keys())) {
+          if (!Object.prototype.hasOwnProperty.call(d.engines || {}, name)) history.delete(name);
+        }
         for (const [name, value] of sample(d)) {
           const series = history.get(name) || [];
           series.push(value);
@@ -546,10 +638,14 @@ REGISTRY.queue = {
     { key: "chip", label: "", render: (r) => requestChip(r.node, r.request_id) },
     { key: "state", label: "state", render: (r) => stateBadge(r.state) },
     { key: "client", label: "client", cls: "muted", render: (r) => esc(r.client) },
-    { key: "model", label: "model", cls: "muted", render: (r) => esc(r.model || "—") },
+    { key: "model", label: "model", cls: "muted", render: (r) => esc(modelName(r.model)) },
     { key: "engine", label: "engine", render: (r) => esc(r.engine || "—") },
     { key: "waited", label: "s", render: (r) => fmt(r.elapsed_s, 0) },
-    { key: "tps", label: "tok/s", render: (r) => (r.state === "queued" ? "—" : fmt(r.tok_s, 1)) },
+    { key: "tps", label: "tok/s", render: (r) => (r.state === "queued"
+      ? "—"
+      : (typeof r.tok_s === "number" && r.tok_s > 0
+        ? fmt(r.tok_s, 1)
+        : `<span class="loader ${r.state === "decoding" ? "decode" : "prefill"}"></span>`)) },
     { key: "node", label: "balancer", cls: "muted", render: (r) => esc(r.node || "—") },
   ],
   schema() {
@@ -621,11 +717,13 @@ REGISTRY.live = {
     { key: "chip", label: "", render: (r) => requestChip(r.node, r.request_id) },
     { key: "engine", label: "engine", render: (r) => `<b>${esc(r.engine)}</b>` },
     { key: "client", label: "client", cls: "muted", render: (r) => esc(r.client) },
-    { key: "model", label: "model", cls: "muted", render: (r) => esc(r.model) },
+    { key: "model", label: "model", cls: "muted", render: (r) => esc(modelName(r.model)) },
     { key: "stage", label: "stage", render: (r) => `<span class="${r.stage === "reading" ? "warnc" : "ok"}">${r.stage === "reading" ? "prefill" : "decode"}</span>` },
     { key: "prompt", label: "prompt", render: (r) => r.prompt ?? "—" },
     { key: "gen", label: "gen", render: (r) => r.generated ?? "—" },
-    { key: "tps", label: "tok/s", render: (r) => fmt(r.tok_s, 1) },
+    { key: "tps", label: "tok/s", render: (r) => (typeof r.tok_s === "number" && r.tok_s > 0
+      ? fmt(r.tok_s, 1)
+      : `<span class="loader ${r.stage === "reading" ? "prefill" : "decode"}"></span>`) },
     { key: "s", label: "s", cls: "muted", render: (r) => fmt(r.elapsed_s, 0) },
   ],
   schema() {
@@ -660,6 +758,19 @@ REGISTRY.live = {
     };
   },
 };
+
+/// Sidecars do not share one record schema: Strata/Infernix write `time`
+/// (epoch seconds) and `output_tokens`, the Mac MTPLX sidecar writes `ts`
+/// (ISO local time) and `completion_tokens`. The history table speaks one
+/// language, so map the alternatives here instead of letting a column read "—".
+function requestTime(row) {
+  if (typeof row.time === "number" && Number.isFinite(row.time)) return row.time;
+  if (typeof row.ts === "string") {
+    const ms = Date.parse(row.ts);
+    if (Number.isFinite(ms)) return ms / 1000;
+  }
+  return null;
+}
 
 REGISTRY.requests = {
   title: "Request history",
@@ -708,12 +819,16 @@ REGISTRY.requests = {
       const consumed = new Set();
       for (const [name, e] of Object.entries(d.engines || {})) {
         for (const r of ((e.metrics && e.metrics.requests) || [])) {
-          const ident = identityFor(recent, name, r.time);
+          const at = requestTime(r);
+          const ident = identityFor(recent, name, at);
           if (ident) consumed.add(ident);
           rows.push({
-            at: r.time, node: null, engine: name, model: e.label || e.model || "—",
+            at, node: null, engine: name, model: e.label || e.model || "—",
             ip: ident && ident.client_ip, user: ident && ident.user, hint: ident && ident.token_hint,
-            prompt: r.prompt_tokens, out: r.output_tokens, tps: r.decode_tok_s, finish: r.finish,
+            prompt: r.prompt_tokens ?? r.prompt_total,
+            out: r.output_tokens ?? r.completion_tokens,
+            tps: r.decode_tok_s ?? r.tok_s,
+            finish: r.finish ?? r.finish_reason,
           });
         }
       }
@@ -811,7 +926,7 @@ REGISTRY.cloud = {
       update(d) {
         const rows = Object.entries(d.engines || {})
           .filter(([, e]) => e.cloud)
-          .map(([name, e]) => ({ node: name, up: e.up, models: e.models || [], tps: ((e.metrics || {}).live || {}).tok_s }));
+          .map(([name, e]) => ({ node: name, up: e.up, models: e.models || [], tps: liveTokS((e.metrics || {}).live || {}) }));
         body.innerHTML = renderTable(self.columns, settings, rows, "облачных точек нет");
       },
     };
@@ -892,7 +1007,7 @@ REGISTRY.usage = {
           ? { ...settings, columns: [...shown.map((c) => c.key), "hint"] }
           : settings;
         body.innerHTML = `<div class="row" style="margin-bottom:4px">
-            <span class="muted">${esc(window === "month" ? "this month" : "today")}</span>
+            <span class="muted">${esc(window === "month" ? "this month · UTC" : "today · UTC")}</span>
             <span class="pill">${groupBy === "user" ? "by user" : "by token"}</span>
             <span class="muted">·</span><span>${fmtNumber(total.tokens)} tok</span>
             <span class="muted">·</span><span class="muted">${fmtNumber(total.completion)} out / ${fmtNumber(total.prompt)} in</span>
@@ -951,7 +1066,12 @@ REGISTRY.routing = {
             if (!request.user && !request.ip) continue;
             lanes.push({
               engine: name,
-              id: `${request.node || localNode}:${request.request_id}`,
+              // Keep the (balancer, request id) pair apart: the colour hash is
+              // built from `${node}:${id}`, and passing a pre-joined id here
+              // appended a second colon, so the lane hue never matched the
+              // Queue chip it is supposed to mirror.
+              node: request.node || localNode,
+              request_id: request.request_id,
               client: request.user || request.ip,
               stage: request.state === "decoding" ? "decode" : "prefill",
               tok_s: request.tok_s, prompt: request.prompt_tokens, generated: request.generated,
@@ -985,7 +1105,7 @@ REGISTRY.routing = {
             if (y1 == null) return "";
             // The lane wears the request's colour (the same chip the queue
             // shows); the stage is the line style — dashed prefill, solid decode.
-            const color = requestColor(lane.id);
+            const color = requestColor(lane.node, lane.request_id);
             const dash = lane.stage === "prefill" ? ' stroke-dasharray="5 4"' : "";
             const cx = width * 0.45;
             return `<path class="lane${animate ? "" : " static"}" d="M ${Math.round(width * 0.22)} ${y0} C ${cx} ${y0}, ${cx} ${y1}, ${width - cardWidth - 8} ${y1}"
@@ -1007,13 +1127,23 @@ REGISTRY.routing = {
           const decode = mine.length - prefill;
           const cache = e.cache;
           const tokS = e.tok_s || 0;
-          const slotRatio = (e.busy || 0) / Math.max(1, e.gate_slots || 1);
+          // In the fleet view each balancer reports the same engine-level busy
+          // count: the maximum is the engine's load, the sum would be a
+          // multiple of it.
+          const slotRatio = ((e.busy_max ?? e.busy) || 0) / Math.max(1, e.gate_slots || 1);
+          // No measured rate yet (prefill / first decode step): "0.0 tok/s"
+          // reads as idle. Show the stage instead, pulsing in the stage colour.
+          const stageColor = e.stage === "reading" ? "#ffc857" : e.stage === "generating" ? "#3ee08f" : "#7f93ac";
+          const active = prefill + decode > 0 || ((e.busy_max ?? e.busy) || 0) > 0;
+          const rateText = tokS > 0
+            ? `${fmt(tokS, 1)} tok/s`
+            : (active ? `<tspan fill="${stageColor}" class="pulse">${stageWord(e.stage)}…</tspan>` : "idle");
           const x = width - cardWidth;
           return `<g>
             <rect x="${x}" y="${y - 17}" width="${cardWidth - 4}" height="34" rx="8"
               fill="rgba(13,21,34,.95)" stroke="${e.up ? "#24374f" : "#4a2430"}"/>
             <text x="${x + 8}" y="${y - 3}" fill="#d7e3f4" font-size="11">${esc(name)}${e.up ? "" : " · down"}</text>
-            <text x="${x + 8}" y="${y + 9}" fill="#7f93ac" font-size="9">${fmt(tokS, 1)} tok/s · ${prefill} prefill · ${decode} decode${cache == null ? "" : " · cache " + pct(cache)}</text>
+            <text x="${x + 8}" y="${y + 9}" fill="#7f93ac" font-size="9">${rateText} · ${prefill} prefill · ${decode} decode${cache == null ? "" : " · cache " + pct(cache)}</text>
             <rect x="${x}" y="${y + 20}" width="${cardWidth - 4}" height="3" rx="1.5" fill="#0a1019"/>
             <rect x="${x}" y="${y + 20}" width="${Math.round((cardWidth - 4) * Math.min(1, slotRatio))}" height="3" rx="1.5"
               fill="${slotRatio >= 0.9 ? "#ff5b6e" : slotRatio >= 0.6 ? "#ffc857" : "#3ee08f"}"/>
@@ -1232,6 +1362,7 @@ async function loadBoard(name) {
 /// Re-run every widget's update with the last payload (no network needed).
 function redrawAll() {
   if (!data) return;
+  rememberModels(data.models);
   for (const widget of live.values()) if (widget && widget.update) widget.update(data);
 }
 
@@ -1359,10 +1490,13 @@ function updateChips(d) {
   const busy = backends.reduce((n, b) => n + (b.busy || 0), 0);
   const slots = backends.reduce((n, b) => n + (b.gate_slots || 0), 0);
   const engines = Object.values(data.engines || {});
-  const tps = engines.reduce((sum, e) => sum + (((e.metrics || {}).live || {}).tok_s || 0), 0);
+  const tps = engines.reduce((sum, e) => sum + (liveTokS((e.metrics || {}).live || {}) || 0), 0);
   const active = engines.reduce((sum, e) => sum + ((((e.metrics || {}).live || {}).requests || []).length), 0);
+  // While every engine is still prefilling, the fleet rate has no value yet:
+  // a pulsing ellipsis says "measuring" where "0.0" would say "idle".
+  const tpsPending = tps <= 0 && active > 0;
   const chips = [
-    ["tok/s", tps.toFixed(1)],
+    ["tok/s", tpsPending ? "…" : tps.toFixed(1), tpsPending],
     ["active", active],
     ["queue", health.queue_waiting ?? 0],
     ["slots", `${busy}/${slots}`],
@@ -1370,7 +1504,7 @@ function updateChips(d) {
     ["uptime", `${Math.round((health.uptime_s || 0) / 60)}m`],
   ];
   $("#chips").innerHTML = chips
-    .map(([key, value]) => `<span class="chip">${esc(key)} <b>${esc(value)}</b></span>`).join("");
+    .map(([key, value, pulse]) => `<span class="chip">${esc(key)} <b class="${pulse ? "pulse" : ""}">${esc(value)}</b></span>`).join("");
 }
 
 async function pollDashboard() {
@@ -1378,6 +1512,7 @@ async function pollDashboard() {
     const response = await fetch("/api/dashboard", { cache: "no-store" });
     if (response.status === 401) { location.replace("/dashboard"); return; }
     data = await response.json();
+    rememberModels(data.models);
     $("#conn").classList.add("ok");
     updateChips(data);
     // The very first payload arrives while the grid is still animating into
@@ -1436,7 +1571,13 @@ async function pollUsage() {
         payload.window = payload.window || window;
         payload.peak = Math.max(1, ...(payload.rows || []).map((r) => r.tokens || 0));
         usageByWindow.set(window, payload);
-        if (data) for (const widget of live.values()) if (widget && widget.update) widget.update(data);
+        // Only the usage widgets re-render on this slow (5 s) poll: rebuilding
+        // every table from the last dashboard snapshot swallowed clicks and
+        // flashed the same numbers the 1 Hz poll had already drawn.
+        if (data) for (const [id, widget] of live) {
+          const info = meta.get(id);
+          if (widget && widget.update && info && info.type === "usage") widget.update(data);
+        }
       }
     } catch (err) { /* keep the last snapshot */ }
   }

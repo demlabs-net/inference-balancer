@@ -252,14 +252,80 @@
 
     <div class="panel">
       <div class="row">
+        <h2 style="margin:0 auto 0 0">Model lanes — defaults</h2>
+        <span class="muted">max concurrent requests per user to each model · fleet-wide · live</span>
+      </div>
+      <div class="muted" style="margin:6px 0">
+        A lane is one in-flight inference request. The default applies to every user of the fleet;
+        a user's own map (Users → edit) or a token's map overrides it. Anonymous calls get the
+        defaults too, counted per TCP peer address. Over the cap a request waits in the queue for a
+        lane (queue timeout, like a backend slot). Counted fleet-wide (one KV counter for all
+        balancers), queue time included;
+        0 = unlimited. Engine aliases of one model (e.g. auto-big and qwen3.8-flash-next) share the pool.
+      </div>
+      <div class="row">
+        <label>default for unlisted models
+          <input id="lanesDefault" type="number" min="0" placeholder="0 = unlimited" style="width:130px"></label>
+        <button class="primary" id="saveLanesBtn">save defaults</button>
+        <button id="refreshLanesBtn">refresh now</button>
+        <span class="muted" id="lanesHint"></span>
+      </div>
+      <div class="field" style="margin-top:6px">
+        <label>per-model defaults <span class="hint" data-tip="One per line: model: max lanes, e.g. auto-medium: 2. A user override replaces the value; 0 removes the cap. Engine aliases of one model share a pool.">?</span></label>
+        <textarea id="lanesModels" rows="3" placeholder="auto-medium: 2&#10;auto-big: 3"></textarea>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>total per unlisted model, all users
+          <input id="lanesTotalDefault" type="number" min="0" placeholder="0 = unlimited" style="width:130px"></label>
+        <span class="muted" id="lanesTotalNow"></span>
+      </div>
+      <div class="field" style="margin-top:6px">
+        <label>fleet totals per model <span class="hint" data-tip="The ceiling for the model itself, all users together; one per line, model: lanes. Independent of the per-user defaults above; 0 removes it.">?</span></label>
+        <textarea id="lanesTotals" rows="2" placeholder="auto-medium: 4"></textarea>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>if the counter store is unreachable
+          <select id="lanesPolicy">
+            <option value="local">local fallback — keep serving (caps per balancer)</option>
+            <option value="closed">park requests until it returns (strict)</option>
+          </select>
+        </label>
+        <span class="muted" id="lanesDegraded"></span>
+      </div>
+      <div class="muted" id="anonLanes" style="margin-top:4px"></div>
+    </div>
+
+    <div class="panel">
+      <div class="row">
         <h2 style="margin:0 auto 0 0">Users</h2>
         <input id="newUserName" placeholder="name (login-like)" size="18">
         <input id="newUserDisplay" placeholder="display name" size="20">
         <button id="addUserBtn">add user</button>
       </div>
       <table style="margin-top:8px"><thead><tr>
-        <th>user</th><th>display</th><th>enabled</th><th>tokens</th><th>used today</th><th></th>
+        <th>user</th><th>display</th><th>enabled</th><th>tokens</th><th>used today</th><th>model lanes</th><th>lanes now</th><th></th>
       </tr></thead><tbody id="userRows"></tbody></table>
+    </div>
+
+    <div class="panel" id="userEditPanel" style="display:none">
+      <div class="row"><h2 style="margin:0 auto 0 0" id="userEditTitle">Edit user</h2>
+        <span class="muted" id="userEditHint"></span></div>
+      <div class="grid3" style="margin-top:8px">
+        <div class="field"><label>user</label><input id="eUserName" disabled></div>
+        <div class="field"><label>display name</label><input id="eUserDisplay"></div>
+        <div class="field"><label>note</label><input id="eUserNote"></div>
+        <div class="field"><label>enabled</label><input type="checkbox" id="eUserEnabled"></div>
+      </div>
+      <div class="field" style="margin-top:6px">
+        <label>model lanes <span class="hint" data-tip="Per-model override, one per line: model: max lanes. 0 = unlimited for this user; a model omitted here uses the fleet default.">?</span></label>
+        <textarea id="eUserLanes" rows="3" placeholder="auto-medium: 2"></textarea>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="saveUserBtn" class="primary">save user</button>
+        <button id="cancelUserBtn">cancel</button>
+        <span class="muted">applies to every token of this user fleet-wide</span>
+      </div>
+      <div id="userEditErr" class="errbox"></div>
     </div>
 
     <div class="panel">
@@ -287,7 +353,7 @@
       </div>
       <table style="margin-top:6px"><thead><tr>
         <th>hint</th><th>user</th><th>note</th><th>enabled</th><th>models</th><th>nodes</th>
-        <th>rpm</th><th>conc</th><th>today</th><th>month</th><th>last used</th><th></th>
+        <th>rpm</th><th>conc</th><th>lanes now</th><th>today</th><th>month</th><th>last used</th><th></th>
       </tr></thead><tbody id="tokenRows"></tbody></table>
       <div id="tokenSecret" class="okbox" style="display:none;margin-top:8px"></div>
     </div>
@@ -303,6 +369,8 @@
         <div class="field"><label>nodes (empty = all)</label><input id="eTokBackends" placeholder="atlant, zeus"></div>
         <div class="field"><label>rpm (0 = no limit)</label><input id="eTokRpm" type="number" min="0"></div>
         <div class="field"><label>concurrency (0 = no limit)</label><input id="eTokConc" type="number" min="0"></div>
+        <div class="field"><label>model lanes <span class="hint" data-tip="Token (role) own cap, one per line: model: max lanes. Tighter than the user's; 0 = no token-level cap. Empty = inherit the user/fleet map.">?</span></label>
+          <textarea id="eTokLanes" rows="2" placeholder="auto-medium: 1"></textarea></div>
         <div class="field"><label>tokens/day (0 = no limit)</label><input id="eTokDay" type="number" min="0"></div>
         <div class="field"><label>tokens/month (0 = no limit)</label><input id="eTokMonth" type="number" min="0"></div>
         <div class="field"><label>admin access</label><input type="checkbox" id="eTokAdmin"></div>
@@ -802,6 +870,42 @@ function numOrZero(text) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+/// "auto-medium: 2" per line -> {auto-medium: 2}. Zero is allowed: it is an
+/// explicit "no cap" that overrides a fleet default.
+function parseLanes(text) {
+  const out = {};
+  for (const raw of String(text || "").split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const match = line.match(/^(.+?)\s*[:=]\s*(\d+)$/);
+    if (match) out[match[1].trim()] = Number(match[2]);
+  }
+  return out;
+}
+
+function formatLanes(map) {
+  return Object.entries(map || {}).map(([model, lanes]) => `${model}: ${lanes}`).join("\n");
+}
+
+function lanesSummary(map) {
+  const rows = Object.entries(map || {});
+  if (!rows.length) return "default";
+  return rows.map(([model, lanes]) => `${model}: ${lanes}`).join(" · ");
+}
+
+function lanesNowSummary(map) {
+  const rows = Object.entries(map || {}).filter(([, lanes]) => lanes);
+  return rows.length ? rows.map(([model, lanes]) => `${model}: ${lanes}`).join(" · ") : "—";
+}
+
+/// The first malformed "model: lanes" line, or null. Silent dropping would
+/// let a typo look like a saved cap that never applies.
+function lanesInvalid(text) {
+  const bad = String(text || "").split("\n").map((line) => line.trim()).filter(Boolean)
+    .find((line) => !/^(.+?)\s*[:=]\s*(\d+)$/.test(line));
+  return bad || null;
+}
+
 function tokenRow(t, groupName) {
   // The API nests tokens under their user without repeating the name.
   const user = t.user || groupName || "";
@@ -814,6 +918,7 @@ function tokenRow(t, groupName) {
     <td class="muted">${esc((t.backends || []).join(", ") || "all")}</td>
     <td>${t.rpm || "—"}</td>
     <td>${t.concurrency || "—"}</td>
+    <td class="muted">${esc(lanesNowSummary(t.lanes_now))}</td>
     <td>${(t.day && t.day.tokens) || 0}</td>
     <td>${(t.month && t.month.tokens) || 0}</td>
     <td class="muted">${esc(t.last_used || "—")}</td>
@@ -867,8 +972,8 @@ function showSecret(label, token, autoCopy) {
 
 async function loadUsers() {
   if (!state || !state.store || !state.store.bucket) {
-    $("#userRows").innerHTML = '<tr><td colspan="6" class="muted">this balancer runs without a shared store: users and tokens are unavailable</td></tr>';
-    $("#tokenRows").innerHTML = '<tr><td colspan="12" class="muted">—</td></tr>';
+    $("#userRows").innerHTML = '<tr><td colspan="8" class="muted">this balancer runs without a shared store: users and tokens are unavailable</td></tr>';
+    $("#tokenRows").innerHTML = '<tr><td colspan="13" class="muted">—</td></tr>';
     return;
   }
   try {
@@ -887,6 +992,25 @@ async function loadUsers() {
     users.map((u) => `<option value="${esc(u.name)}">${esc(u.display || u.name)}</option>`).join("");
   select.value = keep;
 
+  // Fleet-wide defaults for the lane caps (live, no restart).
+  $("#lanesDefault").value = usersData.model_lanes_default || 0;
+  $("#lanesModels").value = formatLanes(usersData.model_lanes);
+  $("#lanesTotalDefault").value = usersData.model_lanes_total_default || 0;
+  $("#lanesTotals").value = formatLanes(usersData.model_lanes_total);
+  $("#lanesPolicy").value = usersData.lane_store_policy || "local";
+  $("#lanesDegraded").textContent = usersData.lane_store_degraded
+    ? "⚠ counter store unavailable: fleet caps are degraded right now"
+    : "";
+  $("#lanesHint").textContent = (usersData.model_lanes || usersData.model_lanes_default)
+    ? "active: " + (usersData.model_lanes_default ? `unlisted ≤ ${usersData.model_lanes_default}` : "per-model only")
+    : "no fleet defaults: lanes are unlimited unless a user sets them";
+  const totalNow = lanesNowSummary(usersData.model_lanes_total_now);
+  $("#lanesTotalNow").textContent = "fleet total now: " + (totalNow === "—" ? "none" : totalNow);
+  const anon = usersData.anonymous_lanes || [];
+  $("#anonLanes").textContent = anon.length
+    ? "anonymous right now: " + anon.map((r) => `${r.ip} ${r.model}: ${r.lanes}`).join(" · ")
+    : "anonymous right now: none";
+
   setHtml("#userRows", users.map((u) => {
     const used = (u.tokens || []).reduce((sum, t) => sum + ((t.day && t.day.tokens) || 0), 0);
     return `<tr>
@@ -895,11 +1019,14 @@ async function loadUsers() {
       <td class="${u.enabled ? "ok" : "bad"}">${u.enabled ? "on" : "off"}</td>
       <td>${(u.tokens || []).length}</td>
       <td>${used}</td>
+      <td class="muted">${esc(lanesSummary(u.model_lanes))}</td>
+      <td class="muted">${esc(lanesNowSummary(u.lanes_now))}</td>
       <td class="row">
+        <button data-user-edit="${esc(u.name)}">edit</button>
         <button data-user-toggle="${esc(u.name)}" data-enabled="${u.enabled ? "0" : "1"}">${u.enabled ? "disable" : "enable"}</button>
         <button class="danger" data-user-delete="${esc(u.name)}">delete</button>
       </td></tr>`;
-  }).join("") || '<tr><td colspan="6" class="muted">no users yet</td></tr>');
+  }).join("") || '<tr><td colspan="8" class="muted">no users yet</td></tr>');
 
   renderTokenTable();
 }
@@ -929,14 +1056,14 @@ function renderTokenTable() {
     shown += kept.length;
     if (filter && !kept.length) continue;
     const usedToday = group.tokens.reduce((sum, t) => sum + ((t.day && t.day.tokens) || 0), 0);
-    html.push(`<tr><td colspan="12" style="background:rgba(56,217,245,.05);color:var(--muted)">
+    html.push(`<tr><td colspan="13" style="background:rgba(56,217,245,.05);color:var(--muted)">
       <b style="color:var(--text)">${esc(group.label)}</b>
       ${group.name && group.label !== group.name ? `<span class="muted">· ${esc(group.name)}</span>` : ""}
       ${group.enabled ? "" : '<span class="pill down">disabled</span>'}
       <span class="muted">· ${group.tokens.length} token(s) · ${usedToday} tokens today</span></td></tr>`);
     for (const t of kept) html.push(tokenRow(t, group.name));
   }
-  setHtml("#tokenRows", html.join("") || `<tr><td colspan="12" class="muted">${total ? "nothing matches the filter" : "no tokens yet"}</td></tr>`);
+  setHtml("#tokenRows", html.join("") || `<tr><td colspan="13" class="muted">${total ? "nothing matches the filter" : "no tokens yet"}</td></tr>`);
   if ($("#tokSummary")) $("#tokSummary").textContent = filter ? `${shown} of ${total} token(s)` : `${total} token(s) in ${groups.length} group(s)`;
 }
 
@@ -961,6 +1088,7 @@ function openTokenEditor(id) {
   $("#eTokBackends").value = (token.backends || []).join(", ");
   $("#eTokRpm").value = token.rpm || 0;
   $("#eTokConc").value = token.concurrency || 0;
+  $("#eTokLanes").value = formatLanes(token.model_lanes);
   $("#eTokDay").value = token.daily_tokens || 0;
   $("#eTokMonth").value = token.monthly_tokens || 0;
   $("#eTokAdmin").checked = token.admin === true;
@@ -971,6 +1099,12 @@ function openTokenEditor(id) {
 
 async function saveToken() {
   if (!editingToken) return;
+  const badLine = lanesInvalid($("#eTokLanes").value);
+  if (badLine) {
+    $("#tokEditErr").textContent = `model lanes: cannot parse "${badLine}" (expected model: number)`;
+    $("#tokEditErr").style.display = "block";
+    return;
+  }
   const body = {
     user: $("#eTokUser").value || "",
     note: $("#eTokNote").value.trim(),
@@ -978,6 +1112,7 @@ async function saveToken() {
     backends: splitList($("#eTokBackends").value),
     rpm: numOrZero($("#eTokRpm").value),
     concurrency: numOrZero($("#eTokConc").value),
+    model_lanes: parseLanes($("#eTokLanes").value),
     daily_tokens: numOrZero($("#eTokDay").value),
     monthly_tokens: numOrZero($("#eTokMonth").value),
     admin: $("#eTokAdmin").checked,
@@ -995,6 +1130,78 @@ async function saveToken() {
     $("#tokEditErr").style.display = "block";
   }
 }
+
+// ── user editor (per-model lane caps) ──────────────────────────────────
+let editingUser = null;
+
+function openUserEditor(name) {
+  const user = ((usersData && usersData.users) || []).find((u) => u.name === name);
+  if (!user) return;
+  editingUser = user;
+  $("#userEditTitle").textContent = "Edit user " + user.name;
+  $("#userEditHint").textContent = `${(user.tokens || []).length} token(s) · ${user.enabled ? "enabled" : "disabled"}`;
+  $("#eUserName").value = user.name;
+  $("#eUserDisplay").value = user.display || "";
+  $("#eUserNote").value = user.note || "";
+  $("#eUserEnabled").checked = user.enabled !== false;
+  $("#eUserLanes").value = formatLanes(user.model_lanes);
+  $("#userEditErr").style.display = "none";
+  $("#userEditPanel").style.display = "block";
+  $("#userEditPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveUser() {
+  if (!editingUser) return;
+  const badLine = lanesInvalid($("#eUserLanes").value);
+  if (badLine) {
+    $("#userEditErr").textContent = `model lanes: cannot parse "${badLine}" (expected model: number)`;
+    $("#userEditErr").style.display = "block";
+    return;
+  }
+  const body = {
+    name: editingUser.name,
+    display: $("#eUserDisplay").value.trim() || null,
+    note: $("#eUserNote").value.trim() || null,
+    enabled: $("#eUserEnabled").checked,
+    model_lanes: parseLanes($("#eUserLanes").value),
+  };
+  try {
+    await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    $("#userEditPanel").style.display = "none";
+    editingUser = null;
+    showOk("user updated fleet-wide");
+    loadUsers();
+  } catch (e) {
+    $("#userEditErr").textContent = String(e.message || e);
+    $("#userEditErr").style.display = "block";
+  }
+}
+
+$("#refreshLanesBtn").addEventListener("click", () => loadUsers());
+
+$("#saveLanesBtn").addEventListener("click", async () => {
+  const badLine = lanesInvalid($("#lanesModels").value) || lanesInvalid($("#lanesTotals").value);
+  if (badLine) {
+    showErr(`model lanes: cannot parse "${badLine}" (expected model: number)`);
+    return;
+  }
+  try {
+    await api("/api/admin/model_lanes", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        default: numOrZero($("#lanesDefault").value),
+        models: parseLanes($("#lanesModels").value),
+        total_default: numOrZero($("#lanesTotalDefault").value),
+        totals: parseLanes($("#lanesTotals").value),
+        policy: $("#lanesPolicy").value,
+      }),
+    });
+    showOk("lane defaults applied fleet-wide");
+    loadUsers();
+  } catch (e) {
+    showErr(e.message || String(e));
+  }
+});
 
 $("#saveAuthModeBtn").addEventListener("click", async () => {
   try {
@@ -1059,9 +1266,12 @@ document.addEventListener("click", async (event) => {
       if (!confirm("delete this token? its secret stops working immediately")) return;
       await api("/api/admin/tokens/" + encodeURIComponent(el.dataset.tokenDelete), { method: "DELETE" });
       loadUsers();
+    } else if (el.dataset.userEdit) {
+      openUserEditor(el.dataset.userEdit);
     } else if (el.dataset.userToggle) {
       const user = (usersData.users || []).find((u) => u.name === el.dataset.userToggle);
-      await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1" }) });
+      // The save replaces the whole user: keep its lane map on a toggle.
+      await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1", model_lanes: user.model_lanes || {} }) });
       loadUsers();
     } else if (el.dataset.userDelete) {
       if (!confirm("delete this user? their tokens stay but become user-less")) return;
@@ -1075,6 +1285,8 @@ document.addEventListener("click", async (event) => {
 
 $("#saveTokenBtn").addEventListener("click", saveToken);
 $("#cancelTokenBtn").addEventListener("click", () => { $("#tokenEditPanel").style.display = "none"; editingToken = null; });
+$("#saveUserBtn").addEventListener("click", saveUser);
+$("#cancelUserBtn").addEventListener("click", () => { $("#userEditPanel").style.display = "none"; editingUser = null; });
 $("#tokFilter").addEventListener("input", renderTokenTable);
 
 $("#addNodeBtn").addEventListener("click", () => openEditor(null));

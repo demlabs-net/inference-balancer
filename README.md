@@ -132,12 +132,54 @@ at creation. Per token:
 | `models` | glob allowlist (`qwen3.8-*`); empty means any |
 | `backends` | node allowlist; empty means any |
 | `rpm` | requests per minute **on the node** that serves it |
-| `concurrency` | simultaneous requests **on the node** |
+| `concurrency` | simultaneous requests **fleet-wide** (one CAS counter, like the model lanes) |
+| `model_lanes` | per-model lane cap for this token (`{model: lanes}`), tighter than the user's |
 | `daily_tokens` / `monthly_tokens` | output-token quota, **fleet-wide** (each node publishes its absolute usage every 5 s; the check sums the peer keys) |
 
 Refusals are explicit and logged with the identity: `401` unknown token (even
 in open mode — a typo must not become anonymous traffic), `403` disabled token,
 user or model, `429` for limits.
+
+### Model lane limits
+
+A **lane** is one in-flight inference request. `settings.model_lanes`
+(`{model: lanes}`) sets the fleet default **per user and per model**;
+`settings.model_lanes_default` covers models without an entry. A user's own
+`model_lanes` map overrides the fleet value (and `0` removes the cap for that
+user), while a token (role) may carry a tighter map of its own. The effective
+limit is the tightest applicable one. **`settings.model_lanes_total` is the
+fleet ceiling for the model itself** (all users together; `total_default` for
+unlisted models) and is enforced by its own counter (`m:<model>`), independent
+of the per-user maps.
+
+A request over its cap is **parked in the proxy queue**, not refused: it waits
+for a lane (and then a backend slot) until the shared queue timeout, and a lane
+release wakes it. The lane is held until the response body finishes, so a stream
+keeps its lane until its last byte and a client disconnect releases it. Only a
+queue timeout ends the wait (`504 queue_timeout`, with the lane cap in the
+message). Anonymous calls (open mode) use the fleet defaults, counted per TCP
+peer address — never a client-controlled header, so behind a local reverse
+proxy they share one pool per model. The counters themselves are **fleet-wide**:
+each lane is a compare-and-swap increment of a KV counter in the `<bucket>-lanes`
+bucket, so the cap is one number for all balancers, not one per node. Every
+process publishes an instance heartbeat; a process that dies has its share
+subtracted by a sweeper within ~75 seconds. A release is also published on a
+NATS subject, so parked requests wake on every balancer immediately. The
+per-token `concurrency` slot uses the same fleet counter (`c:<token>`), so it
+too holds across the whole fleet.
+
+**If the counter store is unreachable** (NATS down or quorum lost) the fleet
+counter cannot exist; `settings.lane_store_policy` chooses what happens:
+`local` (default) keeps serving with a per-node counter — the cap still holds
+on each balancer, but the sum can exceed it until NATS returns, and the admin
+shows a degradation warning; `closed` parks capped requests until the store is
+back (strict, no request is admitted under an unenforceable fleet cap). A
+single NATS node failure does not trigger this: the 3-node cluster keeps quorum
+with 2 alive.
+Model aliases that a `model_map` collapses onto one engine id share a pool
+(`Qwen4-35B-A3B-NVFP4` and `auto-medium` cannot together exceed the cap).
+The admin (**Users & tokens**) edits the defaults, the per-user map and the
+per-token map; changes apply fleet-wide without a restart.
 
 ## Cloud endpoints
 

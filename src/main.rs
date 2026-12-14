@@ -15,7 +15,7 @@
 //! Run: `inference-balancer --config /opt/inference-balancer/config.json`
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -56,6 +56,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// A vLLM backend is treated as full for admission once its KV pool reaches
 /// this share: the scheduler would otherwise preempt running requests.
 const KV_FULL_USAGE: f64 = 0.90;
+/// Prune idle model-lane counters once the map reaches this many keys (the
+/// anonymous per-IP keys have no other bound).
+const MODEL_LANE_KEYS_MAX: usize = 4096;
 /// Admin login session lifetime.
 const ADMIN_SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1138,6 +1141,20 @@ struct Hot {
     /// Trust `X-Forwarded-For` for the client address (a reverse proxy sits in
     /// front of the balancer).
     trust_forwarded_for: bool,
+    /// Fleet-wide lane caps per model (`settings.model_lanes`): each user may
+    /// hold at most this many concurrent requests to that model on one
+    /// balancer. A user's own map overrides the value.
+    model_lanes: BTreeMap<String, u32>,
+    /// Lane cap for models without an entry in `model_lanes`
+    /// (`settings.model_lanes_default`); `None` = unlimited.
+    model_lanes_default: Option<u32>,
+    /// Fleet-wide total lane cap per model (`settings.model_lanes_total`).
+    model_lanes_total: BTreeMap<String, u32>,
+    /// Total cap for models without an entry; `None` = unlimited.
+    model_lanes_total_default: Option<u32>,
+    /// `local` (fallback to per-node counters when the store is down) or
+    /// `closed` (park the request until the store returns).
+    lane_store_policy: String,
 }
 
 impl Hot {
@@ -1154,6 +1171,11 @@ impl Hot {
             dashboard_token: cfg.dashboard_token.clone(),
             auth_mode: "open".to_string(),
             trust_forwarded_for: cfg.trust_forwarded_for,
+            model_lanes: BTreeMap::new(),
+            model_lanes_default: None,
+            model_lanes_total: BTreeMap::new(),
+            model_lanes_total_default: None,
+            lane_store_policy: "local".to_string(),
         }
     }
 }
@@ -1220,8 +1242,12 @@ struct Balancer {
     users: StdRwLock<HashMap<String, store::UserCfg>>,
     /// Per-token request starts in the last minute (rpm limit).
     token_rpm: StdRwLock<HashMap<String, VecDeque<Instant>>>,
-    /// Per-token in-flight counter (concurrency limit).
-    token_inflight: StdRwLock<HashMap<String, Arc<AtomicU32>>>,
+    /// In-flight inference requests per lane subject and pool. The fleet uses
+    /// the KV counters; this map is the local fallback (file mode and a store
+    /// outage), so the caps still hold per balancer when NATS is away.
+    model_lane_inflight: StdRwLock<HashMap<String, Arc<AtomicU32>>>,
+    /// When the lane-counter store last failed (throttles the warning).
+    lane_store_error_at: StdRwLock<Option<Instant>>,
     /// This node's token usage: key `<token>.<window>` with `day`/`month`
     /// windows, published to the store every few seconds.
     usage_local: Arc<StdRwLock<HashMap<String, store::Usage>>>,
@@ -1336,7 +1362,8 @@ impl Balancer {
             tokens: StdRwLock::new(HashMap::new()),
             users: StdRwLock::new(HashMap::new()),
             token_rpm: StdRwLock::new(HashMap::new()),
-            token_inflight: StdRwLock::new(HashMap::new()),
+            model_lane_inflight: StdRwLock::new(HashMap::new()),
+            lane_store_error_at: StdRwLock::new(None),
             usage_local: Arc::new(StdRwLock::new(HashMap::new())),
             token_last_used: StdRwLock::new(HashMap::new()),
             peer_views: std::sync::Mutex::new(HashMap::new()),
@@ -1392,6 +1419,14 @@ impl Balancer {
         if let Some(v) = s.trust_forwarded_for {
             hot.trust_forwarded_for = v;
         }
+        hot.model_lanes = s.model_lanes.clone().unwrap_or_default();
+        hot.model_lanes_default = s.model_lanes_default.filter(|limit| *limit > 0);
+        hot.model_lanes_total = s.model_lanes_total.clone().unwrap_or_default();
+        hot.model_lanes_total_default = s.model_lanes_total_default.filter(|limit| *limit > 0);
+        hot.lane_store_policy = match s.lane_store_policy.as_deref() {
+            Some("closed") => "closed".to_string(),
+            _ => "local".to_string(),
+        };
         *self.hot.write().unwrap() = hot;
         if let Some(peers) = &s.peers {
             *self.peers.write().unwrap() = peers.clone();
@@ -1640,6 +1675,7 @@ impl Balancer {
             .iter()
             .filter(|(name, s)| {
                 s.up && self.enabled(name)
+                    && !self.draining(name)
                     && !down
                         .get(name.as_str())
                         .is_some_and(|until| *until > Instant::now())
@@ -2667,7 +2703,7 @@ impl Balancer {
         // for the exact per-request decode rate.
         let is_tensorfold = metrics_available && text.contains("tensorfold:");
         let is_infernix = metrics_available && text.contains("infernix_");
-        let engine_label = if is_tensorfold {
+        let mut engine_label = if is_tensorfold {
             prom_label_value(&text, "tensorfold:server_info", "version")
                 .map(|v| format!("TensorFold {v}"))
                 .unwrap_or_else(|| "tensorfold".to_string())
@@ -2786,6 +2822,18 @@ impl Balancer {
                 hardware = resp.json::<Value>().await.ok();
             }
         }
+        // The hardware sidecar also names the real engine (MTPLX on the Mac);
+        // the OpenAI-compatible backend itself is just "vllm". Prefer the
+        // specific name so the Models/Engines cards do not mislabel it.
+        if engine_label == backend.kind {
+            if let Some(name) = hardware
+                .as_ref()
+                .and_then(|hw| hw.get("engine"))
+                .and_then(Value::as_str)
+            {
+                engine_label = name.to_string();
+            }
+        }
         // Optional sidecar with engine-log request records (cached tokens,
         // engine-side TTFT/decode/finish) for engines that expose none over
         // their OpenAI API. A bare array is the original shape; an object may
@@ -2890,7 +2938,12 @@ impl Balancer {
     async fn usable(&self, states: &HashMap<String, BackendState>, name: &str) -> bool {
         let down = self.down_until.read().await;
         let cooling = down.get(name).is_some_and(|until| *until > Instant::now());
-        states.get(name).map(|s| s.up).unwrap_or(false) && !cooling && self.enabled(name)
+        // Draining means "no new requests": /health's `usable` flag must say
+        // the same as the routing decision that also skips it.
+        states.get(name).map(|s| s.up).unwrap_or(false)
+            && !cooling
+            && self.enabled(name)
+            && !self.draining(name)
     }
 
     /// Per-model aggregates for the dashboard. Backends sharing a label form
@@ -3126,6 +3179,26 @@ impl Balancer {
                     .get("output_tokens")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
+            }
+        }
+        // The gate's queue is per model too: a request waiting for a slot has
+        // a model but no backend yet, so the backend scan above cannot count
+        // it. Without this the Models "queue" column read 0 while the Queue
+        // widget and the banner showed requests waiting for that model.
+        if let Ok(pending) = self.pending.lock() {
+            for request in pending.values() {
+                let Some(model) = request.model.as_deref() else {
+                    continue;
+                };
+                if model.is_empty() {
+                    continue;
+                }
+                if let Some(acc) = accs
+                    .iter_mut()
+                    .find(|acc| acc.label == model || acc.models.iter().any(|known| known == model))
+                {
+                    acc.waiting += 1;
+                }
             }
         }
         accs.into_iter()
@@ -3567,8 +3640,9 @@ impl Balancer {
         Ok(Some(Identity { token }))
     }
 
-    /// Model allowlist and rate/quota limits. Called once per inference
-    /// request, before a slot is reserved.
+    /// Model allowlist, rpm and token quotas. Called once per inference
+    /// request, before a slot is reserved. The concurrency slot and the model
+    /// lanes need atomics and are taken right after this check.
     // Same as `identify`: the Err variant is the exact refusal response.
     #[allow(clippy::result_large_err)]
     fn admit(&self, identity: &Identity, model: Option<&str>) -> Result<(), Response> {
@@ -3604,16 +3678,9 @@ impl Balancer {
             }
             entry.push_back(Instant::now());
         }
-        if let Some(limit) = token.concurrency.filter(|limit| *limit > 0) {
-            let counter = self.token_counter(&token.id);
-            if counter.load(Ordering::Acquire) >= limit {
-                return Err(api_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "concurrency_limited",
-                    &format!("this token allows {limit} concurrent requests"),
-                ));
-            }
-        }
+        // The concurrency slot is a fleet CAS counter taken right after
+        // `admit` (see `acquire_one_lane`): checking a local counter here and
+        // incrementing it later let two parallel requests both pass the check.
         if let Some(limit) = token.daily_tokens.filter(|limit| *limit > 0) {
             if self.token_usage(&token.id, &utc_day()) >= limit {
                 return Err(api_error(
@@ -3635,11 +3702,352 @@ impl Balancer {
         Ok(())
     }
 
-    fn token_counter(&self, token: &str) -> Arc<AtomicU32> {
-        let mut map = self.token_inflight.write().unwrap();
-        map.entry(token.to_string())
+    /// The engine-facing name of a model. A `model_map` value collapses
+    /// display ids onto the engine's canonical name (`Qwen4-35B-A3B-NVFP4`
+    /// → `auto-medium`), so one model shares one lane pool and one cap.
+    fn canonical_model(&self, model: &str) -> String {
+        for backend in self.backends() {
+            if let Some(mapped) = backend.model_map.get(model) {
+                return mapped.clone();
+            }
+        }
+        model.to_string()
+    }
+
+    /// The lane pool and every name a cap may be keyed by for one request.
+    ///
+    /// Two requests share a pool when they target the same model group. The
+    /// group is what the dashboard already draws as one model: the backend's
+    /// `label` (or the first advertised model when a node has no label). An
+    /// engine advertises several ids for one model — Strata answers to
+    /// `auto-big`, `qwen3.8-flash-next` and the full quantized name — and a
+    /// cap set on any of them must cover all of them, otherwise a client
+    /// could bypass it by asking for another alias. `model_map` values are
+    /// folded in as well (cloud providers rename a model onto their own id).
+    /// A request without a model gets the `"<default>"` pool, so the fleet
+    /// default still applies to it.
+    async fn lane_pool(&self, model: Option<&str>) -> (String, Vec<String>) {
+        let Some(model) = model.filter(|model| !model.is_empty()) else {
+            return ("<default>".to_string(), Vec::new());
+        };
+        let canonical = self.canonical_model(model);
+        let mut names = vec![model.to_string()];
+        if canonical != model {
+            names.push(canonical.clone());
+        }
+        let backends = self.backends();
+        for backend in &backends {
+            for (from, to) in &backend.model_map {
+                if *to == canonical && !names.iter().any(|name| name == from) {
+                    names.push(from.clone());
+                }
+            }
+        }
+        // The label of the first node that advertises this model names the
+        // group; every node with the same label contributes its aliases.
+        let states = self.states.read().await;
+        let group_label = |backend: &Backend| {
+            backend
+                .label
+                .clone()
+                .or_else(|| states.get(&backend.name).and_then(|s| s.model.clone()))
+                .unwrap_or_else(|| backend.name.clone())
+        };
+        let mut pool = canonical.clone();
+        if let Some(owner) = backends.iter().find(|backend| {
+            states
+                .get(&backend.name)
+                .is_some_and(|state| state.models.iter().any(|m| names.contains(m)))
+        }) {
+            pool = group_label(owner);
+        }
+        for backend in &backends {
+            if group_label(backend) != pool {
+                continue;
+            }
+            if !names.contains(&pool) {
+                names.push(pool.clone());
+            }
+            if let Some(state) = states.get(&backend.name) {
+                for advertised in &state.models {
+                    if !names.iter().any(|name| name == advertised) {
+                        names.push(advertised.clone());
+                    }
+                }
+            }
+        }
+        (pool, names)
+    }
+
+    /// Effective lane caps for one request: the token's own cap (a role,
+    /// tighter), then the user's override, then the fleet default for that
+    /// model, then the fleet default for unlisted models. A `0` at a level
+    /// means "unlimited" and stops the fallback there. Anonymous callers
+    /// (open mode) get the fleet defaults, counted per client IP, so leaving
+    /// the token at home does not double the allowance.
+    ///
+    /// The counter key follows the level that supplied the cap, so a
+    /// user-level cap aggregates every token of that user, while a token-level
+    /// cap counts only that role.
+    async fn lane_caps(
+        &self,
+        identity: Option<&Identity>,
+        client_ip: Option<&str>,
+        model: Option<&str>,
+    ) -> Vec<LaneCap> {
+        let hot = self.hot();
+        let token = identity.map(|identity| &identity.token);
+        let user_map = token
+            .and_then(|token| token.user.as_ref())
+            .and_then(|name| self.users.read().unwrap().get(name).cloned())
+            .and_then(|user| user.model_lanes);
+        // Fast path: nothing is enforced anywhere, skip the backend scan.
+        let any_configured = token
+            .and_then(|token| token.model_lanes.as_ref())
+            .is_some_and(|map| map.values().any(|cap| *cap > 0))
+            || user_map
+                .as_ref()
+                .is_some_and(|map| map.values().any(|cap| *cap > 0))
+            || hot.model_lanes.values().any(|cap| *cap > 0)
+            || hot.model_lanes_default.is_some()
+            || hot.model_lanes_total.values().any(|cap| *cap > 0)
+            || hot.model_lanes_total_default.is_some();
+        if !any_configured {
+            return Vec::new();
+        }
+        let (pool, names) = self.lane_pool(model).await;
+        let lookup =
+            |map: &BTreeMap<String, u32>| names.iter().find_map(|name| map.get(name).copied());
+        let mut caps = Vec::new();
+        if let Some(token) = token {
+            if let Some(cap) = token
+                .model_lanes
+                .as_ref()
+                .and_then(lookup)
+                .filter(|cap| *cap > 0)
+            {
+                caps.push(LaneCap {
+                    subject: format!("t:{}", token.id),
+                    pool: pool.clone(),
+                    cap,
+                    source: "token",
+                });
+            }
+        }
+        let chosen = match token {
+            Some(_) => user_map
+                .as_ref()
+                .and_then(lookup)
+                .or_else(|| lookup(&hot.model_lanes))
+                .or(hot.model_lanes_default),
+            None => lookup(&hot.model_lanes).or(hot.model_lanes_default),
+        };
+        // The fleet-wide ceiling for the model itself: all users together.
+        // It is independent of the per-user maps above.
+        let total = lookup(&hot.model_lanes_total).or(hot.model_lanes_total_default);
+        if let Some(cap) = total.filter(|cap| *cap > 0) {
+            caps.push(LaneCap {
+                subject: "m".to_string(),
+                pool: pool.clone(),
+                cap,
+                source: "fleet total",
+            });
+        }
+        if let Some(cap) = chosen.filter(|cap| *cap > 0) {
+            let (prefix, subject, source) = match token {
+                Some(token) => (
+                    "u",
+                    token
+                        .user
+                        .clone()
+                        .unwrap_or_else(|| format!("token:{}", token.id)),
+                    "user",
+                ),
+                None => ("a", client_ip.unwrap_or("-").to_string(), "fleet"),
+            };
+            caps.push(LaneCap {
+                subject: format!("{prefix}:{subject}"),
+                pool,
+                cap,
+                source,
+            });
+        }
+        caps
+    }
+
+    fn model_lane_counter(&self, key: &str) -> Arc<AtomicU32> {
+        let mut map = self.model_lane_inflight.write().unwrap();
+        // User/token keys are bounded by the store, anonymous per-IP keys are
+        // not: once the map grows past the threshold, drop the idle counters.
+        // Active ones stay; a racing acquisition of a just-pruned zero counter
+        // can over-admit by one for a moment, which is harmless next to an
+        // unbounded map under IP churn.
+        if map.len() >= MODEL_LANE_KEYS_MAX {
+            map.retain(|_, counter| counter.load(Ordering::Relaxed) > 0);
+        }
+        map.entry(key.to_string())
             .or_insert_with(|| Arc::new(AtomicU32::new(0)))
             .clone()
+    }
+
+    /// Local (single-node or store-outage) CAS admission: the lane is taken
+    /// only while the counter is below the cap.
+    fn acquire_local_lane(&self, subject: &str, pool: &str, cap: u32) -> Option<ModelLaneSlot> {
+        let counter = self.model_lane_counter(&format!("{subject}|{pool}"));
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ModelLaneSlot {
+                        kind: LaneSlotKind::Local(counter),
+                        freed: Arc::clone(&self.slot_freed),
+                    })
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// One lane, fleet-wide when the store is up. The KV compare-and-swap is
+    /// the single fleet counter: two balancers cannot both take the last lane.
+    ///
+    /// A store error is handled by `settings.lane_store_policy`: `local`
+    /// (default) falls back to this node's counter so inference keeps working;
+    /// `closed` returns "no lane now", which parks the request until the store
+    /// returns — no request is admitted under an unenforceable fleet cap.
+    async fn acquire_one_lane(&self, cap: &LaneCap) -> Option<ModelLaneSlot> {
+        if let Some(store) = self.store.as_ref() {
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(1500),
+                store.acquire_lane(&cap.subject, &cap.pool, cap.cap),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(true)) => {
+                    self.note_lane_store_ok();
+                    return Some(ModelLaneSlot {
+                        kind: LaneSlotKind::Fleet {
+                            store: Arc::clone(store),
+                            subject: cap.subject.clone(),
+                            pool: cap.pool.clone(),
+                        },
+                        freed: Arc::clone(&self.slot_freed),
+                    });
+                }
+                Ok(Ok(false)) => {
+                    self.note_lane_store_ok();
+                    return None;
+                }
+                Ok(Err(err)) => {
+                    self.note_lane_store_error(&err);
+                    if self.hot().lane_store_policy == "closed" {
+                        return None;
+                    }
+                }
+                Err(_) => {
+                    self.note_lane_store_error(&anyhow::anyhow!(
+                        "the lane counter did not answer within 1.5 s"
+                    ));
+                    if self.hot().lane_store_policy == "closed" {
+                        return None;
+                    }
+                }
+            }
+        }
+        self.acquire_local_lane(&cap.subject, &cap.pool, cap.cap)
+    }
+
+    /// Log a degraded lane-counter state at most once a minute.
+    fn note_lane_store_error(&self, err: &anyhow::Error) {
+        let mut last = self.lane_store_error_at.write().unwrap();
+        let due = last
+            .map(|at| at.elapsed() > Duration::from_secs(60))
+            .unwrap_or(true);
+        if due {
+            let policy = self.hot().lane_store_policy;
+            let action = if policy == "closed" {
+                "parking capped requests until it returns"
+            } else {
+                "enforcing the caps per balancer until it returns"
+            };
+            eprintln!(
+                "[balancer] lane counters: store unavailable ({err:#}); \
+                 policy {policy}: {action}"
+            );
+            *last = Some(Instant::now());
+        }
+    }
+
+    fn note_lane_store_ok(&self) {
+        *self.lane_store_error_at.write().unwrap() = None;
+    }
+
+    /// True when the last lane-counter failure was recent: the admin shows a
+    /// degradation banner instead of pretending everything is fleet-wide.
+    fn lane_store_degraded(&self) -> bool {
+        self.lane_store_error_at
+            .read()
+            .unwrap()
+            .map(|at| at.elapsed() < Duration::from_secs(60))
+            .unwrap_or(false)
+    }
+
+    /// Every effective lane cap for this request, all-or-nothing. A busy cap
+    /// reports what blocked and how much it allows; the caller parks the
+    /// request in the proxy queue instead of dropping it.
+    async fn try_acquire_model_lanes(
+        &self,
+        identity: Option<&Identity>,
+        client_ip: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Vec<ModelLaneSlot>, LaneBlock> {
+        let mut slots = Vec::new();
+        let caps = self.lane_caps(identity, client_ip, model).await;
+        for cap in caps {
+            match self.acquire_one_lane(&cap).await {
+                Some(slot) => slots.push(slot),
+                None => {
+                    // Release the caps already taken before blocking.
+                    drop(slots);
+                    return Err(LaneBlock {
+                        cap: cap.cap,
+                        source: cap.source,
+                        target: model
+                            .filter(|model| !model.is_empty())
+                            .unwrap_or("the default model")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Live lane counters grouped by subject (`u:<user>`, `t:<token>`,
+    /// `a:<ip>`) and pool, for the admin's "lanes now" view.
+    fn lane_usage(&self) -> BTreeMap<String, BTreeMap<String, u32>> {
+        let mut usage: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        for (key, counter) in self.model_lane_inflight.read().unwrap().iter() {
+            let lanes = counter.load(Ordering::Relaxed);
+            if lanes == 0 {
+                continue;
+            }
+            if let Some((subject, pool)) = key.split_once('|') {
+                usage
+                    .entry(subject.to_string())
+                    .or_default()
+                    .insert(pool.to_string(), lanes);
+            }
+        }
+        usage
     }
 
     /// Fleet-wide usage of one token in a window: other nodes' published keys
@@ -4059,6 +4467,16 @@ async fn dashboard_api(
         let busy = state.busy_slots.max(inflight);
         let free = gate_slots.saturating_sub(busy.min(gate_slots));
         let mut metrics = state.detail.as_ref().clone();
+        // The poller copies the proxy's live rows into the engine detail once
+        // per poll interval; a request admitted a moment ago would be missing
+        // for up to a second (its card showed "busy" with no stage). Read the
+        // live store fresh: it is the same source the poller copied from.
+        if let Some(live) = metrics.get_mut("live").and_then(Value::as_object_mut) {
+            live.insert(
+                "requests".to_string(),
+                Value::Array(balancer.live_store.snapshot(&name)),
+            );
+        }
         if query.full.unwrap_or(0) == 0 {
             if let Some(object) = metrics.as_object_mut() {
                 // The page does not use the telemetry history or the conversation-cache block; the
@@ -4401,29 +4819,27 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             .get("gpu_mem_total")
             .and_then(Value::as_u64)
             .or_else(|| gpu0.get("mem_total").and_then(Value::as_u64));
-        let requests: Vec<Value> = live
-            .get("requests")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .map(|r| {
-                        json!({
-                            // The id keeps a request's colour stable across the
-                            // queue, the live list and the routing lanes.
-                            "request_id": r.get("request_id"),
-                            "user": r.get("user"),
-                            "ip": r.get("ip"),
-                            "state": r.get("state"),
-                            "tok_s": r.get("tok_s"),
-                            "prompt_tokens": r.get("prompt_tokens"),
-                            "generated": r.get("generated"),
-                            "elapsed_s": r.get("elapsed_s"),
-                            "model": r.get("model"),
-                        })
-                    })
-                    .collect()
+        // Fresh proxy rows, not the poll-old copy in the detail: the fleet card
+        // derives its stage from these when the engine reports none (MTPLX).
+        let live_rows = balancer.live_store.snapshot(&backend.name);
+        let requests: Vec<Value> = live_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    // The id keeps a request's colour stable across the
+                    // queue, the live list and the routing lanes.
+                    "request_id": r.get("request_id"),
+                    "user": r.get("user"),
+                    "ip": r.get("ip"),
+                    "state": r.get("state"),
+                    "tok_s": r.get("tok_s"),
+                    "prompt_tokens": r.get("prompt_tokens"),
+                    "generated": r.get("generated"),
+                    "elapsed_s": r.get("elapsed_s"),
+                    "model": r.get("model"),
+                })
             })
-            .unwrap_or_default();
+            .collect();
         let cache_queries = vllm
             .get("prefix_cache_queries")
             .and_then(Value::as_f64)
@@ -4433,6 +4849,26 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         let cache_share = (cache_queries > 0.0).then(|| cache_hits / cache_queries);
+        // Strata 0.1.70 reports a null aggregate while a prefill resets its
+        // window, but the decoding slots still publish their rates. The local
+        // dashboard already falls back to the slot sum; the fleet row must give
+        // the same number, or the same engine reads 60 tok/s locally and a
+        // loader in the fleet view.
+        let tok_s = live
+            .get("tok_s")
+            .and_then(Value::as_f64)
+            .filter(|value| *value > 0.0)
+            .or_else(|| {
+                live.get("slots")
+                    .and_then(Value::as_array)
+                    .map(|slots| {
+                        slots
+                            .iter()
+                            .filter_map(|slot| slot.get("tok_s").and_then(Value::as_f64))
+                            .sum::<f64>()
+                    })
+                    .filter(|value| *value > 0.0)
+            });
         let enabled = balancer.enabled(&backend.name);
         let inflight = balancer.inflight(&backend.name);
         let busy = state.busy_slots.max(inflight);
@@ -4449,7 +4885,7 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             "gate_slots": if enabled { backend.default_slots } else { 0 },
             "queued": state.queued,
             "waiting": state.waiting,
-            "tok_s": live.get("tok_s"),
+            "tok_s": tok_s,
             "stage": live.get("state"),
             "kv": vllm.get("kv_cache_usage"),
             "cache": cache_share,
@@ -4525,15 +4961,22 @@ async fn fleet_engines(
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let auth = headers.get(header::AUTHORIZATION).cloned();
+    // The browser authenticates with the dashboard cookie, not a bearer token:
+    // a peer that requires `dashboard_token` would answer 401 without it.
+    let cookie = headers.get(header::COOKIE).cloned();
     let fetches = peers.into_iter().map(|url| {
         let client = balancer.client.clone();
         let auth = auth.clone();
+        let cookie = cookie.clone();
         async move {
             let mut request = client
                 .get(format!("{url}/api/fleet/engines?local=1"))
                 .timeout(Duration::from_millis(1500));
             if let Some(value) = auth {
                 request = request.header(header::AUTHORIZATION, value);
+            }
+            if let Some(value) = cookie {
+                request = request.header(header::COOKIE, value);
             }
             match request.send().await {
                 Ok(response) => match response.json::<Value>().await {
@@ -4576,10 +5019,12 @@ async fn fleet_queue(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let auth = headers.get(header::AUTHORIZATION).cloned();
+    let cookie = headers.get(header::COOKIE).cloned();
     let me = balancer.node_label();
     let fetches = peers_urls.into_iter().map(|url| {
         let client = balancer.client.clone();
         let auth = auth.clone();
+        let cookie = cookie.clone();
         let me = me.clone();
         async move {
             let mut request = client
@@ -4587,6 +5032,9 @@ async fn fleet_queue(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
                 .timeout(Duration::from_millis(1500));
             if let Some(value) = auth {
                 request = request.header(header::AUTHORIZATION, value);
+            }
+            if let Some(value) = cookie {
+                request = request.header(header::COOKIE, value);
             }
             let live = match request.send().await {
                 Ok(response) => response.json::<Value>().await.ok(),
@@ -4660,7 +5108,13 @@ struct RecentQuery {
 async fn recent_list(
     State(balancer): State<Arc<Balancer>>,
     Query(query): Query<RecentQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    // The request log carries client IPs, user names and token hints: the same
+    // gate as /api/dashboard and /api/live, not an open door.
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let entries: Vec<Value> = balancer
         .recent
@@ -4673,6 +5127,7 @@ async fn recent_list(
 
 /// Sum the fleet's `usage.<node>.<token>.<window>` keys per token. Pure so the
 /// aggregation can be tested without a NATS client or an HTTP request.
+#[allow(dead_code)]
 fn usage_by_token(
     snapshot: &store::Snapshot,
     window_key: &str,
@@ -4694,6 +5149,34 @@ fn usage_by_token(
         entry.requests = entry.requests.saturating_add(usage.requests);
     }
     per_token
+}
+
+/// The same map without one node's own published keys. Callers that hold that
+/// node's live counters (the dashboard's usage API) add them themselves; taking
+/// `max(sum, local)` double-skips the last publish interval and lags the
+/// widget by up to the publisher period.
+fn usage_by_token_excluding(
+    snapshot: &store::Snapshot,
+    window_key: &str,
+    node: &str,
+) -> std::collections::BTreeMap<String, store::Usage> {
+    let mut tokens: std::collections::BTreeSet<String> = Default::default();
+    for key in snapshot.usage.keys() {
+        let mut parts = key.rsplitn(3, '.');
+        let (Some(key_window), Some(token)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if key_window == window_key {
+            tokens.insert(token.to_string());
+        }
+    }
+    tokens
+        .into_iter()
+        .map(|token| {
+            let usage = snapshot.usage_total_excluding(node, &token, window_key);
+            (token, usage)
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -4726,10 +5209,12 @@ async fn token_usage_api(
         _ => utc_day(),
     };
     let snapshot = store.snapshot();
-    // token id -> summed usage across nodes for this window
-    let mut per_token = usage_by_token(&snapshot, &window_key);
-    // This node publishes every 5 s; fold in its live counters so the widget
-    // does not lag behind what the dashboard already shows.
+    let node = balancer.store_node_id();
+    // Token id -> usage of every OTHER node for this window. This node's own
+    // published key is excluded and replaced by its live counter below: taking
+    // `max(sum, local)` instead made the widget lag one publish interval and
+    // silently dropped other nodes' share whenever the local counter was bigger.
+    let mut per_token = usage_by_token_excluding(&snapshot, &window_key, &node);
     {
         let local = balancer
             .usage_local
@@ -4741,13 +5226,9 @@ async fn token_usage_api(
                 continue;
             }
             let entry = per_token.entry(token.to_string()).or_default();
-            // The local counter is absolute for this node and may already be in
-            // the sum above; take the larger instead of double counting.
-            entry.prompt = entry.prompt.max(usage.prompt);
-            entry.completion = entry.completion.max(usage.completion);
-            if usage.requests > 0 {
-                entry.requests = entry.requests.max(usage.requests);
-            }
+            entry.prompt = entry.prompt.saturating_add(usage.prompt);
+            entry.completion = entry.completion.saturating_add(usage.completion);
+            entry.requests = entry.requests.saturating_add(usage.requests);
         }
     }
     let mut rows: Vec<Value> = per_token
@@ -4805,15 +5286,20 @@ async fn fleet_requests(State(balancer): State<Arc<Balancer>>, headers: HeaderMa
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let auth = headers.get(header::AUTHORIZATION).cloned();
+    let cookie = headers.get(header::COOKIE).cloned();
     let fetches = peers.into_iter().map(|url| {
         let client = balancer.client.clone();
         let auth = auth.clone();
+        let cookie = cookie.clone();
         async move {
             let mut request = client
                 .get(format!("{url}/api/recent?limit=50"))
                 .timeout(Duration::from_millis(1500));
             if let Some(value) = auth {
                 request = request.header(header::AUTHORIZATION, value);
+            }
+            if let Some(value) = cookie {
+                request = request.header(header::COOKIE, value);
             }
             match request.send().await {
                 Ok(response) => match response.json::<Value>().await {
@@ -5741,6 +6227,17 @@ fn random_hex(bytes: usize) -> String {
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Distinguishes an absent field from an explicit `null` in a
+/// create-or-update body: absent (`None`) keeps the stored value,
+/// `null`/`{}` (`Some(None)`/`Some(Some(empty))`) clears it.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct UserBody {
     name: String,
@@ -5750,6 +6247,10 @@ struct UserBody {
     note: Option<String>,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// Per-model lane caps. Absent = keep the stored map (so toggling a user
+    /// does not wipe its caps); an empty object or null clears it.
+    #[serde(default, deserialize_with = "present_or_null")]
+    model_lanes: Option<Option<BTreeMap<String, u32>>>,
 }
 
 fn default_enabled() -> bool {
@@ -5770,6 +6271,8 @@ struct TokenCreate {
     rpm: Option<u32>,
     #[serde(default)]
     concurrency: Option<u32>,
+    #[serde(default)]
+    model_lanes: Option<BTreeMap<String, u32>>,
     #[serde(default)]
     daily_tokens: Option<u64>,
     #[serde(default)]
@@ -5795,6 +6298,9 @@ struct TokenPatch {
     rpm: Option<u32>,
     #[serde(default)]
     concurrency: Option<u32>,
+    /// Per-model lane caps; an empty object clears every token-level cap.
+    #[serde(default)]
+    model_lanes: Option<BTreeMap<String, u32>>,
     #[serde(default)]
     daily_tokens: Option<u64>,
     #[serde(default)]
@@ -5822,6 +6328,28 @@ async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
     let snapshot = store.snapshot();
     let day = utc_day();
     let month = utc_month();
+    // Live lane counters for the whole fleet (KV), keyed by subject (`u:user`,
+    // `t:token`, `a:ip`) — the "lanes now" columns and the anonymous hint. A
+    // store error falls back to this balancer's local counters.
+    let lanes_now = match store.lane_usage().await {
+        Ok(usage) => usage,
+        Err(_) => balancer.lane_usage(),
+    };
+    // A token's live view: its per-model lanes plus its fleet-wide
+    // concurrency slot (subject `c:<id>`).
+    let token_lanes_now = |id: &str| -> BTreeMap<String, u32> {
+        let mut merged: BTreeMap<String, u32> = lanes_now
+            .get(&format!("t:{id}"))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(concurrency) = lanes_now.get(&format!("c:{id}")) {
+            let total: u32 = concurrency.values().copied().sum();
+            if total > 0 {
+                merged.insert("concurrency".to_string(), total);
+            }
+        }
+        merged
+    };
     let users: Vec<Value> = snapshot
         .users
         .values()
@@ -5841,6 +6369,8 @@ async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
                         "backends": token.backends,
                         "rpm": token.rpm,
                         "concurrency": token.concurrency,
+                        "model_lanes": token.model_lanes,
+                        "lanes_now": token_lanes_now(&token.id),
                         "daily_tokens": token.daily_tokens,
                         "monthly_tokens": token.monthly_tokens,
                         "admin": token.admin,
@@ -5854,6 +6384,8 @@ async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
                 "display": user.display,
                 "note": user.note,
                 "enabled": user.enabled,
+                "model_lanes": user.model_lanes,
+                "lanes_now": lanes_now.get(&format!("u:{}", user.name)),
                 "tokens": tokens,
             })
         })
@@ -5879,6 +6411,8 @@ async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
                 "backends": token.backends,
                 "rpm": token.rpm,
                 "concurrency": token.concurrency,
+                "model_lanes": token.model_lanes,
+                "lanes_now": token_lanes_now(&token.id),
                 "daily_tokens": token.daily_tokens,
                 "monthly_tokens": token.monthly_tokens,
                 "admin": token.admin,
@@ -5887,9 +6421,33 @@ async fn admin_users(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             })
         })
         .collect();
+    let anonymous_lanes: Vec<Value> = lanes_now
+        .iter()
+        .filter_map(|(subject, pools)| {
+            let ip = subject.strip_prefix("a:")?;
+            Some((ip.to_string(), pools))
+        })
+        .flat_map(|(ip, pools)| {
+            pools
+                .iter()
+                .map(move |(pool, lanes)| json!({"ip": ip.clone(), "model": pool, "lanes": lanes}))
+        })
+        .collect();
     axum::Json(json!({
         "ok": true,
         "auth_mode": snapshot.settings.auth_mode.clone().unwrap_or_else(|| "open".into()),
+        "model_lanes": snapshot.settings.model_lanes,
+        "model_lanes_default": snapshot.settings.model_lanes_default,
+        "model_lanes_total": snapshot.settings.model_lanes_total,
+        "model_lanes_total_default": snapshot.settings.model_lanes_total_default,
+        "model_lanes_total_now": lanes_now.get("m"),
+        "lane_store_policy": snapshot
+            .settings
+            .lane_store_policy
+            .clone()
+            .unwrap_or_else(|| "local".into()),
+        "lane_store_degraded": balancer.lane_store_degraded(),
+        "anonymous_lanes": anonymous_lanes,
         "users": users,
         "unassigned": orphan_tokens,
         "day": day,
@@ -5917,12 +6475,26 @@ async fn admin_user_save(
         )
             .into_response();
     }
+    // Editing an existing user keeps its creation date. The lane map is only
+    // touched when the request carries it: an absent field keeps the stored
+    // map (a plain enable/disable must not wipe the caps), while `null` or an
+    // empty object clears it.
+    let previous = store.snapshot().users.get(&name).cloned();
+    let model_lanes = match body.model_lanes {
+        None => previous.as_ref().and_then(|user| user.model_lanes.clone()),
+        Some(Some(lanes)) if !lanes.is_empty() => Some(lanes),
+        Some(_) => None,
+    };
     let user = store::UserCfg {
         name: name.clone(),
         display: body.display,
         note: body.note,
         enabled: body.enabled,
-        created_at: Some(utc_day()),
+        model_lanes,
+        created_at: previous
+            .as_ref()
+            .and_then(|user| user.created_at.clone())
+            .or_else(|| Some(utc_day())),
     };
     match store.put_user(&user).await {
         Ok(_) => {
@@ -5985,6 +6557,7 @@ async fn admin_token_create(
         hint: hint.clone(),
         models: body.models,
         backends: body.backends,
+        model_lanes: body.model_lanes.filter(|lanes| !lanes.is_empty()),
         rpm: body.rpm.filter(|value| *value > 0),
         concurrency: body.concurrency.filter(|value| *value > 0),
         daily_tokens: body.daily_tokens.filter(|value| *value > 0),
@@ -6052,6 +6625,9 @@ async fn admin_token_patch(
     }
     if let Some(value) = body.concurrency {
         token.concurrency = (value > 0).then_some(value);
+    }
+    if let Some(lanes) = body.model_lanes {
+        token.model_lanes = (!lanes.is_empty()).then_some(lanes);
     }
     if let Some(value) = body.daily_tokens {
         token.daily_tokens = (value > 0).then_some(value);
@@ -6173,6 +6749,85 @@ async fn admin_auth_mode(
         Ok(_) => {
             balancer.audit("auth_mode", json!({"mode": mode}));
             axum::Json(json!({"ok": true, "auth_mode": mode})).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelLanesBody {
+    /// Cap for models without a per-model entry; 0 = unlimited.
+    #[serde(default, rename = "default")]
+    default_lanes: Option<u32>,
+    /// `model -> max concurrent lanes per user`.
+    #[serde(default)]
+    models: BTreeMap<String, u32>,
+    /// `model -> max concurrent lanes for the whole fleet` (all users).
+    #[serde(default)]
+    totals: BTreeMap<String, u32>,
+    /// Total cap for models without a `totals` entry; 0 = unlimited.
+    #[serde(default)]
+    total_default: Option<u32>,
+    /// What to do when the counter store is unreachable: `local` | `closed`.
+    #[serde(default)]
+    policy: Option<String>,
+}
+
+/// Fleet-wide lane caps: the fleet ceiling per model (`totals`) and the default
+/// per user per model (`models`). A user's own map and a token's map override
+/// the per-user values; the change applies to every balancer at once.
+async fn admin_model_lanes(
+    State(balancer): State<Arc<Balancer>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<ModelLanesBody>,
+) -> Response {
+    if !balancer.admin_authorized(&headers).await {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return no_store();
+    };
+    let mut settings = store.snapshot().settings;
+    settings.model_lanes = (!body.models.is_empty()).then_some(body.models);
+    settings.model_lanes_default = body.default_lanes.filter(|limit| *limit > 0);
+    settings.model_lanes_total = (!body.totals.is_empty()).then_some(body.totals);
+    settings.model_lanes_total_default = body.total_default.filter(|limit| *limit > 0);
+    if let Some(policy) = body.policy.as_deref() {
+        let policy = policy.trim().to_ascii_lowercase();
+        if policy != "local" && policy != "closed" {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": "policy must be local or closed"})),
+            )
+                .into_response();
+        }
+        settings.lane_store_policy = Some(policy);
+    }
+    match store.put_settings(&settings).await {
+        Ok(_) => {
+            balancer.audit(
+                "model_lanes",
+                json!({
+                    "models": settings.model_lanes,
+                    "default": settings.model_lanes_default,
+                    "totals": settings.model_lanes_total,
+                    "total_default": settings.model_lanes_total_default,
+                    "policy": settings.lane_store_policy,
+                }),
+            );
+            axum::Json(json!({
+                "ok": true,
+                "model_lanes": settings.model_lanes,
+                "model_lanes_default": settings.model_lanes_default,
+                "model_lanes_total": settings.model_lanes_total,
+                "model_lanes_total_default": settings.model_lanes_total_default,
+                "lane_store_policy": settings.lane_store_policy,
+            }))
+            .into_response()
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6608,8 +7263,12 @@ fn parse_sidecar_payload(value: Value) -> (Option<Vec<Value>>, Option<(f64, f64)
             let totals = map.get("totals").map(|t| {
                 (
                     t.get("requests").and_then(Value::as_f64).unwrap_or(0.0),
+                    // Strata/Infernix count `output_tokens`, the Mac MTPLX
+                    // sidecar counts `completion_tokens`; both are the
+                    // cumulative output total the dashboard's "done" needs.
                     t.get("output_tokens")
                         .and_then(Value::as_f64)
+                        .or_else(|| t.get("completion_tokens").and_then(Value::as_f64))
                         .unwrap_or(0.0),
                 )
             });
@@ -7026,6 +7685,11 @@ async fn proxy_handler(
             month: utc_month(),
         }),
     };
+    // Anonymous lane caps key on the TCP peer only: X-Forwarded-For is
+    // client-controlled (a prepended value would hand out a fresh lane pool
+    // per request). Behind a local reverse proxy all anonymous callers then
+    // share one pool per model, which is the safe direction.
+    let lane_ip = Some(peer.ip().to_string());
     if !infer {
         // A cluster with more than one model answers discovery itself: the
         // client must see every model the fleet serves, not just the first
@@ -7085,13 +7749,34 @@ async fn proxy_handler(
         (!identity.token.backends.is_empty())
             .then(|| identity.token.backends.iter().cloned().collect())
     });
-    let _token_slot = identity.as_ref().and_then(|identity| {
-        identity.token.concurrency.map(|_| {
-            let counter = balancer.token_counter(&identity.token.id);
-            counter.fetch_add(1, Ordering::AcqRel);
-            TokenSlot { counter }
-        })
-    });
+    // The per-token concurrency slot is a fleet-wide CAS counter too (subject
+    // `c:<token>`, pool `all`), so two parallel requests on two different
+    // balancers cannot both pass a limit of one, and the slot follows the
+    // response body: a stream keeps it until its last byte.
+    let token_slot = match identity.as_ref() {
+        Some(identity) => match identity.token.concurrency.filter(|limit| *limit > 0) {
+            Some(limit) => {
+                let cap = LaneCap {
+                    subject: format!("c:{}", identity.token.id),
+                    pool: "all".to_string(),
+                    cap: limit,
+                    source: "concurrency",
+                };
+                match balancer.acquire_one_lane(&cap).await {
+                    Some(slot) => Some(slot),
+                    None => {
+                        return api_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "concurrency_limited",
+                            &format!("this token allows {limit} concurrent requests"),
+                        );
+                    }
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
     if let Some(model) = req_model.as_deref() {
         if !balancer.model_served(model).await {
             push_recent(
@@ -7204,27 +7889,48 @@ async fn proxy_handler(
         )
             .into_response();
     }
-    let (mut name, mut guard) = match reserve_with_queue_with(
+    // Model lanes (fleet defaults, per-user and per-token caps; anonymous
+    // callers are counted per client IP) and a backend slot are waited for in
+    // one queue: a request over its lane cap is parked, not refused, and the
+    // lane guards travel with the response body so a stream keeps its lane
+    // until the last byte. A request without a model still hits the fleet
+    // default, so omitting `model` cannot lift the cap.
+    let admission = match admit_with_lanes(
         &balancer,
+        identity.as_ref(),
+        lane_ip.as_deref(),
+        req_model.as_deref(),
         key.as_deref(),
         est_tokens,
-        None,
-        req_model.as_deref(),
         need_vision,
         allowed.as_ref(),
         Some(&ctx),
     )
     .await
     {
-        Some(done) => done,
-        None => {
-            push_recent(
+        Ok(done) => done,
+        Err(reason) => {
+            let (tag, message) = match &reason {
+                WaitReason::Lanes(block) => (
+                    "lanes",
+                    format!(
+                        "no lane to {} became free within the queue timeout ({} cap {})",
+                        block.target, block.source, block.cap
+                    ),
+                ),
+                WaitReason::Queue => (
+                    "queue",
+                    "no engine slot became free within the queue timeout".to_string(),
+                ),
+            };
+            push_recent_with(
                 &balancer.recent,
-                "queue",
+                tag,
                 &path,
                 StatusCode::GATEWAY_TIMEOUT.as_u16(),
                 started.elapsed().as_millis() as u64,
-                None,
+                req_model.as_deref(),
+                ctx.identity.to_json(),
             );
             return (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -7232,13 +7938,16 @@ async fn proxy_handler(
                 axum::Json(json!({
                     "error": {
                         "type": "queue_timeout",
-                        "message": "no engine slot became free within the queue timeout"
+                        "message": message
                     }
                 })),
             )
                 .into_response();
         }
     };
+    let mut name = admission.backend;
+    let mut guard = admission.guard;
+    let lane_slots = admission.lanes;
 
     for attempt in 0..2 {
         let send = forward_reserved(
@@ -7258,8 +7967,10 @@ async fn proxy_handler(
                 response,
                 status: _status,
             } => {
-                // The guard/log bookkeeping lives in relay's LogGuard.
-                return response;
+                // The guard/log bookkeeping lives in relay's LogGuard; the
+                // model lanes and the token slot follow the body so a stream
+                // keeps its lane until the last byte.
+                return hold_request_slots(response, lane_slots, token_slot);
             }
             ForwardResult::ServerError { status, guard: g } => {
                 // The engine answered with 5xx: it is up, but the request
@@ -7394,14 +8105,101 @@ async fn proxy_handler(
     unreachable!("retry loop returns")
 }
 
-/// Holds a token's concurrency slot for the duration of one request.
-struct TokenSlot {
-    counter: Arc<AtomicU32>,
+/// Where one held lane lives: the fleet counter in the store, or the local
+/// counter when there is no store (file mode, NATS outage).
+enum LaneSlotKind {
+    Local(Arc<AtomicU32>),
+    Fleet {
+        store: Arc<store::Store>,
+        subject: String,
+        pool: String,
+    },
 }
-impl Drop for TokenSlot {
+
+/// One held model lane. Unlike `TokenSlot` it is moved into the response body,
+/// so a streaming answer keeps its lane until the last byte (or the client
+/// disconnects) — otherwise every stream would free its lane at header time
+/// and the cap would not hold.
+struct ModelLaneSlot {
+    kind: LaneSlotKind,
+    /// The queue's wake-up channel: a lane waiter must learn that a lane
+    /// freed, exactly like a waiter for a backend slot.
+    freed: Arc<Notify>,
+}
+impl Drop for ModelLaneSlot {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        match &self.kind {
+            LaneSlotKind::Local(counter) => {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+            LaneSlotKind::Fleet {
+                store,
+                subject,
+                pool,
+            } => {
+                // A Drop cannot await; the store's release worker drains the
+                // queue and retries until NATS accepts the decrement.
+                store.queue_lane_release(subject, pool);
+            }
+        }
+        self.freed.notify_one();
     }
+}
+
+/// One cap to enforce: who is capped, on which pool, how much, and which level
+/// supplied it (for the message and the admin).
+struct LaneCap {
+    /// `u:<user>`, `t:<token>` or `a:<peer ip>`.
+    subject: String,
+    pool: String,
+    cap: u32,
+    source: &'static str,
+}
+
+/// Why a lane request could not be admitted right now.
+#[derive(Debug)]
+struct LaneBlock {
+    cap: u32,
+    source: &'static str,
+    target: String,
+}
+
+/// The response body with its lane/token slots attached; the counters go back
+/// when the body is fully sent or dropped.
+struct LaneBody {
+    inner: axum::body::BodyDataStream,
+    _lanes: Vec<ModelLaneSlot>,
+    _token: Option<ModelLaneSlot>,
+}
+
+impl Stream for LaneBody {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+/// Keep the request's slots until the response body finishes. Responses with
+/// no slots are returned untouched, so the normal path pays nothing.
+fn hold_request_slots(
+    response: Response,
+    lanes: Vec<ModelLaneSlot>,
+    token: Option<ModelLaneSlot>,
+) -> Response {
+    if lanes.is_empty() && token.is_none() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = Body::from_stream(LaneBody {
+        inner: body.into_data_stream(),
+        _lanes: lanes,
+        _token: token,
+    });
+    Response::from_parts(parts, body)
 }
 
 /// Counts requests parked in the proxy queue (waiting for a slot).
@@ -7500,6 +8298,106 @@ async fn reserve_with_queue_with(
     balancer
         .reserve_for_with(key, est_tokens, exclude, model, vision, allow)
         .await
+}
+
+/// A request that finally owns both its model lane and a backend slot.
+struct Admission {
+    backend: String,
+    guard: InflightGuard,
+    lanes: Vec<ModelLaneSlot>,
+}
+
+/// Why a parked request gave up.
+#[derive(Debug)]
+enum WaitReason {
+    Lanes(LaneBlock),
+    Queue,
+}
+
+/// The full admission path: wait for a model lane and for a backend slot in
+/// one queue. A lane cap is backpressure, not a rejection: a request over the
+/// cap parks here until a lane frees (or the queue timeout expires), exactly
+/// like a request waiting for an engine slot. The two waits share one
+/// deadline; the request is visible in the dashboard's queue either way.
+#[allow(clippy::too_many_arguments)]
+async fn admit_with_lanes(
+    balancer: &Arc<Balancer>,
+    identity: Option<&Identity>,
+    client_ip: Option<&str>,
+    model: Option<&str>,
+    key: Option<&str>,
+    est_tokens: u32,
+    vision: bool,
+    allow: Option<&HashSet<String>>,
+    ctx: Option<&RequestContext>,
+) -> Result<Admission, WaitReason> {
+    let deadline =
+        Instant::now() + Duration::from_secs_f64(balancer.hot().queue_timeout_s.max(0.0));
+    let poll = Duration::from_secs_f64(balancer.hot().poll_interval_s.max(0.2));
+    let mut held: Option<Vec<ModelLaneSlot>> = None;
+    let mut queued: Option<QueueGuard> = None;
+    let mut last_block: Option<LaneBlock> = None;
+    loop {
+        if balancer.paused() || balancer.shutting_down() {
+            return Err(match last_block {
+                Some(block) if held.is_none() => WaitReason::Lanes(block),
+                _ => WaitReason::Queue,
+            });
+        }
+        if held.is_none() {
+            match balancer
+                .try_acquire_model_lanes(identity, client_ip, model)
+                .await
+            {
+                Ok(lanes) => {
+                    held = Some(lanes);
+                    last_block = None;
+                }
+                Err(block) => last_block = Some(block),
+            }
+        }
+        if let Some(lanes) = held.take() {
+            if let Some((backend, guard)) = balancer
+                .try_reserve_for_with(key, est_tokens, None, model, vision, allow)
+                .await
+            {
+                return Ok(Admission {
+                    backend,
+                    guard,
+                    lanes,
+                });
+            }
+            // No engine slot yet: keep the lane (the request is already part
+            // of this client's allowance) and wait for one to free.
+            held = Some(lanes);
+        }
+        if balancer.usable_count().await == 0 {
+            return Err(WaitReason::Queue);
+        }
+        if Instant::now() >= deadline {
+            return Err(match last_block {
+                Some(block) if held.is_none() => WaitReason::Lanes(block),
+                _ => WaitReason::Queue,
+            });
+        }
+        if queued.is_none() {
+            let (user, ip) = match ctx {
+                Some(ctx) => (
+                    ctx.identity.user.as_deref(),
+                    ctx.identity.client_ip.as_deref(),
+                ),
+                None => (None, None),
+            };
+            queued = Some(QueueGuard::enter_pending(
+                Arc::clone(balancer),
+                model,
+                user,
+                ip,
+                est_tokens,
+            ));
+        }
+        let _ = timeout(poll, balancer.slot_freed.notified()).await;
+    }
 }
 
 enum ForwardResult {
@@ -7977,6 +8875,9 @@ async fn main() -> anyhow::Result<()> {
     let mut balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;
     if let Some(store) = store_handle {
         balancer.attach_store(Arc::clone(&store));
+        // A lane released anywhere in the fleet wakes this node's parked
+        // requests immediately instead of waiting for the poll interval.
+        store.register_lane_wake(Arc::clone(&balancer.slot_freed));
         // Apply the snapshot once at startup: a balancer that boots after a
         // token was created must know that token before the first request,
         // not only after the next store event.
@@ -8069,6 +8970,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/admin/tokens/:id/rotate", post(admin_token_rotate))
         .route("/api/admin/auth", post(admin_auth_mode))
+        .route("/api/admin/model_lanes", post(admin_model_lanes))
         .route("/api/admin/validate", post(admin_validate))
         .route("/api/admin/test", post(admin_test))
         .route("/api/admin/config", put(admin_put_config))
@@ -9228,21 +10130,491 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrency_limit_uses_the_local_counter() {
+    async fn concurrency_limit_uses_a_cas_slot() {
         let balancer = test_balancer();
         let mut token = plain_token("t1", "secret-1");
         token.concurrency = Some(1);
         seed_token(&balancer, token);
         let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
         assert!(balancer.admit(&identity, None).is_ok());
-        let counter = balancer.token_counter("t1");
-        counter.store(1, Ordering::Release);
-        assert_eq!(
-            balancer.admit(&identity, None).unwrap_err().status(),
-            StatusCode::TOO_MANY_REQUESTS
+        let cap = LaneCap {
+            subject: "c:t1".to_string(),
+            pool: "all".to_string(),
+            cap: 1,
+            source: "concurrency",
+        };
+        let first = balancer.acquire_one_lane(&cap).await.unwrap();
+        // The second parallel request cannot pass the same limit of one.
+        assert!(balancer.acquire_one_lane(&cap).await.is_none());
+        drop(first);
+        assert!(balancer.acquire_one_lane(&cap).await.is_some());
+    }
+
+    async fn acquire(
+        balancer: &Balancer,
+        identity: Option<&Identity>,
+        ip: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Vec<ModelLaneSlot>, LaneBlock> {
+        balancer.try_acquire_model_lanes(identity, ip, model).await
+    }
+
+    #[tokio::test]
+    async fn model_lane_defaults_are_per_user_and_model() {
+        let balancer = test_balancer();
+        {
+            let mut hot = balancer.hot.write().unwrap();
+            hot.model_lanes.insert("auto-medium".to_string(), 1);
+            hot.model_lanes_default = Some(2);
+        }
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
         );
-        counter.store(0, Ordering::Release);
-        assert!(balancer.admit(&identity, None).is_ok());
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+
+        // auto-medium allows one lane, a second request is blocked.
+        let first = acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            acquire(&balancer, Some(&identity), None, Some("auto-medium")).await,
+            Err(LaneBlock { cap: 1, .. })
+        ));
+        // The default for unlisted models is two lanes.
+        let a = acquire(&balancer, Some(&identity), None, Some("auto-big"))
+            .await
+            .unwrap();
+        let b = acquire(&balancer, Some(&identity), None, Some("auto-big"))
+            .await
+            .unwrap();
+        assert_eq!(a.len() + b.len(), 2);
+        assert!(acquire(&balancer, Some(&identity), None, Some("auto-big"))
+            .await
+            .is_err());
+        // Releasing a lane lets the next request in.
+        drop(first);
+        assert!(
+            acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn user_lane_map_overrides_the_fleet_default() {
+        let balancer = test_balancer();
+        balancer
+            .hot
+            .write()
+            .unwrap()
+            .model_lanes
+            .insert("auto-medium".to_string(), 2);
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        let mut lanes = BTreeMap::new();
+        lanes.insert("auto-medium".to_string(), 1);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                model_lanes: Some(lanes),
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        let held = acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        // The user's 1 replaces the fleet's 2.
+        assert!(
+            acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_in_the_user_map_removes_the_fleet_cap() {
+        let balancer = test_balancer();
+        balancer
+            .hot
+            .write()
+            .unwrap()
+            .model_lanes
+            .insert("auto-medium".to_string(), 2);
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        let mut lanes = BTreeMap::new();
+        lanes.insert("auto-medium".to_string(), 0);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                model_lanes: Some(lanes),
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        // An explicit 0 stops the fallback: no guard at all for this user.
+        assert!(
+            acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fleet_total_cap_is_shared_by_all_users() {
+        let balancer = test_balancer();
+        balancer
+            .hot
+            .write()
+            .unwrap()
+            .model_lanes_total
+            .insert("auto-medium".to_string(), 1);
+        for (user, secret) in [("alice", "secret-a"), ("bob", "secret-b")] {
+            let mut token = plain_token(&format!("t-{user}"), secret);
+            token.user = Some(user.to_string());
+            seed_token(&balancer, token);
+            balancer.users.write().unwrap().insert(
+                user.to_string(),
+                store::UserCfg {
+                    name: user.to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let alice = balancer.identify(&bearer("secret-a")).unwrap().unwrap();
+        let bob = balancer.identify(&bearer("secret-b")).unwrap().unwrap();
+        // The fleet total is one counter for the model: alice's lane blocks
+        // bob even though neither has a personal cap.
+        let held = acquire(&balancer, Some(&alice), None, Some("auto-medium"))
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(acquire(&balancer, Some(&bob), None, Some("auto-medium"))
+            .await
+            .is_err());
+        drop(held);
+        assert!(acquire(&balancer, Some(&bob), None, Some("auto-medium"))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn anonymous_callers_get_the_fleet_default_per_ip() {
+        let balancer = test_balancer();
+        {
+            let mut hot = balancer.hot.write().unwrap();
+            hot.model_lanes.insert("auto-medium".to_string(), 1);
+        }
+        let first = acquire(&balancer, None, Some("10.0.0.5"), Some("auto-medium"))
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            acquire(&balancer, None, Some("10.0.0.5"), Some("auto-medium")).await,
+            Err(LaneBlock { cap: 1, .. })
+        ));
+        // Another address has its own pool.
+        assert!(
+            acquire(&balancer, None, Some("10.0.0.6"), Some("auto-medium"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_model_hits_the_fleet_default() {
+        let balancer = test_balancer();
+        balancer.hot.write().unwrap().model_lanes_default = Some(1);
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        let first = acquire(&balancer, Some(&identity), None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(acquire(&balancer, Some(&identity), None, None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn token_lane_cap_is_tighter_and_aliases_share_the_pool() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"spark","base_url":"http://spark.test","default_slots":4,
+                "models":["Qwen4-35B-A3B-NVFP4"],
+                "model_map":{"Qwen4-35B-A3B-NVFP4":"auto-medium"}}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        balancer
+            .hot
+            .write()
+            .unwrap()
+            .model_lanes
+            .insert("auto-medium".to_string(), 3);
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        let mut lanes = BTreeMap::new();
+        lanes.insert("auto-medium".to_string(), 1);
+        token.model_lanes = Some(lanes);
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        // The token's own cap (1) is tighter than the fleet's 3: the guards
+        // are the token lane plus the user lane, and both are held.
+        let held = acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+            .await
+            .unwrap();
+        assert!(!held.is_empty());
+        assert!(
+            acquire(&balancer, Some(&identity), None, Some("auto-medium"))
+                .await
+                .is_err()
+        );
+        // The display id maps to the same canonical model, so it hits the
+        // same lane pool instead of bypassing the cap.
+        assert!(acquire(
+            &balancer,
+            Some(&identity),
+            None,
+            Some("Qwen4-35B-A3B-NVFP4")
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn strates_aliases_share_a_pool_through_the_backend_label() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"backends":[{"name":"zeus","base_url":"http://zeus.test","default_slots":4,
+                "label":"Flash-Next"}]}"#,
+        )
+        .unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        {
+            let mut states = balancer.states.write().await;
+            states.get_mut("zeus").unwrap().models = vec![
+                "auto-big".to_string(),
+                "qwen3.8-flash-next".to_string(),
+                "Qwen3.8-Flash-Next-Abliterated-IQ3_S".to_string(),
+            ];
+        }
+        balancer
+            .hot
+            .write()
+            .unwrap()
+            .model_lanes
+            .insert("auto-big".to_string(), 1);
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        let held = acquire(&balancer, Some(&identity), None, Some("auto-big"))
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        // An engine alias must not become a second lane pool.
+        assert!(
+            acquire(&balancer, Some(&identity), None, Some("qwen3.8-flash-next"))
+                .await
+                .is_err()
+        );
+        assert!(acquire(
+            &balancer,
+            Some(&identity),
+            None,
+            Some("Qwen3.8-Flash-Next-Abliterated-IQ3_S")
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lane_waiter_is_woken_when_the_lane_frees() {
+        let balancer = test_balancer();
+        for backend in ["atlant", "zeus"] {
+            set(&balancer, backend, 1, 0).await;
+        }
+        {
+            let mut hot = balancer.hot.write().unwrap();
+            hot.model_lanes.insert("auto-medium".to_string(), 1);
+            hot.queue_timeout_s = 2.0;
+        }
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        let first = admit_with_lanes(
+            &balancer,
+            Some(&identity),
+            None,
+            Some("auto-medium"),
+            None,
+            10,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let first = match first {
+            Ok(done) => done,
+            Err(reason) => panic!("the first request was not admitted: {reason:?}"),
+        };
+        let waiting = Arc::clone(&balancer);
+        let task = tokio::spawn(async move {
+            let identity = waiting.identify(&bearer("secret-1")).unwrap().unwrap();
+            let started = Instant::now();
+            let result = admit_with_lanes(
+                &waiting,
+                Some(&identity),
+                None,
+                Some("auto-medium"),
+                None,
+                10,
+                false,
+                None,
+                None,
+            )
+            .await;
+            (matches!(result, Ok(_)), started.elapsed())
+        });
+        // Let the second request reach the lane wait, then free the lane.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(first);
+        let (admitted, elapsed) = task.await.unwrap();
+        assert!(
+            admitted,
+            "the parked request was not admitted after a lane freed"
+        );
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_parked_request_times_out_with_a_lane_reason() {
+        let balancer = test_balancer();
+        for backend in ["atlant", "zeus"] {
+            set(&balancer, backend, 1, 0).await;
+        }
+        {
+            let mut hot = balancer.hot.write().unwrap();
+            hot.model_lanes.insert("auto-medium".to_string(), 1);
+            hot.queue_timeout_s = 0.2;
+        }
+        let mut token = plain_token("t1", "secret-1");
+        token.user = Some("alice".to_string());
+        seed_token(&balancer, token);
+        balancer.users.write().unwrap().insert(
+            "alice".to_string(),
+            store::UserCfg {
+                name: "alice".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let identity = balancer.identify(&bearer("secret-1")).unwrap().unwrap();
+        let _first = admit_with_lanes(
+            &balancer,
+            Some(&identity),
+            None,
+            Some("auto-medium"),
+            None,
+            10,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let second = admit_with_lanes(
+            &balancer,
+            Some(&identity),
+            None,
+            Some("auto-medium"),
+            None,
+            10,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            second,
+            Err(WaitReason::Lanes(LaneBlock { cap: 1, .. }))
+        ));
+    }
+
+    #[test]
+    fn lane_store_policy_is_a_validated_setting() {
+        let body: ModelLanesBody = serde_json::from_str(
+            r#"{"models":{},"totals":{},"policy":"closed","default":0,"total_default":0}"#,
+        )
+        .unwrap();
+        assert_eq!(body.policy.as_deref(), Some("closed"));
+        let body: ModelLanesBody =
+            serde_json::from_str(r#"{"models":{},"totals":{},"policy":"local"}"#).unwrap();
+        assert_eq!(body.policy.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn user_body_keeps_lanes_absent_and_clears_on_null() {
+        let body: UserBody = serde_json::from_str(r#"{"name":"alice"}"#).unwrap();
+        assert!(body.model_lanes.is_none());
+        let body: UserBody =
+            serde_json::from_str(r#"{"name":"alice","model_lanes":null}"#).unwrap();
+        assert!(matches!(body.model_lanes, Some(None)));
+        let body: UserBody = serde_json::from_str(r#"{"name":"alice","model_lanes":{}}"#).unwrap();
+        assert!(matches!(body.model_lanes, Some(Some(map)) if map.is_empty()));
     }
 
     #[tokio::test]
@@ -9705,6 +11077,11 @@ mod tests {
         let monthly = usage_by_token(&snapshot, month);
         assert_eq!(monthly.get("aaa").map(|u| u.prompt), Some(1000));
         assert!(usage_by_token(&snapshot, "2026-12").is_empty());
+        // The dashboard replaces the caller's own published key with its live
+        // counter: excluding one node must drop exactly that node's share.
+        let without_atlant = usage_by_token_excluding(&snapshot, day, "atlant");
+        assert_eq!(without_atlant.get("aaa").map(|u| u.prompt), Some(53));
+        assert_eq!(without_atlant.get("bbb").map(|u| u.tokens()), Some(0));
     }
 
     #[test]
@@ -10011,6 +11388,14 @@ mod tests {
         }));
         assert_eq!(records.map(|r| r.len()), Some(1));
         assert_eq!(totals, Some((1234.0, 56789.0)));
+
+        // The Mac MTPLX sidecar names the cumulative output total
+        // `completion_tokens`; it must feed the same dashboard counter.
+        let (_, totals) = parse_sidecar_payload(json!({
+            "requests": [],
+            "totals": {"requests": 7.0, "completion_tokens": 42.0}
+        }));
+        assert_eq!(totals, Some((7.0, 42.0)));
 
         // Unknown shapes must not panic and must not pretend to have data.
         let (records, totals) = parse_sidecar_payload(json!({"detail": "nope"}));

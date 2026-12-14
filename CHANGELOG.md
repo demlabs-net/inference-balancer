@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.2.3 — 2026-12-10
+
+Per-model lane limits: a fleet default and per-user / per-token overrides.
+
+- **`settings.model_lanes`** (`{model: lanes}`) and
+  **`settings.model_lanes_default`** set the maximum number of concurrent
+  requests one user may hold to a model; a user's `model_lanes` map overrides
+  the fleet value (`0` removes it), and a token's map is tighter still.
+- **`settings.model_lanes_total`** (`{model: lanes}`) and
+  **`model_lanes_total_default`** are the fleet ceiling for the model itself,
+  all users together — a separate counter (`m:<model>`), not a per-user value.
+- Lanes are admitted by CAS and held by the response body (`LaneBody`), so a
+  streaming answer keeps its lane until the last byte and a client disconnect
+  releases it. A request over its cap **parks in the proxy queue** until a lane
+  frees (one deadline shared with the backend-slot wait); a queue timeout ends
+  it with `504 queue_timeout`.
+- A lane release wakes a waiter (the same `Notify` as a freed backend slot).
+- The per-token `concurrency` limit got the same treatment: it is the same
+  fleet-wide CAS counter (subject `c:<token>`), so two parallel requests on two
+  different balancers cannot both pass a limit of one, and the slot is held by
+  the response body (a stream no longer frees it at header time).
+- A lane release is published on `ib.lanes.released`; every balancer wakes its
+  parked waiters immediately instead of waiting out the poll interval.
+- `settings.lane_store_policy` makes the store-outage behaviour explicit:
+  `local` (default) keeps serving with per-node counters and shows an admin
+  degradation warning; `closed` parks capped requests until the store returns.
+- The config and lane buckets tolerate two nodes booting together: the loser of
+  a create race re-reads and joins the winner instead of starting in file mode.
+- Anonymous callers in open mode get the fleet defaults, counted per TCP peer
+  address (never XFF; behind a local proxy they share one pool); a request
+  without `model` also hits the fleet default.
+- Model aliases share one lane pool: `model_map` values, and every model an
+  engine advertises under one backend `label` (so `auto-big`,
+  `qwen3.8-flash-next` and the full name cannot bypass a cap).
+- A user update that omits `model_lanes` keeps the stored map; `null` or `{}`
+  clears it.
+- Counters are **fleet-wide**: each lane is a compare-and-swap update of a
+  KV counter in the `<bucket>-lanes` bucket, so the cap is one number for the
+  whole fleet. Per-process heartbeats and a sweeper release a dead process's
+  lanes; idle counters are pruned with CAS deletes. A NATS outage falls back to
+  a local counter (per-node enforcement + a throttled warning). The admin shows
+  fleet-wide live lanes per user/token and for anonymous IPs.
+- Admin: **Users & tokens → Model lanes — defaults** panel, an **edit** action
+  per user, and a `model_lanes` field in the token editor. `POST
+  /api/admin/model_lanes`, `model_lanes` in `POST /api/admin/users`,
+  `POST/PATCH /api/admin/tokens`. The settings write is preserved by
+  `sync_config` (a config save does not wipe the caps).
+- 106 unit tests (lane defaults, user override, fleet total shared by all
+  users, token cap, alias pools, anonymous per-IP, parking wake-up and lane
+  timeout).
+
 ## 0.2.2 — 2026-11-20
 
 Per-node dashboards, token usage by user or by key, and a store-watch bug that
