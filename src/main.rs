@@ -7828,7 +7828,7 @@ async fn proxy_handler(
             if !ids.is_empty() {
                 let data: Vec<Value> = ids
                     .iter()
-                    .map(|id| json!({ "id": id, "object": "model", "created": 0, "owned_by": "strata-balancer" }))
+                    .map(|id| json!({ "id": id, "object": "model", "created": 0, "owned_by": "inference-balancer" }))
                     .collect();
                 return axum::Json(json!({ "object": "list", "data": data })).into_response();
             }
