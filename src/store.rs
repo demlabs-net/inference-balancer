@@ -1152,8 +1152,27 @@ impl Store {
     /// Diff a full config against the bucket and write only what changed.
     /// Returns the number of writes.
     pub async fn sync_config(&self, cfg: &Config) -> anyhow::Result<usize> {
+        // Admin saves also finish the dynamic-slots migration: capacity used
+        // to live in config/KV as `default_slots`, and the stale field must
+        // not stay in the bucket. Done only on an explicit save (not on
+        // connect), so a rolling binary upgrade cannot make an old peer
+        // re-read missing fields as its 1-slot default mid-deploy.
+        let mut writes = match strip_legacy_slot_field(&self.kv).await {
+            Ok(n) => {
+                if n > 0 {
+                    eprintln!(
+                        "[balancer] store: removed stale default_slots from {n} backend entr{}",
+                        if n == 1 { "y" } else { "ies" }
+                    );
+                }
+                n
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: legacy slot cleanup failed: {err:#}");
+                0
+            }
+        };
         let current = self.snapshot();
-        let mut writes = 0;
         let wanted: BTreeMap<String, BackendCfg> = cfg
             .backends
             .iter()
@@ -1630,6 +1649,36 @@ pub(crate) fn settings_from_config(cfg: &Config) -> Settings {
         model_lanes_total_default: None,
         lane_store_policy: None,
     }
+}
+
+/// Remove the pre-dynamic `default_slots` field from backend KV values.
+/// Serde already ignores it, but the bucket should not keep stale slot data
+/// that the engine now reports live.
+async fn strip_legacy_slot_field(kv: &async_nats::jetstream::kv::Store) -> anyhow::Result<usize> {
+    let mut keys = kv.keys().await.context("store: list keys")?;
+    let mut writes = 0usize;
+    while let Some(key) = keys.next().await {
+        let key = key.context("store: key stream")?;
+        if !key.starts_with(KEY_BACKEND_PREFIX) {
+            continue;
+        }
+        let Some(value) = kv.get(&key).await.context("store: get key")? else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&value) else {
+            continue;
+        };
+        let Some(map) = parsed.as_object_mut() else {
+            continue;
+        };
+        if map.remove("default_slots").is_some() {
+            kv.put(key, bytes::Bytes::from(serde_json::to_vec(&parsed)?))
+                .await
+                .context("store: cleanup backend")?;
+            writes += 1;
+        }
+    }
+    Ok(writes)
 }
 
 async fn snapshot_from_kv(kv: &async_nats::jetstream::kv::Store) -> anyhow::Result<Snapshot> {

@@ -191,7 +191,6 @@ A cloud endpoint is a node with `kind: cloud`:
   "kind": "cloud",
   "base_url": "https://9router.example/v1",
   "api_key": "${NINE_ROUTER_KEY}",
-  "default_slots": 4,
   "cloud": true,
   "models": ["gpt-6-astra", "glm-5.3-flash"],
   "model_map": { "fast": "glm-5.3-flash" }
@@ -202,7 +201,8 @@ A cloud endpoint is a node with `kind: cloud`:
 `/v1/models` — the node stays `up` while its host answers TCP, so it does not
 flicker. `model_map` rewrites the model name in the request body before
 forwarding, so clients keep their own vocabulary. Cloud nodes are routed,
-limited and logged exactly like local engines.
+limited and logged exactly like local engines. A node that exposes no slot
+telemetry uses a conservative one-slot gate until it reports capacity.
 
 ## Dashboard
 
@@ -288,7 +288,6 @@ carries the in-flight requests together with the client that made them
   "name": "engine-a",
   "kind": "vllm",
   "base_url": "http://10.0.0.5:8000",
-  "default_slots": 4,
   "label": "qwen3.8-27b",
   "max_context": 0,
   "priority": 0,
@@ -302,10 +301,17 @@ carries the in-flight requests together with the client that made them
 
 `kind`: `strata`, `inference`, `vllm`, `lmstudio`, `mlx-vlm`, `hyperqwen`,
 `openai`, `cloud`. `base_url` may be `unix:/run/inference.sock` (or `ipc:…`) for
-local IPC. `default_slots` is the gate, not the engine's internal queue size;
-`context_slots` narrows the gate for long prompts
-(`[{"min_tokens": 20000, "slots": 2}]`). `max_context` overrides engines that
-do not report their window. `vision: true` marks the nodes that accept media.
+local IPC. Capacity (the balancer's slot gate) is **not stored in config or the
+shared store**: it is collected live from engine telemetry — Strata/Inference
+`/v1/status` `concurrency.requested` (fallback `serving`), vLLM
+`vllm:cache_config_info{kv_cache_max_concurrency}` (floored), MTPLX `/health`
+`scheduler.config.max_active_requests`; a telemetry sidecar may publish the
+exact `engine_slots` from the running process args (e.g. vLLM
+`--max-num-seqs`). If nothing reports capacity the gate falls back to 1.
+`context_slots` narrows the live gate for long prompts
+(`[{"min_tokens": 20000, "slots": 2}]`); its cap is clamped to live capacity.
+`max_context` overrides engines that do not report their window. `vision:
+true` marks the nodes that accept media.
 `requests_url` optionally points at a JSON array of completed requests from an
 engine-log sidecar; it fills per-request cached tokens, engine TTFT/decode and
 the real finish reason. `priority` (0..1000) prefers a tier for new

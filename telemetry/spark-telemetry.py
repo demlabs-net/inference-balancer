@@ -36,6 +36,7 @@ ENDED_RE = re.compile(
     r"prompt=(?P<prompt>\d+) tokens=(?P<tokens>\d+) after=(?P<after>[\d.]+)s"
 )
 STAMP_RE = re.compile(r"^(?P<stamp>\S+)\s")
+_SLOTS_CACHE = {"at": 0.0, "value": None}
 
 
 def read(path: str) -> str:
@@ -86,6 +87,52 @@ def thermal() -> int | None:
         if re.search(r"(gpu|soc|tj|skin)", zone, re.I):
             best = max(best or 0, value)
     return best
+
+
+def engine_slots() -> int | None:
+    """Exact concurrent slot count of the running engine, parsed from the
+    container's actual command line (`--max-num-seqs`, MTPLX etc.). Cached for
+    3 seconds so polling /hw every second does not spawn docker repeatedly."""
+    now = time.monotonic()
+    if now - _SLOTS_CACHE["at"] < 3.0:
+        return _SLOTS_CACHE["value"]
+    value = None
+    try:
+        names = subprocess.check_output(
+            ["docker", "ps", "--format", "{{.Names}}"], text=True, timeout=2
+        ).split()
+        for name in names:
+            try:
+                raw = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{json .Config.Cmd}}", name],
+                    text=True, timeout=2,
+                )
+                args = json.loads(raw) or []
+            except Exception:
+                continue
+            for i, arg in enumerate(args):
+                for flag in ("--max-num-seqs", "--max-active-requests"):
+                    if arg == flag and i + 1 < len(args):
+                        try:
+                            value = max(1, int(args[i + 1]))
+                        except ValueError:
+                            pass
+                    elif arg.startswith(flag + "="):
+                        try:
+                            value = max(1, int(arg.split("=", 1)[1]))
+                        except ValueError:
+                            pass
+                    if value is not None:
+                        break
+                if value is not None:
+                    break
+            if value is not None:
+                break
+    except Exception:
+        value = None
+    _SLOTS_CACHE["at"] = now
+    _SLOTS_CACHE["value"] = value
+    return value
 
 
 def gpu() -> tuple[float, float | None, float | None]:
@@ -263,6 +310,7 @@ class Handler(BaseHTTPRequestHandler):
                     "mem_total": total,
                 }],
                 "skin_temp": thermal(),
+                **({"engine_slots": engine_slots()} if engine_slots() is not None else {}),
             }).encode()
             status = 200
         else:

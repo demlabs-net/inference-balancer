@@ -118,7 +118,7 @@
         Each row is one backend the balancer can route to. Tests: <b>check</b> probes the node live.
       </div>
       <table>
-        <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots</th><th>prio</th><th>status</th><th>models</th><th>actions</th></tr></thead>
+        <thead><tr><th>node</th><th>type</th><th>transport</th><th>endpoint</th><th>slots live</th><th>prio</th><th>status</th><th>models</th><th>actions</th></tr></thead>
         <tbody id="nodeRows"></tbody>
       </table>
     </div>
@@ -134,8 +134,6 @@
           <select id="fTransport"><option value="http">Network (http/https)</option><option value="unix">Local IPC (Unix socket)</option></select></div>
         <div class="field" id="endpointField"><label>Endpoint <span class="hint" data-tip="Base URL without /v1: http://host:port or https://host. For IPC use the socket path, e.g. unix:/run/inference.sock.">?</span></label>
           <input id="fEndpoint" placeholder="http://127.0.0.1:8000"></div>
-        <div class="field"><label>Slots <span class="hint" data-tip="How many concurrent requests the balancer may admit to this node. Must match the engine's real capacity; 0 pauses the node. For vLLM this is the gate, not --max-num-seqs.">?</span></label>
-          <input id="fSlots" type="number" min="0" max="64" value="1"></div>
         <div class="field"><label>Priority <span class="hint" data-tip="Higher priority wins for new conversations when several nodes have a free slot. Stickiness still keeps an existing conversation where it is. 0 = normal.">?</span></label>
           <input id="fPriority" type="number" min="0" max="1000" value="0"></div>
         <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
@@ -419,7 +417,7 @@
       <details open><summary>Node (backend)</summary>
         <div class="muted">One inference engine the balancer can send work to. It has a type (protocol), a transport (network or local IPC), a slot count and an optional model label. Add nodes on the Nodes tab; changes need <b>apply &amp; restart</b>.</div></details>
       <details><summary>Slot and hard gate</summary>
-        <div class="muted">A slot is one concurrent request a node may run. The balancer never sends more than the configured slots; extra requests wait in the balancer's own queue. This is deliberate: engines slow down sharply when over-admitted. Set slots to the engine's real concurrency (e.g. vLLM <code>--max-num-seqs</code>, Strata <code>--batch</code>).</div></details>
+        <div class="muted">A slot is one concurrent request a node may run. Capacity is collected live from the engine telemetry (Strata <code>/v1/status</code> concurrency, vLLM KV concurrency / sidecar <code>--max-num-seqs</code>, MTPLX <code>/health</code> max_active_requests); it is not stored in the config. Extra requests wait in the balancer's own queue so engines are not over-admitted.</div></details>
       <details><summary>Drain vs pause</summary>
         <div class="muted"><b>Drain</b> stops new work to one node while others keep serving (use before maintenance). <b>Pause admissions</b> stops all new inference fleet-wide; in-flight requests finish. Both are runtime switches and are not written to config.</div></details>
       <details><summary>Model routing and context</summary>
@@ -477,11 +475,11 @@ async function api(path, opts) {
   if (!res.ok) throw new Error((data && (data.error || (data.errors || []).join("; "))) || ("HTTP " + res.status));
   return data;
 }
-function nodeType(id) { return nodeTypes.find((t) => t.id === id) || nodeTypes[0] || { id: "strata", protocol: "strata", slots: 1 }; }
+function nodeType(id) { return nodeTypes.find((t) => t.id === id) || nodeTypes[0] || { id: "strata", protocol: "strata" }; }
 function backendFromRuntime(name) { return (state.backends || []).find((b) => b.name === name); }
 function transportOf(b) { return b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "unix" : "http"; }
 function endpointOf(b) { return b.base_url || ""; }
-function slotsOf(b) { return typeof b.default_slots === "number" ? b.default_slots : 1; }
+function slotsOf(b) { const rt = backendFromRuntime(b.name) || {}; return typeof rt.slots === "number" && rt.slots > 0 ? rt.slots : "auto"; }
 
 function renderWarn() {
   const auth = state.auth || {};
@@ -595,14 +593,13 @@ function fillKindSelect(selected) {
 
 function openEditor(index) {
   editing = index;
-  const b = index == null ? { name: "", kind: (nodeTypes[0] || {}).id || "strata", base_url: "http://127.0.0.1:8000", default_slots: (nodeTypes[0] || {}).slots || 1, label: "", max_context: 0, hw_url: "", api_key: "" } : (draft.backends[index] || {});
+  const b = index == null ? { name: "", kind: (nodeTypes[0] || {}).id || "strata", base_url: "http://127.0.0.1:8000", label: "", max_context: 0, hw_url: "", api_key: "" } : (draft.backends[index] || {});
   const transport = transportOf(b);
   $("#editorTitle").textContent = index == null ? "Add node" : "Edit node — " + (b.name || "");
   fillKindSelect(b.kind);
   $("#fName").value = b.name || "";
   $("#fTransport").value = transport;
   $("#fEndpoint").value = endpointOf(b);
-  $("#fSlots").value = slotsOf(b);
   $("#fPriority").value = b.priority || 0;
   $("#fLabel").value = b.label || "";
   $("#fModels").value = (b.models || []).join(", ");
@@ -639,7 +636,6 @@ function collectNode() {
     name: $("#fName").value.trim(),
     kind: $("#fKind").value,
     base_url: ep,
-    default_slots: Number($("#fSlots").value || 0),
     priority: Number($("#fPriority").value || 0),
     label: $("#fLabel").value.trim() || undefined,
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
@@ -1293,10 +1289,6 @@ $("#addNodeBtn").addEventListener("click", () => openEditor(null));
 $("#saveNodeBtn").addEventListener("click", saveNode);
 $("#cancelNodeBtn").addEventListener("click", () => { $("#editorPanel").style.display = "none"; editing = null; });
 $("#fTransport").addEventListener("change", updateEndpointHint);
-$("#fKind").addEventListener("change", () => {
-  const t = nodeType($("#fKind").value);
-  if ($("#fSlots").value === "" || Number($("#fSlots").value) === 1) $("#fSlots").value = t.slots || 1;
-});
 
 $("#testNodeBtn").addEventListener("click", async () => {
   const node = collectNode();

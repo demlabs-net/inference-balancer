@@ -32,7 +32,6 @@
       "name": "atlant",
       "order": 0,
       "base_url": "http://10.0.44.6:48081",
-      "default_slots": 2,
       "kind": "strata",
       "label": "qwen3.8-flash-next",
       "vision": true
@@ -41,7 +40,6 @@
       "name": "zeus",
       "order": 1,
       "base_url": "http://10.0.44.10:8095",
-      "default_slots": 2,
       "kind": "vllm",
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
@@ -56,7 +54,6 @@
       "name": "spark",
       "order": 2,
       "base_url": "http://10.0.44.10:8096",
-      "default_slots": 6,
       "context_slots": [
         {
           "min_tokens": 20000,
@@ -75,7 +72,6 @@
       "name": "Mira Mac Studio",
       "order": 3,
       "base_url": "http://10.0.44.4:8010",
-      "default_slots": 2,
       "kind": "vllm",
       "label": "qwen3.8-27b-lr",
       "max_context": 262144,

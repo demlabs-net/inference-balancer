@@ -74,8 +74,6 @@ struct BackendCfg {
     /// seeds it from the file order; edits keep it stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     order: Option<u32>,
-    #[serde(default = "one")]
-    default_slots: u32,
     /// `strata` (default) reads `/v1/status` + `/metrics` (JSON). `vllm` reads
     /// `/v1/models` + the Prometheus `/metrics`: running/waiting gauges are
     /// mapped onto the Strata `live` shape so selection and the dashboard work
@@ -159,10 +157,6 @@ struct ContextSlotRule {
     min_tokens: u32,
     /// How many of the backend's gate slots long requests may hold at once.
     slots: u32,
-}
-
-fn one() -> u32 {
-    1
 }
 
 fn default_true() -> bool {
@@ -325,11 +319,9 @@ struct Polled {
 }
 
 impl BackendState {
-    fn new(slots: u32) -> Self {
+    fn new() -> Self {
         Self {
             up: true,
-            free: slots,
-            requested: slots,
             ..Default::default()
         }
     }
@@ -350,7 +342,6 @@ struct Backend {
     name: String,
     order: u32,
     base_url: String,
-    default_slots: u32,
     kind: String,
     hw_url: Option<String>,
     requests_url: Option<String>,
@@ -387,9 +378,6 @@ fn backend_from_cfg(b: &BackendCfg) -> Backend {
         } else {
             b.base_url.trim_end_matches('/').to_string()
         },
-        // 0 is a legitimate value: the backend is paused (health probes still
-        // run, the gate never admits to it).
-        default_slots: b.default_slots,
         kind: b.kind.clone(),
         hw_url: b.hw_url.clone(),
         requests_url: b.requests_url.clone(),
@@ -1320,7 +1308,7 @@ impl Balancer {
         let backends: Vec<Backend> = cfg.backends.iter().map(backend_from_cfg).collect();
         let states = backends
             .iter()
-            .map(|b| (b.name.clone(), BackendState::new(b.default_slots)))
+            .map(|b| (b.name.clone(), BackendState::new()))
             .collect();
         let inflight = backends
             .iter()
@@ -1476,7 +1464,7 @@ impl Balancer {
             for b in &list {
                 states
                     .entry(b.name.clone())
-                    .or_insert_with(|| BackendState::new(b.default_slots));
+                    .or_insert_with(BackendState::new);
             }
         }
         {
@@ -1912,11 +1900,14 @@ impl Balancer {
             return None;
         }
 
-        // capacity = configured slots; occupancy = engine serving count and
-        // our reserved in-flight, whichever is higher (poll lag covers the
-        // gap between reserve and the engine seeing the request).
-        let capacity =
-            |name: &str| -> u32 { self.backend(name).map(|b| b.default_slots).unwrap_or(1) };
+        // Capacity is the live slot count the engine itself reports in its
+        // telemetry (Strata /v1/status concurrency, vLLM KV concurrency,
+        // MTPLX /health max_active_requests); 0 means not known yet / paused.
+        // Occupancy = engine serving and our reserved in-flight, whichever is
+        // higher (poll lag covers the gap between reserve and engine seeing it).
+        let capacity = |states: &HashMap<String, BackendState>, name: &str| -> u32 {
+            states.get(name).map(|s| s.requested).unwrap_or(0)
+        };
         let occupied = |states: &HashMap<String, BackendState>, name: &str| -> u32 {
             let s = states.get(name).cloned().unwrap_or_default();
             s.serving.max(self.inflight(name))
@@ -1955,11 +1946,19 @@ impl Balancer {
                 .map(|c| c.load(Ordering::Acquire))
                 .unwrap_or(0)
         };
+        let rule_limit = |states: &HashMap<String, BackendState>, name: &str, rule: &ContextSlotRule| -> u32 {
+            let cap = capacity(states, name);
+            if cap == 0 {
+                0
+            } else {
+                rule.slots.min(cap).max(1)
+            }
+        };
         let has_room = |states: &HashMap<String, BackendState>, name: &str| -> bool {
-            occupied(states, name) < capacity(name)
+            occupied(states, name) < capacity(states, name)
                 && !kv_full(states, name)
                 && ctx_rule(name)
-                    .map(|rule| long_busy(name) < rule.slots)
+                    .map(|rule| long_busy(name) < rule_limit(states, name, &rule))
                     .unwrap_or(true)
         };
 
@@ -1992,11 +1991,11 @@ impl Balancer {
                 .filter(|name| has_room(&states, name) && priority(name) == top)
                 .min_by(|a, b| {
                     let sa = (
-                        occupied(&states, a) as f64 / capacity(a) as f64,
+                        occupied(&states, a) as f64 / capacity(&states, a).max(1) as f64,
                         states.get(*a).map(|s| s.queued + s.waiting).unwrap_or(0),
                     );
                     let sb = (
-                        occupied(&states, b) as f64 / capacity(b) as f64,
+                        occupied(&states, b) as f64 / capacity(&states, b).max(1) as f64,
                         states.get(*b).map(|s| s.queued + s.waiting).unwrap_or(0),
                     );
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
@@ -2015,7 +2014,7 @@ impl Balancer {
             // (requests from other paths); trust the max of both signals.
             let engine = states.get(&name).map(|s| s.serving).unwrap_or(0);
             let base = cur.max(engine);
-            if base >= capacity(&name) {
+            if base >= capacity(&states, &name) {
                 return None; // raced full; let the caller queue
             }
             if counter
@@ -2031,10 +2030,11 @@ impl Balancer {
         let mut long_counter = None;
         if let Some(rule) = ctx_rule(&name) {
             let long = self.long_inflight_counter(&name)?;
+            let limit = rule_limit(&states, &name, &rule);
             let mut taken = false;
             loop {
                 let cur = long.load(Ordering::Acquire);
-                if cur >= rule.slots {
+                if cur >= limit {
                     break;
                 }
                 if long
@@ -2115,24 +2115,28 @@ impl Balancer {
                 // The node may disappear from the config while we sleep; the
                 // missing backend is the natural loop exit.
                 while let Some(backend) = balancer.backend(&task_name) {
-                    let slots = backend.default_slots;
                     let interval = Duration::from_secs_f64(balancer.hot().poll_interval_s.max(0.2));
                     let result = match backend.protocol() {
-                        Protocol::Strata => balancer.poll_once(&backend, slots).await,
-                        Protocol::OpenAi => balancer.poll_openai(&backend, slots).await,
+                        Protocol::Strata => balancer.poll_once(&backend).await,
+                        Protocol::OpenAi => balancer.poll_openai(&backend).await,
                     };
                     // Keep the write lock inside this block: holding it across
                     // the sleep below would stall every routing decision.
+                    let mut capacity_changed = false;
                     {
                         let mut states = balancer.states.write().await;
                         let state = states.entry(task_name.clone()).or_default();
                         match result {
                             Ok(polled) => {
                                 let metrics_ok = polled.detail.is_some();
+                                let old_up = state.up;
+                                let old_requested = state.requested;
                                 state.up = true;
                                 state.serving = polled.busy;
                                 state.requested = polled.requested.max(1);
                                 state.free = state.requested.saturating_sub(polled.busy);
+                                capacity_changed =
+                                    !old_up || state.requested != old_requested;
                                 if metrics_ok {
                                     state.queued = polled.queued;
                                     state.waiting = polled.waiting;
@@ -2163,6 +2167,11 @@ impl Balancer {
                                 // the stale metrics were just checked.
                             }
                         }
+                    }
+                    if capacity_changed {
+                        // Capacity discovery changed the gate; wake queued
+                        // requests instead of waiting out the poll timer.
+                        balancer.slot_freed.notify_waiters();
                     }
                     tokio::time::sleep(interval).await;
                 }
@@ -2401,7 +2410,7 @@ impl Balancer {
         Ok((status, headers, body))
     }
 
-    async fn poll_once(&self, backend: &Backend, slots: u32) -> anyhow::Result<Polled> {
+    async fn poll_once(&self, backend: &Backend) -> anyhow::Result<Polled> {
         // 5 s, not 2: a busy engine can be slow to answer while a huge prompt
         // is being read; a short timeout marks a healthy backend down.
         let (status_code, _, body) = self.fetch_bytes(backend, "/v1/status", 5.0).await?;
@@ -2433,10 +2442,12 @@ impl Balancer {
             .and_then(|a| a.get("in_flight"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
-        let requested = concurrency
+        let mut requested = concurrency
             .get("requested")
             .and_then(Value::as_u64)
-            .unwrap_or(slots as u64) as u32;
+            .or_else(|| concurrency.get("serving").and_then(Value::as_u64))
+            .filter(|v| *v > 0)
+            .unwrap_or(0) as u32;
         let mut running = 0u32;
         let mut queued = 0u32;
         let mut waiting = 0u32;
@@ -2459,6 +2470,12 @@ impl Balancer {
                                 .iter()
                                 .filter(|s| s.get("state").and_then(Value::as_str) != Some("idle"))
                                 .count() as u32;
+                        }
+                        if requested == 0 {
+                            requested = live
+                                .get("parallel")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as u32;
                         }
                     }
                     detail = Some(metrics);
@@ -2530,7 +2547,7 @@ impl Balancer {
             .unwrap_or(0) as u32;
         Ok(Polled {
             busy: active,
-            requested,
+            requested: requested.max(1),
             queued,
             waiting,
             outside,
@@ -2557,7 +2574,7 @@ impl Balancer {
     /// Prometheus `/metrics` for load. The running/waiting gauges and token
     /// counters are mapped onto the Strata `live` shape so selection and the
     /// dashboard need no per-engine branches.
-    async fn poll_openai(&self, backend: &Backend, slots: u32) -> anyhow::Result<Polled> {
+    async fn poll_openai(&self, backend: &Backend) -> anyhow::Result<Polled> {
         // A static catalog is always advertised; the provider's own list is
         // merged in when it has one.
         let mut ids: Vec<String> = backend.static_models.clone();
@@ -2608,6 +2625,19 @@ impl Balancer {
         ids.dedup();
         if ids.is_empty() {
             anyhow::bail!("model not loaded");
+        }
+        // Engines such as MTPLX expose their real concurrency in a JSON
+        // /health (`scheduler.config.max_active_requests`). Plain vLLM's
+        // /health is empty; its KV concurrency in /metrics is the fallback.
+        let mut health_capacity = None;
+        if backend.kind == "vllm" {
+            if let Ok((code, _, body)) = self.fetch_bytes(backend, "/health", 2.0).await {
+                if (200..300).contains(&code) {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        health_capacity = engine_capacity_from_health(&value);
+                    }
+                }
+            }
         }
         // /metrics is optional: LM Studio, MLX-VLM and plain OpenAI servers
         // often have none, and the gate still works from proxy reservations.
@@ -2784,8 +2814,30 @@ impl Balancer {
             smoothed
         };
 
+        // Optional hardware telemetry (vllm engines expose none themselves).
+        // Its sidecar can see the real process args and publish the exact
+        // engine slot count (`engine_slots`, e.g. vLLM --max-num-seqs).
+        let mut hardware = None;
+        if let Some(url) = backend.hw_url.as_deref() {
+            let mut request = self.client.get(url).timeout(Duration::from_millis(1500));
+            if let Some(token) = backend.telemetry_token.as_deref() {
+                request = request.bearer_auth(token);
+            }
+            if let Ok(resp) = request.send().await {
+                hardware = resp.json::<Value>().await.ok();
+            }
+        }
+        // Live capacity: exact sidecar value > engine /health > vLLM KV
+        // concurrency > conservative 1 for telemetry-less/cloud endpoints.
+        let capacity = hardware
+            .as_ref()
+            .and_then(engine_capacity_from_hardware)
+            .or(health_capacity)
+            .or_else(|| vllm_kv_capacity_from_metrics(&text))
+            .unwrap_or(1)
+            .max(1);
         let running_u = running.ceil().max(0.0) as u32;
-        let busy_slots = running_u.min(slots);
+        let busy_slots = running_u.min(capacity);
         // Without per-request telemetry, the slot state follows the aggregate
         // direction of the last interval: generating while tokens are being
         // produced, reading while only prompt tokens move. The old always-
@@ -2811,17 +2863,6 @@ impl Balancer {
                 })
             })
             .collect();
-        // Optional hardware telemetry (vllm engines expose none themselves).
-        let mut hardware = None;
-        if let Some(url) = backend.hw_url.as_deref() {
-            let mut request = self.client.get(url).timeout(Duration::from_millis(1500));
-            if let Some(token) = backend.telemetry_token.as_deref() {
-                request = request.bearer_auth(token);
-            }
-            if let Ok(resp) = request.send().await {
-                hardware = resp.json::<Value>().await.ok();
-            }
-        }
         // The hardware sidecar also names the real engine (MTPLX on the Mac);
         // the OpenAI-compatible backend itself is just "vllm". Prefer the
         // specific name so the Models/Engines cards do not mislabel it.
@@ -2875,8 +2916,8 @@ impl Balancer {
                 "queued": 0,
                 "running": shown_running,
                 "waiting": waiting.ceil().max(0.0) as u32,
-                "parallel": slots,
-                "outside_slots": shown_running.saturating_sub(slots),
+                "parallel": capacity,
+                "outside_slots": shown_running.saturating_sub(capacity),
                 "tok_s": shown_tok_s,
                 "prefill_tok_s_mean": prefill_tok_s,
                 "slots": slot_objs,
@@ -2906,14 +2947,12 @@ impl Balancer {
         }
         Ok(Polled {
             busy: running_u,
-            // Keep the capacity at the configured slots even when the engine
-            // over-admits (running > slots): that is exactly the over-admitted
-            // state the sticky rebalancer must detect. `busy` above already
-            // counts the excess for queue-depth scoring.
-            requested: slots,
+            // The engine-reported capacity; running above it is the real
+            // over-admitted state the sticky rebalancer must detect.
+            requested: capacity,
             queued: 0,
             waiting: waiting.ceil().max(0.0) as u32,
-            outside: running_u.saturating_sub(slots),
+            outside: running_u.saturating_sub(capacity),
             busy_slots,
             model: Some(ids[0].clone()),
             engine: Some(engine_label),
@@ -3078,9 +3117,9 @@ impl Balancer {
                 }
             }
             acc.max_context = acc.max_context.max(state.max_context);
-            // Capacity is a static gate, not a live signal: a down engine
-            // still counts towards the model's advertised slots.
-            acc.capacity += cfg.default_slots;
+            // Capacity is the live slot count reported by the engine; a down
+            // engine's last known capacity still describes the model's fleet.
+            acc.capacity += state.requested;
             // Cumulative counters survive a temporary outage: excluding them
             // would make the dashboard's "done" count go down.
             if let Some(totals) = state.detail.get("totals") {
@@ -3125,7 +3164,7 @@ impl Balancer {
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
                 .unwrap_or(state.serving);
-            let over = running.saturating_sub(cfg.default_slots);
+            let over = running.saturating_sub(state.requested);
             let solo = state
                 .outside
                 .saturating_sub(over)
@@ -3251,11 +3290,9 @@ impl Balancer {
             let inflight = self.inflight(&b.name);
             // Occupancy has one definition: the larger of what the engine
             // reports running and what this proxy has reserved. Capacity is
-            // the balancer's own gate (config), never the engine's configured
-            // slot count - they differ whenever the engine runs more slots
-            // than the gate admits.
+            // the live slot count collected from the engine telemetry.
             let busy = s.busy_slots.max(inflight);
-            let capacity = b.default_slots;
+            let capacity = s.requested;
             let free = capacity.saturating_sub(busy.min(capacity));
             let is_usable = self.usable(&states, &b.name).await;
             let enabled = self.enabled(&b.name);
@@ -3297,7 +3334,11 @@ impl Balancer {
                     .iter()
                     .map(|r| json!({
                         "min_tokens": r.min_tokens,
-                        "slots": r.slots,
+                        "slots": if s.requested > 0 {
+                            r.slots.min(s.requested).max(1)
+                        } else {
+                            r.slots
+                        },
                         "busy": self
                             .long_inflight_counter(&b.name)
                             .map(|c| c.load(Ordering::Acquire))
@@ -4458,11 +4499,7 @@ async fn dashboard_api(
             .and_then(|b| b.label.clone())
             .or_else(|| state.model.clone());
         let enabled = balancer.enabled(&name);
-        let gate_slots = if enabled {
-            backend.as_ref().map(|b| b.default_slots).unwrap_or(1)
-        } else {
-            0
-        };
+        let gate_slots = if enabled { state.requested } else { 0 };
         let inflight = balancer.inflight(&name);
         let busy = state.busy_slots.max(inflight);
         let free = gate_slots.saturating_sub(busy.min(gate_slots));
@@ -4882,7 +4919,7 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             "enabled": enabled,
             "draining": balancer.draining(&backend.name),
             "busy": busy,
-            "gate_slots": if enabled { backend.default_slots } else { 0 },
+            "gate_slots": if enabled { state.requested } else { 0 },
             "queued": state.queued,
             "waiting": state.waiting,
             "tok_s": tok_s,
@@ -5389,9 +5426,6 @@ fn validate_config(cfg: &Config) -> Vec<String> {
         if !seen.insert(name.to_string()) {
             errors.push(format!("duplicate node name '{name}'"));
         }
-        if b.default_slots > 64 {
-            errors.push(format!("node '{name}': slots must be between 0 and 64"));
-        }
         for (i, rule) in b.context_slots.iter().enumerate() {
             if rule.min_tokens == 0 {
                 errors.push(format!(
@@ -5401,12 +5435,6 @@ fn validate_config(cfg: &Config) -> Vec<String> {
             if rule.slots == 0 {
                 errors.push(format!(
                     "node '{name}': context_slots[{i}].slots must be at least 1"
-                ));
-            }
-            if rule.slots > b.default_slots {
-                errors.push(format!(
-                    "node '{name}': context_slots[{i}].slots ({}) must not exceed the node's slots ({})",
-                    rule.slots, b.default_slots
                 ));
             }
         }
@@ -5473,21 +5501,21 @@ fn validate_config(cfg: &Config) -> Vec<String> {
 /// `kind` strings.
 fn node_types() -> Value {
     json!([
-        {"id":"strata","title":"Strata engine","protocol":"strata","slots":1,
-         "description":"Native Strata: /v1/status and JSON /metrics give slots, expert-cache hit and queue depth."},
-        {"id":"inference","title":"Inference Server","protocol":"strata","slots":1,
+        {"id":"strata","title":"Strata engine","protocol":"strata",
+         "description":"Native Strata: /v1/status and JSON /metrics give live slots, expert-cache hit and queue depth."},
+        {"id":"inference","title":"Inference Server","protocol":"strata",
          "description":"Our own Strata-style server: /v1/status, /metrics, OpenAI /v1/chat/completions."},
-        {"id":"vllm","title":"vLLM","protocol":"openai","slots":4,
+        {"id":"vllm","title":"vLLM","protocol":"openai",
          "description":"OpenAI API plus Prometheus /metrics (running/waiting, KV cache, MTP acceptance)."},
-        {"id":"lmstudio","title":"LM Studio","protocol":"openai","slots":2,
+        {"id":"lmstudio","title":"LM Studio","protocol":"openai",
          "description":"OpenAI API only: no metrics, set the context window manually."},
-        {"id":"mlx-vlm","title":"MLX-VLM","protocol":"openai","slots":2,"unified":true,
+        {"id":"mlx-vlm","title":"MLX-VLM","protocol":"openai","unified":true,
          "description":"Apple-silicon OpenAI server: no metrics, set the context window manually. Unified memory: one MEM gauge, no separate VRAM."},
-        {"id":"hyperqwen","title":"HyperQwen","protocol":"openai","slots":2,
+        {"id":"hyperqwen","title":"HyperQwen","protocol":"openai",
          "description":"OpenAI-compatible HyperQwen server."},
-        {"id":"openai","title":"OpenAI-compatible","protocol":"openai","slots":1,
+        {"id":"openai","title":"OpenAI-compatible","protocol":"openai",
          "description":"Any server exposing /v1/models and /v1/chat/completions."},
-        {"id":"cloud","title":"Cloud provider","protocol":"openai","slots":2,"cloud":true,
+        {"id":"cloud","title":"Cloud provider","protocol":"openai","cloud":true,
          "description":"An upstream API this fleet does not run (9router, OpenAI, a vendor). List its models when it has no /v1/models; model_map renames a client model onto the provider's id."}
     ])
 }
@@ -5495,7 +5523,18 @@ fn node_types() -> Value {
 fn read_config_checked(path: &Path) -> (Value, Option<String>) {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(value) => (value, None),
+            Ok(mut value) => {
+                // `default_slots` is legacy config: capacity now comes live
+                // from engine telemetry, so the admin never sees or saves it.
+                if let Some(backends) = value.get_mut("backends").and_then(Value::as_array_mut) {
+                    for backend in backends {
+                        if let Some(map) = backend.as_object_mut() {
+                            map.remove("default_slots");
+                        }
+                    }
+                }
+                (value, None)
+            }
             Err(err) => (
                 json!({}),
                 Some(format!("config file does not parse: {err}")),
@@ -5842,7 +5881,7 @@ async fn admin_state(State(balancer): State<Arc<Balancer>>, headers: HeaderMap) 
             "protocol": match b.protocol() { Protocol::Strata => "strata", Protocol::OpenAi => "openai" },
             "endpoint": b.base_url,
             "transport": if b.unix_path().is_some() { "unix" } else { "http" },
-            "slots": b.default_slots,
+            "slots": s.requested,
             "label": b.label,
             "api_key_set": b.api_key.is_some(),
             "telemetry_token_set": b.telemetry_token.is_some(),
@@ -7278,6 +7317,18 @@ fn parse_sidecar_payload(value: Value) -> (Option<Vec<Value>>, Option<(f64, f64)
     }
 }
 
+/// Read one quoted label from a `{k="v",...}` label block.
+fn prometheus_label(labels: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=\"");
+    for part in labels.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix(&prefix) {
+            return value.strip_suffix('"').map(str::to_string);
+        }
+    }
+    None
+}
+
 /// Read a quoted label from the first sample of a metric family, e.g.
 /// `tensorfold:server_info{...,version="1.2.2",...} 1` -> "1.2.2".
 fn prom_label_value(text: &str, name: &str, key: &str) -> Option<String> {
@@ -7291,12 +7342,90 @@ fn prom_label_value(text: &str, name: &str, key: &str) -> Option<String> {
         };
         let close = rest.rfind('}')?;
         let labels = &rest[1..close];
-        let prefix = format!("{key}=\"");
-        for part in labels.split(',') {
-            let part = part.trim();
-            if let Some(value) = part.strip_prefix(&prefix) {
-                return value.strip_suffix('"').map(str::to_string);
+        if let Some(value) = prometheus_label(labels, key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Number of concurrent max-length requests the vLLM KV pool can hold, as
+/// published in `vllm:cache_config_info{kv_cache_max_concurrency=...}`.
+/// Floored per engine sample and summed over data-parallel engines; this is
+/// the live engine capacity fallback when a sidecar does not give the exact
+/// `max_num_seqs`.
+fn vllm_kv_capacity_from_metrics(text: &str) -> Option<u32> {
+    let mut total = 0u32;
+    let mut found = false;
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("vllm:cache_config_info") else {
+            continue;
+        };
+        if !rest.starts_with('{') {
+            continue;
+        }
+        let Some(close) = rest.rfind('}') else {
+            continue;
+        };
+        let Some(raw) = prometheus_label(&rest[1..close], "kv_cache_max_concurrency") else {
+            continue;
+        };
+        if let Ok(value) = raw.parse::<f64>() {
+            if value.is_finite() && value > 0.0 {
+                total = total.saturating_add(value.floor().max(1.0) as u32);
+                found = true;
             }
+        }
+    }
+    found.then_some(total.max(1))
+}
+
+fn positive_u32(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+}
+
+fn value_at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(root, |cur, key| cur.get(*key))
+}
+
+/// Engine-reported concurrency from an OpenAI-compatible `/health` JSON.
+/// MTPLX publishes `scheduler.config.max_active_requests`; other engines may
+/// expose `max_num_seqs`/`concurrency.requested`. Plain text/empty `/health`
+/// (vLLM) yields None and falls through to metrics.
+fn engine_capacity_from_health(value: &Value) -> Option<u32> {
+    for path in [
+        &["scheduler", "config", "max_active_requests"][..],
+        &["concurrency", "requested"][..],
+        &["concurrency", "serving"][..],
+        &["max_num_seqs"][..],
+        &["max_active_requests"][..],
+        &["engine_slots"][..],
+        &["slots"][..],
+    ] {
+        if let Some(cap) = value_at(value, path).and_then(positive_u32) {
+            return Some(cap);
+        }
+    }
+    None
+}
+
+/// Exact engine slot count from a telemetry sidecar (`/hw`), when it can see
+/// the real process arguments (e.g. vLLM `--max-num-seqs`).
+fn engine_capacity_from_hardware(value: &Value) -> Option<u32> {
+    for key in [
+        "engine_slots",
+        "max_num_seqs",
+        "max_active_requests",
+        "capacity",
+    ] {
+        if let Some(cap) = value.get(key).and_then(positive_u32) {
+            return Some(cap);
         }
     }
     None
@@ -9066,26 +9195,58 @@ async fn shutdown_signal(balancer: Arc<Balancer>) {
 mod tests {
     use super::*;
 
+    /// Build a test balancer and seed each backend's dynamic live capacity
+    /// from a legacy fixture `default_slots` field (default 1), so routing
+    /// tests do not need a mock poller.
+    fn balancer_from_test_json(json: &str) -> Arc<Balancer> {
+        let value: Value = serde_json::from_str(json).unwrap();
+        let caps: Vec<(String, u32)> = value
+            .get("backends")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|b| {
+                        let name = b.get("name")?.as_str()?.to_string();
+                        let slots = b
+                            .get("default_slots")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as u32;
+                        Some((name, slots))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cfg: Config = serde_json::from_value(value).unwrap();
+        let balancer = Balancer::new(cfg).unwrap();
+        {
+            let mut states = balancer.states.try_write().unwrap();
+            for (name, slots) in caps {
+                if let Some(state) = states.get_mut(&name) {
+                    state.requested = slots;
+                    state.free = slots;
+                }
+            }
+        }
+        balancer
+    }
+
     fn test_balancer() -> Arc<Balancer> {
-        let cfg: Config = serde_json::from_str(
+        balancer_from_test_json(
             r#"{"backends":[
                 {"name":"atlant","base_url":"http://atlant.test","default_slots":3},
                 {"name":"zeus","base_url":"http://zeus.test","default_slots":4}
             ]}"#,
         )
-        .unwrap();
-        Balancer::new(cfg).unwrap()
     }
 
     fn test_balancer_with_token(token: &str) -> Arc<Balancer> {
-        let cfg: Config = serde_json::from_str(&format!(
+        balancer_from_test_json(&format!(
             r#"{{"dashboard_token":"{token}","backends":[
                 {{"name":"atlant","base_url":"http://atlant.test","default_slots":3}},
                 {{"name":"zeus","base_url":"http://zeus.test","default_slots":4}}
             ]}}"#
         ))
-        .unwrap();
-        Balancer::new(cfg).unwrap()
     }
 
     async fn set(balancer: &Balancer, name: &str, free: u32, queued: u32) {
@@ -9204,12 +9365,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_backend_queues_the_request_until_a_slot_is_released() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"queue_timeout_s":2.0,"poll_interval_s":0.05,
                 "backends":[{"name":"only","base_url":"http://only.test","default_slots":1}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "only", 1, 0).await;
 
         let (name, guard) = balancer.try_reserve(None, 0, None).await.unwrap();
@@ -9253,12 +9412,10 @@ mod tests {
         // A context_slots rule gives long contexts only part of the node:
         // the third long request waits although general slots remain, while
         // short work keeps streaming through the rest of the gate.
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[{"name":"only","base_url":"http://only.test","default_slots":4,
                 "context_slots":[{"min_tokens":20000,"slots":2}]}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "only", 4, 0).await;
 
         let first = balancer.try_reserve(None, 30000, None).await.unwrap();
@@ -9283,15 +9440,13 @@ mod tests {
     async fn a_long_request_falls_through_to_an_open_node() {
         // The rule shapes one node, not the fleet: with the gated node's side
         // pool full, a long request lands on the open node of the same model.
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"gated","base_url":"http://gated.test","default_slots":4,
                  "context_slots":[{"min_tokens":20000,"slots":1}]},
                 {"name":"open","base_url":"http://open.test","default_slots":4}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         // Nodes start `up` before their first poll; park the open node so the
         // first long request lands on the gated one deterministically.
         {
@@ -9336,12 +9491,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_locally_down_node_with_a_fresh_peer_view_reports_via_peer() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"poll_interval_s":0.05,"peers":["http://peer.test"],
                 "backends":[{"name":"n","base_url":"http://n.test","default_slots":2,"vision":true}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         // Nodes start `up` before their first poll; the peer path only
         // matters when our own view is down.
         {
@@ -9444,14 +9597,12 @@ mod tests {
 
     #[tokio::test]
     async fn media_requests_land_only_on_vision_backends() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"vision","base_url":"http://v.test","default_slots":4,"vision":true},
                 {"name":"textonly","base_url":"http://t.test","default_slots":4}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "vision", 4, 0).await;
         set(&balancer, "textonly", 4, 0).await;
 
@@ -9500,8 +9651,8 @@ mod tests {
             "errors: {errors:?}"
         );
         assert!(
-            errors.iter().any(|e| e.contains("must not exceed")),
-            "errors: {errors:?}"
+            !errors.iter().any(|e| e.contains("must not exceed")),
+            "rule slots are capped at runtime against live capacity: {errors:?}"
         );
     }
 
@@ -9509,13 +9660,11 @@ mod tests {
     async fn a_busy_model_does_not_fall_through_to_a_free_other_model() {
         // A free slot on a backend that does not serve the requested model is
         // not a reason to route there: the request waits for its own model.
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"queue_timeout_s":2.0,"poll_interval_s":0.05,"backends":[
                 {"name":"a","base_url":"http://a.test","default_slots":1},
                 {"name":"b","base_url":"http://b.test","default_slots":1}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "a", 1, 0).await;
         set(&balancer, "b", 1, 0).await;
         {
@@ -9585,13 +9734,11 @@ mod tests {
     async fn a_vllm_backend_at_full_kv_is_treated_as_full() {
         // vLLM admits past --max-num-seqs only by preempting; at 95% KV the
         // request must wait in the proxy queue, not inside the engine.
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"atlant","base_url":"http://a.test","default_slots":1},
                 {"name":"vllm","base_url":"http://v.test","default_slots":2,"kind":"vllm"}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "atlant", 1, 0).await;
         set(&balancer, "vllm", 2, 0).await;
         {
@@ -9652,7 +9799,6 @@ mod tests {
         assert!(joined.contains("unknown kind"), "{joined}");
         assert!(joined.contains("endpoint must be"), "{joined}");
         assert!(joined.contains("absolute"), "{joined}");
-        assert!(joined.contains("slots must be"), "{joined}");
     }
 
     #[test]
@@ -9731,13 +9877,11 @@ mod tests {
 
     #[tokio::test]
     async fn higher_priority_is_chosen_first() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"low","base_url":"http://a.test","default_slots":4,"priority":0},
                 {"name":"high","base_url":"http://b.test","default_slots":1,"priority":10}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "low", 4, 0).await;
         set(&balancer, "high", 1, 0).await;
         assert_eq!(pick(&balancer, None).await, Some("high".into()));
@@ -9750,12 +9894,10 @@ mod tests {
     #[tokio::test]
     async fn admin_password_session_authorizes() {
         use axum::http::HeaderValue;
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"admin_password":"secret","backends":[
                 {"name":"a","base_url":"http://a.test","default_slots":1}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         let mut headers = HeaderMap::new();
         assert!(!balancer.admin_authorized(&headers).await);
         balancer
@@ -9772,15 +9914,13 @@ mod tests {
 
     #[tokio::test]
     async fn model_groups_split_tps_by_model() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"a","base_url":"http://a.test","default_slots":1,"label":"flash"},
                 {"name":"b","base_url":"http://b.test","default_slots":1,"label":"flash"},
                 {"name":"c","base_url":"http://c.test","default_slots":8,"kind":"vllm","label":"small"},
                 {"name":"d","base_url":"http://d.test","default_slots":4,"label":"flash","enabled":false}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         {
             let mut states = balancer.states.write().await;
             let a = states.get_mut("a").unwrap();
@@ -9912,14 +10052,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_display_label_is_not_a_model_alias() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"a","base_url":"http://a.test","default_slots":1,"label":"shared"},
                 {"name":"b","base_url":"http://b.test","default_slots":1,"label":"other"}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         set(&balancer, "a", 1, 0).await;
         set(&balancer, "b", 1, 0).await;
         {
@@ -10367,13 +10505,11 @@ mod tests {
 
     #[tokio::test]
     async fn token_lane_cap_is_tighter_and_aliases_share_the_pool() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[{"name":"spark","base_url":"http://spark.test","default_slots":4,
                 "models":["Qwen4-35B-A3B-NVFP4"],
                 "model_map":{"Qwen4-35B-A3B-NVFP4":"auto-medium"}}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         balancer
             .hot
             .write()
@@ -10420,12 +10556,10 @@ mod tests {
 
     #[tokio::test]
     async fn strates_aliases_share_a_pool_through_the_backend_label() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[{"name":"zeus","base_url":"http://zeus.test","default_slots":4,
                 "label":"Flash-Next"}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         {
             let mut states = balancer.states.write().await;
             states.get_mut("zeus").unwrap().models = vec![
@@ -10657,12 +10791,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_backend_allowlist_filters_the_gate() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[{"name":"a","base_url":"http://127.0.0.1:1"},
                              {"name":"b","base_url":"http://127.0.0.1:2"}]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         let allow: HashSet<String> = ["b".to_string()].into_iter().collect();
         let (name, _guard) = balancer
             .try_reserve_for_with(None, 0, None, None, false, Some(&allow))
@@ -10764,15 +10896,13 @@ mod tests {
 
     #[test]
     fn unified_memory_is_tri_state() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"auto","base_url":"http://a.test"},
                 {"name":"on","base_url":"http://b.test","unified_memory":true},
                 {"name":"off","base_url":"http://c.test","unified_memory":false}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         assert_eq!(balancer.backend("auto").unwrap().unified_memory, None);
         assert_eq!(balancer.backend("on").unwrap().unified_memory, Some(true));
         assert_eq!(balancer.backend("off").unwrap().unified_memory, Some(false));
@@ -11316,25 +11446,51 @@ mod tests {
     }
 
     #[test]
-    fn backend_kind_defaults_to_strata() {
-        let cfg: Config = serde_json::from_str(
-            r#"{"backends":[{"name":"a","base_url":"http://a","default_slots":3}]}"#,
+    fn dynamic_capacity_parsers_read_engine_telemetry() {
+        let metrics = "# HELP vllm:cache_config_info\nvllm:cache_config_info{kv_cache_max_concurrency=\"6.964\",engine=\"0\"} 1.0\n";
+        assert_eq!(vllm_kv_capacity_from_metrics(metrics), Some(6));
+        let two = "vllm:cache_config_info{kv_cache_max_concurrency=\"2.9\",engine=\"0\"} 1\nvllm:cache_config_info{kv_cache_max_concurrency=\"3.1\",engine=\"1\"} 1\n";
+        assert_eq!(vllm_kv_capacity_from_metrics(two), Some(5));
+        assert_eq!(vllm_kv_capacity_from_metrics(""), None);
+
+        let health = json!({"scheduler": {"config": {"max_active_requests": 4}}});
+        assert_eq!(engine_capacity_from_health(&health), Some(4));
+        assert_eq!(engine_capacity_from_health(&json!({})), None);
+        let strata = json!({"concurrency": {"requested": 3}});
+        assert_eq!(engine_capacity_from_health(&strata), Some(3));
+
+        let hw = json!({"engine_slots": 6, "gpu_util": 0.0});
+        assert_eq!(engine_capacity_from_hardware(&hw), Some(6));
+        assert_eq!(engine_capacity_from_hardware(&json!({"gpu_util": 1.0})), None);
+    }
+
+    #[test]
+    fn slot_capacity_is_not_part_of_serialized_backend_config() {
+        let cfg: BackendCfg = serde_json::from_str(
+            r#"{"name":"legacy","base_url":"http://a.test","default_slots":6}"#,
         )
         .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        let encoded = serde_json::to_value(&cfg).unwrap();
+        assert!(encoded.get("default_slots").is_none());
+        assert_eq!(cfg.name, "legacy");
+    }
+
+    #[test]
+    fn backend_kind_defaults_to_strata() {
+        let balancer = balancer_from_test_json(
+            r#"{"backends":[{"name":"a","base_url":"http://a","default_slots":3}]}"#,
+        );
         assert_eq!(balancer.backend("a").unwrap().kind, "strata");
     }
 
     #[test]
     fn config_accepts_vllm_kind() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"atlant","base_url":"http://a","default_slots":3},
                 {"name":"spark","base_url":"http://s","default_slots":4,"kind":"vllm"}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         assert_eq!(balancer.backend("spark").unwrap().kind, "vllm");
         assert_eq!(balancer.backends().len(), 2);
     }
@@ -11356,14 +11512,12 @@ mod tests {
 
     #[test]
     fn outstanding_counts_inflight_and_queued() {
-        let cfg: Config = serde_json::from_str(
+        let balancer = balancer_from_test_json(
             r#"{"backends":[
                 {"name":"atlant","base_url":"http://a","default_slots":2},
                 {"name":"spark","base_url":"http://s","default_slots":2}
             ]}"#,
-        )
-        .unwrap();
-        let balancer = Balancer::new(cfg).unwrap();
+        );
         assert_eq!(balancer.outstanding(), 0);
         balancer
             .inflight_counter("atlant")
