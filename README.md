@@ -1,5 +1,7 @@
 # Inference Balancer
 
+**English** · [Русский](README.ru.md)
+
 A least-loaded, model-aware proxy for LLM inference engines, packaged as a
 product: one binary (or one `docker compose up`), a shared configuration store
 for the whole fleet, client tokens with access control and quotas, cloud
@@ -11,7 +13,7 @@ HTTP(S), a local Unix socket, or a remote cloud API — and it never sends an
 engine more concurrent work than the engine can run.
 
 ```
-clients ──► balancer ──► engines (local slots, model + context aware)
+clients ──► balancer ──► engines (live slot capacity, model + context aware)
               │
               ├──► cloud endpoints (9router, OpenAI, any vendor API)
               └──► NATS JetStream KV  (config, users, tokens, usage, dashboards)
@@ -39,14 +41,31 @@ free slot on an engine that serves a different model does not satisfy it.
 | Area | What it does |
 |---|---|
 | Routing | least-loaded per slot, node priority tiers, conversation stickiness (`x-conversation-id` / `x-session-id` / `x-thread-id`), per-model matching, max-context routing, vision-aware routing (media requests only go to `vision: true` nodes), 400 context-overflow failover |
-| Admission | hard slot gate (CAS reservations), proxy queue with timeout and `Retry-After`, vLLM KV gate at 90%, immediate 413 for prompts that fit no backend, 404 for unknown models |
+| Admission | live slot-capacity discovery from engine telemetry, hard slot gate (CAS reservations), proxy queue with timeout and `Retry-After`, vLLM KV gate at 90%, immediate 413 for prompts that fit no backend, 404 for unknown models |
 | Backends | Strata and Inference Server (`/v1/status` + JSON `/metrics`), vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI (`/v1/models` + optional Prometheus metrics), **cloud endpoints** (`kind: cloud`, static model catalog, `model_map`), network or Unix-socket IPC, per-node API key and context override |
 | Shared store | NATS JetStream KV as the fleet's source of truth: nodes, tunables, peers, users, tokens, quotas, dashboard layouts; applied live by every node without a restart, with an on-disk cache for NATS outages |
 | Access control | `auth_mode: open \| token`; per-token model and node allowlists (glob), `rpm`, concurrency, daily/monthly token quotas (fleet-wide), enable/disable, rotation, one-time secret display |
 | Telemetry | per-model and per-node TPS/prefill/slots/queue/hit/KV, live requests, per-request Strata history, proxy-observed prompt/output tokens, TTFT, decode rate, finish reason, hardware merge from `hw_url`, request log with `ip` / `user` / token hint |
-| Dashboard | WYSIWYG widget board (gridstack): models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, **token usage** and a **routing** view (client → engine lanes coloured by stage, with the prefix-cache share); per-widget column selection, chart palettes/scales; several named boards shared across the fleet, one of them the default |
+| Dashboard | WYSIWYG widget board (gridstack): models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, **token usage** and a **routing** view (client → engine lanes coloured by stage, with the prefix-cache share); per-widget column selection, chart palettes/scales; per-node named boards stored in the shared store, with a default per node |
 | Admin | node CRUD + live probe, enable/disable, drain/undrain, fleet queue and history, **Users & tokens** tab, cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart |
 | Safety | config validation before write, last ten backups, atomic replace, password-only admin login (8 h HttpOnly session), optional dashboard token, secrets never echoed back, admin audit log, graceful drain on SIGTERM for streaming clients |
+
+## Screenshots
+
+The screenshots use demo backends, models and users with anonymized names.
+
+![Inference Balancer dashboard](docs/screenshots/dashboard.png)
+
+*Main dashboard board: live models and engines, routing lanes, proxy queue,
+token usage, request history and the balancer log.*
+
+<p>
+  <img src="docs/screenshots/admin-nodes.png" alt="Admin — Nodes" width="49%">
+  <img src="docs/screenshots/admin-users.png" alt="Admin — Users &amp; tokens" width="49%">
+</p>
+
+*Admin: backend nodes with live slot capacity; users, tokens and model-lane
+defaults.*
 
 ## Quick start
 
@@ -58,13 +77,14 @@ open http://localhost:20129/dashboard
 
 This starts the balancer and a single-node NATS with JetStream. The balancer
 seeds the KV bucket from `config.json` on first start; from then on the bucket
-is the truth and `config.json` is only a bootstrap/backup copy.
+is the truth and `config.json` is only a bootstrap/backup copy. The dashboard
+is at `/dashboard`, the admin UI at `/admin`.
 
 Reference a secret from the environment anywhere in the config — the committed
 file never holds one:
 
 ```json
-{ "api_key": "${INFERNIX_API_KEY}", "admin_password": "${ADMIN_PASSWORD}" }
+{ "api_key": "${ENGINE_API_KEY}", "admin_password": "${ADMIN_PASSWORD}" }
 ```
 
 A missing variable leaves the placeholder literal on purpose: authentication
@@ -77,12 +97,13 @@ cargo build --release
 ./target/release/inference-balancer --config /etc/inference-balancer/config.json
 ```
 
-The systemd unit is `inference-balancer.service`; applying config from the
-admin writes the file and exits, and systemd brings the process back in a few
-seconds. Stopping is graceful: on SIGTERM the balancer stops admitting new
-inference (`503 balancer_draining` with `Retry-After`), lets in-flight requests
-finish, then hands off to axum's graceful shutdown (`shutdown_drain_s`, default
-300 s).
+The systemd unit is `inference-balancer.service`. In file mode, applying config
+from the admin writes the file and exits; systemd brings the process back in a
+few seconds. In shared-store mode, config edits apply live fleet-wide and only
+`listen`/`port` changes need a restart. Stopping is graceful: on SIGTERM the
+balancer stops admitting new inference (`503 balancer_draining` with
+`Retry-After`), lets in-flight requests finish, then hands off to axum's
+graceful shutdown (`shutdown_drain_s`, default 300 s).
 
 ## The shared store
 
@@ -105,7 +126,8 @@ password must match, `node_id` must be unique per node:
 - Keys: `settings`, `backend.<name>`, `user.<name>`, `token.<id>`,
   `usage.<node>.<token>.<window>`, `board.<node>.<name>`, `board_default.<node>`
   (per-node dashboard layouts; the pre-0.2.2 fleet-wide `dashboard.<name>` is
-  migrated into every node's own namespace on first start).
+  migrated into every node's own namespace on first start). Fleet-wide lane
+  counters live in a separate `<bucket>-lanes` bucket.
 - Any node may edit anything: a change made in one admin applies everywhere in
   about a second (the watcher applies the diff in-process; only `listen/port`
   needs a restart).
@@ -129,7 +151,7 @@ at creation. Per token:
 
 | Field | Meaning |
 |---|---|
-| `models` | glob allowlist (`qwen3.8-*`); empty means any |
+| `models` | glob allowlist (`model-*`); empty means any |
 | `backends` | node allowlist; empty means any |
 | `rpm` | requests per minute **on the node** that serves it |
 | `concurrency` | simultaneous requests **fleet-wide** (one CAS counter, like the model lanes) |
@@ -177,7 +199,7 @@ back (strict, no request is admitted under an unenforceable fleet cap). A
 single NATS node failure does not trigger this: the 3-node cluster keeps quorum
 with 2 alive.
 Model aliases that a `model_map` collapses onto one engine id share a pool
-(`Qwen4-35B-A3B-NVFP4` and `auto-medium` cannot together exceed the cap).
+(`model-0` and its client alias cannot together exceed the cap).
 The admin (**Users & tokens**) edits the defaults, the per-user map and the
 per-token map; changes apply fleet-wide without a restart.
 
@@ -187,13 +209,13 @@ A cloud endpoint is a node with `kind: cloud`:
 
 ```json
 {
-  "name": "9router",
+  "name": "cloud-0",
   "kind": "cloud",
-  "base_url": "https://9router.example/v1",
-  "api_key": "${NINE_ROUTER_KEY}",
+  "base_url": "https://cloud.example/v1",
+  "api_key": "${CLOUD_API_KEY}",
   "cloud": true,
-  "models": ["gpt-6-astra", "glm-5.3-flash"],
-  "model_map": { "fast": "glm-5.3-flash" }
+  "models": ["model-0", "model-1"],
+  "model_map": { "fast": "model-1" }
 }
 ```
 
@@ -240,6 +262,13 @@ POST /admin/login                 {password}   (no username; sets a session cook
 POST /admin/logout
 GET  /api/admin/state
 GET  /api/admin/store             store status + snapshot
+GET  /api/admin/users             POST /api/admin/users        (create/update)
+DELETE /api/admin/users/:name
+POST /api/admin/tokens            (returns the secret once)
+PATCH /api/admin/tokens/:id       DELETE /api/admin/tokens/:id
+POST /api/admin/tokens/:id/rotate
+POST /api/admin/auth              {mode: open|token}
+POST /api/admin/model_lanes
 POST /api/admin/validate          {config}
 POST /api/admin/test              {name} | {node}
 PUT  /api/admin/config            {config, apply}
@@ -251,15 +280,10 @@ POST /api/admin/sticky/clear
 GET  /api/admin/backups
 POST /api/admin/rollback          {file}
 GET  /api/admin/diagnostics
-GET  /api/admin/users             POST /api/admin/users        (create/update)
-DELETE /api/admin/users/:name
-GET  /api/admin/tokens            POST /api/admin/tokens       (returns the secret once)
-PATCH /api/admin/tokens/:id       DELETE /api/admin/tokens/:id
-POST /api/admin/tokens/:id/rotate
-POST /api/admin/auth              {mode: open|token}
 GET  /api/dashboards              GET/PUT/DELETE /api/dashboards/:name
-POST /api/dashboards/default
-GET  /api/fleet/queue             GET /api/fleet/requests      GET /api/recent
+POST /api/dashboards/default      {name}
+GET  /api/fleet/queue             GET /api/fleet/requests      GET /api/fleet/engines
+GET  /api/live                    GET /api/recent
 GET  /api/token-usage?window=today|month     (per-key spend for a window)
 GET  /api/v0/models                          (LM Studio catalog shim)
 ```
@@ -288,13 +312,13 @@ carries the in-flight requests together with the client that made them
   "name": "engine-a",
   "kind": "vllm",
   "base_url": "http://10.0.0.5:8000",
-  "label": "qwen3.8-27b",
+  "label": "model-0",
   "max_context": 0,
   "priority": 0,
   "vision": false,
   "hw_url": "http://10.0.0.5:8097/hw",
   "requests_url": "http://10.0.0.5:8097/requests",
-  "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
+  "telemetry_token": "${TELEMETRY_TOKEN}",
   "api_key": "optional-bearer"
 }
 ```
@@ -320,21 +344,31 @@ conversations; stickiness still keeps an existing conversation where it is.
 ## Benchmarks
 
 `bench/bench_openai.py` measures any OpenAI-compatible endpoint with fresh
-prompts (TTFT, per-request decode, aggregate). Endpoints and model names come
-from the gitignored `.env` (see `.env.example`); results live in
+prompts (TTFT, per-request decode, aggregate); `bench/bench_prefill.py` and
+`bench/bench_batch.py` cover prefill and batched runs. Endpoints and model names
+come from the gitignored `.env` (see `.env.example`); results live in
 `bench/results/`.
 
 ## Tests and CI
 
 ```sh
-cargo test --release          # unit tests: fake backends, no cluster needed
+cargo test --release --locked  # unit tests: fake backends, no cluster needed
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --release -- -D warnings
 docker build -t inference-balancer .
 ```
 
-CI runs the same three checks plus an image build and a `docker compose config`
+CI runs the same checks plus an image build and a `docker compose config`
 validation on every push.
+
+## Documentation
+
+- [DEPLOY.md](DEPLOY.md) — deployment and operations for our fleet (systemd,
+  Docker, NATS store, mirrors, diagnostics).
+- [telemetry/README.md](telemetry/README.md) — telemetry sidecars for
+  TensorFold/Infernix, MTPLX and Spark hardware/request telemetry.
+- [CHANGELOG.md](CHANGELOG.md) — release history.
+- [Русская документация](README.ru.md) — Russian translation of this README.
 
 ## License
 

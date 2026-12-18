@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -36,13 +36,13 @@
 <form class="card" id="form" autocomplete="on">
   <h1>Inference <span>Balancer</span></h1>
   <div class="sub"><span class="dot"></span>admin access</div>
-  <label for="password">Пароль</label>
+  <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password"
          autofocus placeholder="••••••••" required>
-  <button id="go" type="submit">войти</button>
+  <button id="go" type="submit">Sign in</button>
   <div id="err"></div>
   <div class="foot">
-    Только пароль, без имени пользователя. Сессия живёт 8 часов.<br>
+    Password only, no username. The session lasts 8 hours.<br>
     <a href="/dashboard">← live dashboard</a>
   </div>
 </form>
@@ -67,11 +67,11 @@ form.addEventListener("submit", async (ev) => {
       location.replace("/admin");
       return;
     }
-    err.textContent = data.error || "неверный пароль";
+    err.textContent = data.error || "wrong password";
     err.style.display = "block";
     input.select();
   } catch (e) {
-    err.textContent = "балансировщик недоступен: " + (e.message || e);
+    err.textContent = "balancer unavailable: " + (e.message || e);
     err.style.display = "block";
   } finally {
     go.disabled = false;

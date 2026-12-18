@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -127,7 +127,7 @@
       <h2 id="editorTitle">Node editor</h2>
       <div class="grid3">
         <div class="field"><label>Name <span class="hint" data-tip="Short unique name used in logs, routing and the dashboard (letters, digits, '-', '_', '.').">?</span></label>
-          <input id="fName" placeholder="atlant"></div>
+          <input id="fName" placeholder="swarm-0"></div>
         <div class="field"><label>Type <span class="hint" data-tip="Wire protocol family. Strata/Inference Server expose /v1/status and JSON /metrics; vLLM/LM Studio/MLX-VLM/HyperQwen/OpenAI use /v1/models and optional Prometheus /metrics.">?</span></label>
           <select id="fKind"></select></div>
         <div class="field"><label>Transport <span class="hint" data-tip="Network = http(s):// URL. IPC = HTTP over a local Unix domain socket (unix:/run/name.sock), no TCP port needed.">?</span></label>
@@ -137,11 +137,11 @@
         <div class="field"><label>Priority <span class="hint" data-tip="Higher priority wins for new conversations when several nodes have a free slot. Stickiness still keeps an existing conversation where it is. 0 = normal.">?</span></label>
           <input id="fPriority" type="number" min="0" max="1000" value="0"></div>
         <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
-          <input id="fLabel" placeholder="qwen3.8-flash-next"></div>
+          <input id="fLabel" placeholder="model-0"></div>
         <div class="field"><label>Static models <span class="hint" data-tip="Cloud providers often expose no /v1/models: list the model ids here (comma-separated). They are advertised and routed exactly like engine-reported ones.">?</span></label>
-          <input id="fModels" placeholder="qwen3.8-flash-next, glm-5.3"></div>
+          <input id="fModels" placeholder="model-0, model-1"></div>
         <div class="field"><label>Model map <span class="hint" data-tip="Client model → upstream model, one per line (client: provider-id). Lets your token model ride on the provider's own id; the response keeps the provider's name.">?</span></label>
-          <textarea id="fModelMap" rows="2" placeholder="qwen3.8-flash-next: qwen/qwen3.8-flash-next-2026-11-01"></textarea></div>
+          <textarea id="fModelMap" rows="2" placeholder="model-0: vendor/model-0"></textarea></div>
         <div class="field"><label>Cloud node <span class="hint" data-tip="Marks an upstream provider this fleet does not run: the dashboard groups it as a cloud point. Routing is the same as openai.">?</span></label>
           <input type="checkbox" id="fCloud">
         </div>
@@ -259,7 +259,7 @@
         defaults too, counted per TCP peer address. Over the cap a request waits in the queue for a
         lane (queue timeout, like a backend slot). Counted fleet-wide (one KV counter for all
         balancers), queue time included;
-        0 = unlimited. Engine aliases of one model (e.g. auto-big and qwen3.8-flash-next) share the pool.
+        0 = unlimited. Engine aliases of one model (e.g. model-0 and model-1) share the pool.
       </div>
       <div class="row">
         <label>default for unlisted models
@@ -269,8 +269,8 @@
         <span class="muted" id="lanesHint"></span>
       </div>
       <div class="field" style="margin-top:6px">
-        <label>per-model defaults <span class="hint" data-tip="One per line: model: max lanes, e.g. auto-medium: 2. A user override replaces the value; 0 removes the cap. Engine aliases of one model share a pool.">?</span></label>
-        <textarea id="lanesModels" rows="3" placeholder="auto-medium: 2&#10;auto-big: 3"></textarea>
+        <label>per-model defaults <span class="hint" data-tip="One per line: model: max lanes, e.g. model-0: 2. A user override replaces the value; 0 removes the cap. Engine aliases of one model share a pool.">?</span></label>
+        <textarea id="lanesModels" rows="3" placeholder="model-0: 2&#10;model-1: 3"></textarea>
       </div>
       <div class="row" style="margin-top:8px">
         <label>total per unlisted model, all users
@@ -279,7 +279,7 @@
       </div>
       <div class="field" style="margin-top:6px">
         <label>fleet totals per model <span class="hint" data-tip="The ceiling for the model itself, all users together; one per line, model: lanes. Independent of the per-user defaults above; 0 removes it.">?</span></label>
-        <textarea id="lanesTotals" rows="2" placeholder="auto-medium: 4"></textarea>
+        <textarea id="lanesTotals" rows="2" placeholder="model-0: 4"></textarea>
       </div>
       <div class="row" style="margin-top:8px">
         <label>if the counter store is unreachable
@@ -316,7 +316,7 @@
       </div>
       <div class="field" style="margin-top:6px">
         <label>model lanes <span class="hint" data-tip="Per-model override, one per line: model: max lanes. 0 = unlimited for this user; a model omitted here uses the fleet default.">?</span></label>
-        <textarea id="eUserLanes" rows="3" placeholder="auto-medium: 2"></textarea>
+        <textarea id="eUserLanes" rows="3" placeholder="model-0: 2"></textarea>
       </div>
       <div class="row" style="margin-top:8px">
         <button id="saveUserBtn" class="primary">save user</button>
@@ -334,8 +334,8 @@
       <div class="row" style="margin-top:8px">
         <label>user <select id="tokUser"><option value="">— unassigned —</option></select></label>
         <input id="tokNote" placeholder="note" size="16">
-        <label>models <input id="tokModels" placeholder="qwen3.8-* (empty = all)" size="20"></label>
-        <label>nodes <input id="tokBackends" placeholder="atlant,zeus (empty = all)" size="18"></label>
+        <label>models <input id="tokModels" placeholder="model-* (empty = all)" size="20"></label>
+        <label>nodes <input id="tokBackends" placeholder="swarm-0,swarm-1 (empty = all)" size="18"></label>
       </div>
       <div class="row" style="margin-top:6px">
         <label>rpm <input id="tokRpm" type="number" min="0" placeholder="0" style="width:70px"></label>
@@ -363,12 +363,12 @@
         <div class="field"><label>user <span class="hint" data-tip="Tokens may be unassigned; a user only groups them and can be disabled fleet-wide.">?</span></label>
           <select id="eTokUser"></select></div>
         <div class="field"><label>note</label><input id="eTokNote" placeholder="who/what uses it"></div>
-        <div class="field"><label>models (glob, empty = all)</label><input id="eTokModels" placeholder="qwen3.8-*"></div>
-        <div class="field"><label>nodes (empty = all)</label><input id="eTokBackends" placeholder="atlant, zeus"></div>
+        <div class="field"><label>models (glob, empty = all)</label><input id="eTokModels" placeholder="model-*"></div>
+        <div class="field"><label>nodes (empty = all)</label><input id="eTokBackends" placeholder="swarm-0, swarm-1"></div>
         <div class="field"><label>rpm (0 = no limit)</label><input id="eTokRpm" type="number" min="0"></div>
         <div class="field"><label>concurrency (0 = no limit)</label><input id="eTokConc" type="number" min="0"></div>
         <div class="field"><label>model lanes <span class="hint" data-tip="Token (role) own cap, one per line: model: max lanes. Tighter than the user's; 0 = no token-level cap. Empty = inherit the user/fleet map.">?</span></label>
-          <textarea id="eTokLanes" rows="2" placeholder="auto-medium: 1"></textarea></div>
+          <textarea id="eTokLanes" rows="2" placeholder="model-0: 1"></textarea></div>
         <div class="field"><label>tokens/day (0 = no limit)</label><input id="eTokDay" type="number" min="0"></div>
         <div class="field"><label>tokens/month (0 = no limit)</label><input id="eTokMonth" type="number" min="0"></div>
         <div class="field"><label>admin access</label><input type="checkbox" id="eTokAdmin"></div>
@@ -866,7 +866,7 @@ function numOrZero(text) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-/// "auto-medium: 2" per line -> {auto-medium: 2}. Zero is allowed: it is an
+/// "model-0: 2" per line -> {model-0: 2}. Zero is allowed: it is an
 /// explicit "no cap" that overrides a fleet default.
 function parseLanes(text) {
   const out = {};

@@ -162,10 +162,10 @@ REGISTRY.models = {
       // prefix-cache counters (they restart with the engine and climb back),
       // Strata publishes per-request expert-cache hit rates (last requests).
       const hint = r.hit.kind === "prefix"
-        ? "prefix-кэш, за всё время с запуска движка (после рестарта растёт с нуля)"
+        ? "prefix cache, lifetime since engine start (climbs from zero after a restart)"
         : r.hit.kind === "expert"
-          ? "expert-кэш, среднее по последним 12 запросам"
-          : "смешанный показатель кэша по узлам модели";
+          ? "expert cache, average over the last 12 requests"
+          : "mixed cache metric across the model's engines";
       return `<span class="${r.hit.value > 0.6 ? "ok" : r.hit.value > 0.2 ? "warnc" : ""}" title="${esc(hint)}">${pct(r.hit.value)}</span>`;
     } },
   ],
@@ -174,7 +174,7 @@ REGISTRY.models = {
     const self = REGISTRY.models;
     return {
       update(d) {
-        body.innerHTML = renderTable(self.columns, settings, d.models || [], "нет моделей");
+        body.innerHTML = renderTable(self.columns, settings, d.models || [], "no models");
       },
     };
   },
@@ -452,7 +452,7 @@ REGISTRY.engines = {
           <div><span class="k">live tok/s</span> <b>${tokS > 0 ? fmt(tokS, 1) : (pending ? stageLoader(e.stage) : "—")}</b>${compact ? "" : spark(e.node + "/" + e.name, tokS)}</div>
           ${e.kv == null ? "" : row("kv", pct(e.kv), e.kv, e.kv >= 0.9 ? "bad" : e.kv >= 0.7 ? "warn" : "")}
           <div><span class="k">queue</span> ${e.queued}${e.waiting ? ` · wait ${e.waiting}` : ""}</div>
-          ${e.engine_only > 0 ? `<div><span class="k">вне балансера</span> ${e.engine_only} <span class="muted" title="движок видит запросы, которых не проксировал этот балансер: трафик другого балансера или прямой вызов мимо гейта">ⓘ</span></div>` : ""}
+          ${e.engine_only > 0 ? `<div><span class="k">outside balancer</span> ${e.engine_only} <span class="muted" title="the engine sees requests this balancer did not proxy: peer balancer traffic or direct calls bypassing the gate">ⓘ</span></div>` : ""}
           ${compact ? "" : `<div><span class="k">stage</span> <span class="${stage === "prefill" ? "warnc" : stage === "generate" ? "ok" : "muted"}">${stage}</span> (${e.live_count})</div>`}
           ${e.cpu == null ? "" : row("cpu", `${Math.round(e.cpu)}%`, e.cpu / 100, e.cpu >= 90 ? "bad" : e.cpu >= 70 ? "warn" : "")}
           ${e.ram_total ? row("ram", `${fmtBytes(e.ram_used)}/${fmtBytes(e.ram_total)}`, ramRatio, ramRatio >= 0.92 ? "bad" : ramRatio >= 0.8 ? "warn" : "") : ""}
@@ -471,7 +471,7 @@ REGISTRY.engines = {
         if (source === "all") {
           const fleet = fleetEngineRows();
           if (!fleet) {
-            body.innerHTML = `<div class="muted">флот недоступен</div>`;
+            body.innerHTML = `<div class="muted">fleet unavailable</div>`;
             return;
           }
           // Every balancer reports the same roster: one card per engine, with the
@@ -482,7 +482,7 @@ REGISTRY.engines = {
           rows = Object.entries(d.engines || {}).map(([name, e]) => flatEngine(name, e, null));
         }
         if (!rows.length) {
-          body.innerHTML = `<div class="muted">нет узлов</div>`;
+          body.innerHTML = `<div class="muted">no nodes</div>`;
           return;
         }
         body.innerHTML = rows.map(card).join("");
@@ -690,7 +690,7 @@ REGISTRY.queue = {
           }
         }
         if (!own) {
-          body.innerHTML = `<div class="muted">загружаю очередь…</div>`;
+          body.innerHTML = `<div class="muted">loading queue…</div>`;
           return;
         }
         waiting.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
@@ -701,9 +701,9 @@ REGISTRY.queue = {
         const head = `<div class="row" style="margin-bottom:4px">
             <span class="pill">queued ${queuedTotal}</span>
             <span class="muted">·</span><span class="ok">running ${runningTotal}</span>
-            <span class="muted">·</span><span class="muted">цвет = запрос (те же цвета в Routing)</span>
+            <span class="muted">·</span><span class="muted">colour = request (same colours in Routing)</span>
           </div>`;
-        body.innerHTML = head + renderTable(self.columns, settings, rows, "очередь пуста: все запросы сразу получили слот");
+        body.innerHTML = head + renderTable(self.columns, settings, rows, "queue is empty: every request got a slot immediately");
       },
     };
   },
@@ -753,7 +753,7 @@ REGISTRY.live = {
           }
         }
         rows.sort((a, b) => (b.elapsed_s || 0) - (a.elapsed_s || 0));
-        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет активных запросов");
+        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "no active requests");
       },
     };
   },
@@ -869,7 +869,7 @@ REGISTRY.requests = {
           rows = localRows(d);
         }
         rows.sort((a, b) => (b.at || 0) - (a.at || 0));
-        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "нет запросов");
+        body.innerHTML = renderTable(self.columns, settings, rows.slice(0, limit), "no requests");
       },
     };
   },
@@ -901,7 +901,7 @@ REGISTRY.log = {
     const self = REGISTRY.log;
     return {
       update(d) {
-        body.innerHTML = renderTable(self.columns, settings, (d.recent || []).slice(0, limit), "пусто");
+        body.innerHTML = renderTable(self.columns, settings, (d.recent || []).slice(0, limit), "empty");
       },
     };
   },
@@ -927,7 +927,7 @@ REGISTRY.cloud = {
         const rows = Object.entries(d.engines || {})
           .filter(([, e]) => e.cloud)
           .map(([name, e]) => ({ node: name, up: e.up, models: e.models || [], tps: liveTokS((e.metrics || {}).live || {}) }));
-        body.innerHTML = renderTable(self.columns, settings, rows, "облачных точек нет");
+        body.innerHTML = renderTable(self.columns, settings, rows, "no cloud endpoints");
       },
     };
   },
@@ -967,11 +967,11 @@ REGISTRY.usage = {
         // pollUsage keeps one payload per window; the widget only renders.
         const payload = usageByWindow.get(window) || null;
         if (!payload) {
-          body.innerHTML = `<div class="muted">загружаю расход токенов…</div>`;
+          body.innerHTML = `<div class="muted">loading token usage…</div>`;
           return;
         }
         if (payload.store === false) {
-          body.innerHTML = `<div class="muted">${esc(payload.message || "нет общего стора")}</div>`;
+          body.innerHTML = `<div class="muted">${esc(payload.message || "no shared store")}</div>`;
           return;
         }
         let all = payload.rows || [];
@@ -1012,7 +1012,7 @@ REGISTRY.usage = {
             <span class="muted">·</span><span>${fmtNumber(total.tokens)} tok</span>
             <span class="muted">·</span><span class="muted">${fmtNumber(total.completion)} out / ${fmtNumber(total.prompt)} in</span>
             <span class="muted">·</span><span class="muted">${total.requests ?? 0} req</span>
-          </div>` + renderTable(self.columns, tableSettings, rows, "за период расхода нет");
+          </div>` + renderTable(self.columns, tableSettings, rows, "no usage in this window");
       },
     };
   },
@@ -1047,7 +1047,7 @@ REGISTRY.routing = {
         if (source === "all") {
           const fleet = fleetEngineRows();
           if (!fleet) {
-            body.innerHTML = `<div class="muted">флот недоступен</div>`;
+            body.innerHTML = `<div class="muted">fleet unavailable</div>`;
             return;
           }
           engines = mergeEngines(fleet.map((e) => flatEngine(e.name, e, e.node)),
@@ -1160,10 +1160,10 @@ REGISTRY.routing = {
               ${engineCards}
             </svg>
             <div class="legend" style="margin-top:6px">
-              <span class="muted">цвет линии = запрос (как в Queue)</span>
-              <span><i style="background:#7f93ac"></i>пунктир — prefill</span>
-              <span><i style="background:#7f93ac"></i>сплошная — decode</span>
-              ${idle ? '<span class="muted">нет активных запросов</span>' : ""}
+              <span class="muted">line colour = request (same as Queue)</span>
+              <span><i style="background:#7f93ac"></i>dashed — prefill</span>
+              <span><i style="background:#7f93ac"></i>solid — decode</span>
+              ${idle ? '<span class="muted">no active requests</span>' : ""}
             </div>
           </div>`;
       },
@@ -1219,8 +1219,8 @@ function addWidget(type, item) {
       <div class="w-head">
         <span class="w-title"></span>
         <span class="w-tools">
-          <button class="w-set" title="настройки виджета">⚙</button>
-          <button class="w-del" title="убрать виджет">✕</button>
+          <button class="w-set" title="widget settings">⚙</button>
+          <button class="w-del" title="remove widget">✕</button>
         </span>
       </div>
       <div class="w-body"></div>
@@ -1330,7 +1330,7 @@ async function persist() {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`);
   } catch (err) {
-    flash(`не сохранено: ${err.message || err}`, true);
+    flash(`not saved: ${err.message || err}`, true);
   }
 }
 
@@ -1416,9 +1416,9 @@ function openSettings(id) {
   const info = meta.get(id);
   if (!info) return;
   const def = REGISTRY[info.type] || REGISTRY.models;
-  const fields = [{ key: "title", label: "заголовок (необязательно)", type: "text" }, ...schemaOf(def)];
+  const fields = [{ key: "title", label: "title (optional)", type: "text" }, ...schemaOf(def)];
   settingsTarget = id;
-  $("#modalTitle").textContent = `${def.title || info.type} — настройки`;
+  $("#modalTitle").textContent = `${def.title || info.type} — settings`;
   const describe = def.describe ? `<div class="muted" style="margin-bottom:8px">${esc(def.describe)}</div>` : "";
   $("#modalFields").innerHTML = describe + fields.map((field) => {
     const value = info.settings[field.key] ?? field.def ?? "";
@@ -1641,7 +1641,7 @@ function boot() {
   });
 
   $("#dashNew").addEventListener("click", async () => {
-    const name = prompt("Имя нового дашборда (латиница, цифры, - _):", "board-2");
+    const name = prompt("New dashboard name (letters, digits, - _):", "board-2");
     if (!name) return;
     const clean = name.trim().replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 40);
     if (!clean) return;
@@ -1655,7 +1655,7 @@ function boot() {
   });
 
   $("#dashDel").addEventListener("click", async () => {
-    if (!confirm(`Удалить дашборд «${dashName}»?`)) return;
+    if (!confirm(`Delete dashboard "${dashName}"?`)) return;
     const removed = dashName;
     await fetch(`/api/dashboards/${encodeURIComponent(removed)}`, { method: "DELETE" });
     dashNames = dashNames.filter((name) => name !== removed);
@@ -1670,7 +1670,7 @@ function boot() {
     }
     await refreshDashboards().catch(() => {});
     await loadBoard(next);
-    flash(`«${removed}» удалён`);
+    flash(`"${removed}" removed`);
   });
 
   $("#dashDefault").addEventListener("click", async () => {
@@ -1679,7 +1679,7 @@ function boot() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: dashName }),
     });
-    flash(`«${dashName}» открывается по умолчанию`);
+    flash(`«${dashName}» opens by default`);
   });
 
   $("#addBtn").addEventListener("click", () => {
