@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+Live slot capacity, repository rename, English/Russian documentation, and
+release packaging.
+
+- Slot capacity is no longer stored in config or the shared NATS store
+  (`default_slots` removed). The balancer reads engine telemetry live: Strata
+  and Inference Server `concurrency.requested`, vLLM KV concurrency or exact
+  sidecar `engine_slots`, and MTPLX `scheduler.config.max_active_requests`.
+  Context-slot rules are clamped to current capacity, and legacy KV entries
+  are cleaned on the next admin save.
+- The repository and Forgejo/GitLab projects are renamed from
+  `strata-balancer` to `inference-balancer`; GitHub mirror added at
+  `demlabs-net/inference-balancer`.
+- README reviewed and kept as default English documentation; full Russian
+  translation added in `README.ru.md`; anonymized interface screenshots added
+  under `docs/screenshots/`.
+- UI text and placeholders default to English with generic demo names.
+- Debian packages and release archives added for x86_64 and arm64.
+
 ## 0.2.3 — 2026-12-10
 
 Per-model lane limits: a fleet default and per-user / per-token overrides.

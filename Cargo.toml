@@ -1,8 +1,12 @@
 [package]
 name = "inference-balancer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Inference Balancer: least-loaded, model-aware proxy for Strata, vLLM, LM Studio, MLX-VLM, HyperQwen and OpenAI-compatible backends over HTTP or a Unix socket"
+license = "MIT"
+repository = "https://github.com/demlabs-net/inference-balancer"
+homepage = "https://github.com/demlabs-net/inference-balancer"
+readme = "README.md"
 
 [[bin]]
 name = "inference-balancer"
@@ -29,3 +33,21 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[package.metadata.deb]
+maintainer = "DemLabs <dev@demlabs.net>"
+copyright = "2026 DemLabs"
+depends = "libc6 (>= 2.39), libgcc-s1"
+section = "net"
+priority = "optional"
+extended-description = """Model-aware LLM inference proxy with a live slot gate, shared
+NATS JetStream configuration for a fleet of balancers, client tokens and quotas,
+and a widget dashboard."""
+maintainer-scripts = "packaging/deb"
+assets = [
+  ["target/release/inference-balancer", "usr/local/bin/", "755"],
+  ["packaging/inference-balancer.service", "lib/systemd/system/", "644"],
+  ["packaging/config.example.json", "usr/share/doc/inference-balancer/", "644"],
+  ["README.md", "usr/share/doc/inference-balancer/", "644"],
+  ["README.ru.md", "usr/share/doc/inference-balancer/", "644"],
+]

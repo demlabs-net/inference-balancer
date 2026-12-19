@@ -1,0 +1,22 @@
+[Unit]
+Description=Inference Balancer
+Documentation=https://github.com/demlabs-net/inference-balancer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=inference
+Group=inference
+EnvironmentFile=-/etc/inference-balancer.env
+ExecStart=/usr/local/bin/inference-balancer --config /etc/inference-balancer/config.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=900
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

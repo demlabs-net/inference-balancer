@@ -51,7 +51,7 @@ proxy queue instead of receiving an immediate 429 or 503. It fails with
 | Shared store | NATS JetStream KV as the source of truth for nodes, settings, peers, users, tokens, quotas, and dashboard layouts. Every node applies changes live without a restart, and an on-disk cache keeps the last snapshot available during a NATS outage. |
 | Access control | `auth_mode: open` or `token`; per-token model and node allowlists with glob patterns; `rpm`, fleet-wide concurrency, daily and monthly token quotas; enable/disable; secret rotation; one-time secret display. |
 | Telemetry | Per-model and per-node throughput, prefill rate, slots, queue, cache hit rate, and KV usage; live requests; request history; prompt and output token counts; TTFT; decode rate; finish reason; hardware data from `hw_url`; request log with client IP, user, and token hint. |
-| Dashboard | WYSIWYG widget board built on gridstack: models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, token usage, and a routing view with client-to-engine lanes coloured by stage. Widgets have configurable columns, chart palettes and scales, and each node keeps its own named boards and default board. |
+| Dashboard | WYSIWYG widget board built on gridstack: models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, token usage, and a routing view with client-to-engine lanes with stage styling. Widgets have configurable columns, chart palettes and scales, and each node keeps its own named boards and default board. |
 | Admin | Node CRUD and live probing, enable/disable, drain/undrain, fleet queue and history, Users & tokens tab, cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart. |
 | Safety | Configuration validation before writing, the last ten backups, atomic replacement, password-only admin login with an 8-hour HttpOnly session, optional dashboard token, masked secrets, admin audit log, and graceful drain on SIGTERM for streaming clients. |
 
@@ -81,8 +81,10 @@ docker compose up -d
 open http://localhost:20129/dashboard
 ```
 
-This starts the balancer and a single-node NATS server with JetStream. On the
-first start the balancer seeds the KV bucket from `config.json`. After that the
+This starts the balancer and a single-node NATS server with JetStream. Prebuilt
+`.deb` packages and `.tar.gz` archives for x86_64 and arm64 are available on
+[GitHub Releases](https://github.com/demlabs-net/inference-balancer/releases).
+On the first start the balancer seeds the KV bucket from `config.json`. After that the
 bucket is the source of truth; `config.json` is only a bootstrap and backup
 copy. The dashboard is available at `/dashboard`, the admin UI at `/admin`.
 
@@ -269,10 +271,10 @@ tokens) or by token (one row per key with its hint). The switch is the `group
 by` setting.
 
 The routing widget shows clients on the left and engines on the right, with one
-animated lane per in-flight request. Lane colour identifies the request and the
-line style shows its stage: amber for prefill, cyan for decode. Engine cards
-show the prefill/decode split, current throughput, slot and KV usage bars, and
-the prefix-cache hit share.
+animated lane per in-flight request. Lane colour matches the request colour in
+the Queue widget; a dashed line means prefill and a solid line means decode.
+Engine cards show the prefill/decode split, current throughput, slot and KV
+usage bars, and the prefix-cache hit share.
 
 Every table widget lets you choose its columns in the settings dialog (`⚙`). The
 chart supports palettes, a fixed or automatic scale, area fill, and a legend.

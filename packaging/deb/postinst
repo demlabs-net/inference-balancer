@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if ! getent group inference >/dev/null 2>&1; then
+    addgroup --system inference >/dev/null 2>&1 || true
+fi
+if ! getent passwd inference >/dev/null 2>&1; then
+    adduser --system --ingroup inference --home /var/lib/inference-balancer \
+        --no-create-home --shell /usr/sbin/nologin inference >/dev/null 2>&1 || true
+fi
+
+install -d -m 755 /etc/inference-balancer
+if [ ! -e /etc/inference-balancer/config.json ] && [ -f /usr/share/doc/inference-balancer/config.example.json ]; then
+    install -m 600 -o root -g root /usr/share/doc/inference-balancer/config.example.json /etc/inference-balancer/config.json
+fi
+install -d -m 750 -o inference -g inference /var/lib/inference-balancer 2>/dev/null || true
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0
