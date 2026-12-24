@@ -303,15 +303,52 @@ pub(crate) async fn dashboard_api(
 }
 
 // ── dashboard assets and saved layouts ─────────────────────────────────
-pub(crate) const GRIDSTACK_JS: &str = include_str!("static/gridstack-all.js");
 
-pub(crate) const GRIDSTACK_CSS: &str = include_str!("static/gridstack.min.css");
+/// Frontend assets embedded in the binary: `(URL name, file under src/)`.
+/// A deploy carries the exact files it was built from and no CDN is contacted
+/// at runtime. A new script or stylesheet is added here and nowhere else.
+macro_rules! embedded_assets {
+    ($(($name:literal, $file:literal)),* $(,)?) => {
+        /// `(URL name, body)` of every embedded asset.
+        const ASSETS: &[(&str, &str)] = &[
+            $(($name, include_str!($file))),*
+        ];
 
-pub(crate) const DASHBOARD_JS: &str = include_str!("static/dashboard.js");
+        /// The embedded asset served at `/static/<name>`, with its content type.
+        pub(crate) fn asset(name: &str) -> Option<(&'static str, &'static str)> {
+            ASSETS
+                .iter()
+                .find(|entry| entry.0 == name)
+                .map(|(_, body)| (asset_content_type(name), *body))
+        }
 
-/// Vendored frontend assets. Embedded in the binary, so a deploy carries the
-/// exact gridstack version and no CDN is ever contacted at runtime.
-///
+        /// Every asset name, for tests that must walk the whole set.
+        #[cfg(test)]
+        pub(crate) fn asset_names() -> Vec<&'static str> {
+            ASSETS.iter().map(|entry| entry.0).collect()
+        }
+    };
+}
+
+embedded_assets! {
+    ("gridstack.js", "static/gridstack-all.js"),
+    ("gridstack.css", "static/gridstack.min.css"),
+    ("dashboard.js", "static/dashboard.js"),
+}
+
+/// By file extension; scripts are the default, so a name without one still
+/// loads as JavaScript instead of being downloaded by the browser.
+fn asset_content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("") {
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "html" => "text/html; charset=utf-8",
+        _ => "text/javascript; charset=utf-8",
+    }
+}
+
 /// Assets are served `no-cache` with an `ETag` of their content: a browser keeps
 /// a copy but revalidates it, so an upgrade shows the new dashboard immediately
 /// instead of an hour-old script (the previous `max-age=3600` did exactly that).
@@ -319,11 +356,8 @@ pub(crate) async fn static_asset(
     axum::extract::Path(name): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (content_type, body): (&'static str, &'static str) = match name.as_str() {
-        "gridstack.js" => ("text/javascript; charset=utf-8", GRIDSTACK_JS),
-        "gridstack.css" => ("text/css; charset=utf-8", GRIDSTACK_CSS),
-        "dashboard.js" => ("text/javascript; charset=utf-8", DASHBOARD_JS),
-        _ => return (StatusCode::NOT_FOUND, "unknown asset\n").into_response(),
+    let Some((content_type, body)) = asset(&name) else {
+        return (StatusCode::NOT_FOUND, "unknown asset\n").into_response();
     };
     let etag = asset_etag(body);
     let fresh = headers

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inference Balancer</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/gridstack.css?v=1">
+<link rel="stylesheet" href="/static/gridstack.css">
 <style>
   :root {
     --bg: #070b12; --panel: #0d1420; --panel2: #111a29; --line: #1d2a3d;
@@ -166,7 +166,11 @@
 </div>
 <div class="flash" id="flash"></div>
 
-<script src="/static/gridstack.js?v=1"></script>
-<script src="/static/dashboard.js?v=1"></script>
+<script src="/static/gridstack.js"></script>
+<!-- The dashboard is a set of ES modules (src/static/dashboard/); the entry
+     registers every widget and boots the board. gridstack above stays a
+     classic script and exposes window.GridStack; module scripts are deferred,
+     so it is loaded by the time main.js runs. -->
+<script type="module" src="/static/dashboard.js"></script>
 </body>
 </html>
