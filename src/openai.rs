@@ -133,7 +133,9 @@ impl Balancer {
             .or_else(|| prom_sum(&text, "infernix_requests_total"))
             .or_else(|| prom_sum(&text, "tensorfold:request_latency_seconds_count"))
             .unwrap_or(0.0);
-        let kv_usage = prom_sum(&text, "vllm:kv_cache_usage_perc")
+        // Per-engine gauges: summing across data-parallel replicas turns two
+        // half-full pools into a fake 0.9 and parks the gate early.
+        let kv_usage = prom_max(&text, "vllm:kv_cache_usage_perc")
             .or_else(|| {
                 let used = prom_sum(&text, "infernix_device_kv_used_pages")?;
                 let capacity = prom_sum(&text, "infernix_device_kv_capacity_pages")?;

@@ -50,7 +50,7 @@ fn model_cost(rate: &store::ModelPrice, usage: &store::Usage) -> f64 {
     (prompt + cached + completion + reasoning) / 1e6
 }
 
-/// `YYYY-MM` and nothing else.
+/// `YYYY-MM` with a real month number, nothing else.
 pub(crate) fn valid_month(month: &str) -> bool {
     month.len() == 7
         && month.bytes().enumerate().all(|(i, c)| match i {
@@ -59,6 +59,7 @@ pub(crate) fn valid_month(month: &str) -> bool {
             5..=6 => c.is_ascii_digit(),
             _ => false,
         })
+        && matches!(month[5..].parse::<u32>(), Ok(m) if (1..=12).contains(&m))
 }
 
 pub(crate) fn next_month(month: &str) -> String {
@@ -190,7 +191,9 @@ pub(crate) async fn billing_api(
     Query(query): Query<BillingQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !dashboard_allowed(&balancer, &headers) {
+    // The admin Price list tab calls this with the admin session cookie, the
+    // dashboard with its token — either principal is fine.
+    if !dashboard_allowed(&balancer, &headers) && !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(store) = balancer.store.as_ref() else {
@@ -200,10 +203,19 @@ pub(crate) async fn billing_api(
         }))
         .into_response();
     };
-    let month = query
-        .month
-        .filter(|m| valid_month(m))
-        .unwrap_or_else(utc_month);
+    let month = match query.month.as_deref() {
+        // A malformed month is a caller bug, not a request for "this month":
+        // answering with the current month would hide a typo behind numbers.
+        Some(m) if !valid_month(m) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": "month must be YYYY-MM"})),
+            )
+                .into_response();
+        }
+        Some(m) => m.to_string(),
+        None => utc_month(),
+    };
     let dims: HashSet<String> = ["user", "model"].iter().map(|s| s.to_string()).collect();
     let own = balancer
         .rollup_local

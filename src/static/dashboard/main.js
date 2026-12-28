@@ -49,6 +49,9 @@ function boot() {
   });
 
   $("#dashSel").addEventListener("change", (event) => {
+    // A manual switch pins the board for this tab: the periodic default-board
+    // follow-up in refreshDashboards must not pull an unpinned tab back.
+    S.boardPinned = true;
     if (event.target.value) loadBoard(event.target.value);
   });
 
@@ -73,6 +76,7 @@ function boot() {
       return;
     }
     if (!S.dashNames.includes(clean)) S.dashNames.push(clean);
+    S.boardPinned = true;
     await loadBoard(clean);
     if (!S.dashStore) flash(`"${clean}" is a tab-only board${tabOnly()}`, true);
   });
@@ -135,7 +139,7 @@ function boot() {
   });
 
   refreshDashboards()
-    .then(() => loadBoard(S.dashName))
+    .then((loaded) => { if (!loaded) loadBoard(S.dashName); })
     .then(() => { pollDashboard(); pollUsage(); });
   // Another balancer may add, rename or delete a board while this tab is open.
   setInterval(() => { if (!document.hidden) refreshDashboards().catch(() => {}); }, 30000);

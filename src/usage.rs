@@ -29,6 +29,13 @@ pub(crate) struct RollupSink {
     pub(crate) map: Arc<StdRwLock<HashMap<String, store::Rollup>>>,
     pub(crate) dirty: Arc<StdRwLock<HashSet<String>>>,
     pub(crate) token: String,
+    /// The bucket this request falls into and the user its token had, both
+    /// taken when the request started. A stream that crosses midnight is then
+    /// billed like it was counted: the quota windows in [`UsageSink`] are
+    /// fixed the same way, so statistics and quotas cannot disagree.
+    pub(crate) hour: String,
+    pub(crate) day: String,
+    pub(crate) user: Option<String>,
 }
 
 impl UsageSink {
@@ -55,12 +62,15 @@ impl UsageSink {
             let model = model.unwrap_or("").to_string();
             let mut map = rollup.map.write().unwrap();
             let mut dirty = rollup.dirty.write().unwrap();
-            for bucket in [utc_hour(), utc_day()] {
+            for bucket in [rollup.hour.as_str(), rollup.day.as_str()] {
                 let key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{model}", rollup.token);
                 let entry = map.entry(key.clone()).or_default();
                 entry.usage.add(prompt, completion, cached, reasoning);
                 if entry.model.is_empty() {
                     entry.model = model.clone();
+                }
+                if entry.user.is_none() {
+                    entry.user = rollup.user.clone();
                 }
                 dirty.insert(key);
             }
@@ -182,7 +192,10 @@ impl Balancer {
                 continue;
             }
             let entry = local.entry(rest.to_string()).or_default();
-            if usage.tokens() > entry.tokens() {
+            // Tie-break on requests: equal token totals with a different
+            // parts/requests split must not keep the (usually thinner) local
+            // row and then shrink the store on the next absolute publish.
+            if (usage.tokens(), usage.requests) > (entry.tokens(), entry.requests) {
                 *entry = *usage;
             }
         }
@@ -209,7 +222,9 @@ impl Balancer {
             };
             let local_key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{}", token, row.model);
             let entry = local.entry(local_key).or_default();
-            if row.usage.tokens() > entry.usage.tokens() {
+            if (row.usage.tokens(), row.usage.requests)
+                > (entry.usage.tokens(), entry.usage.requests)
+            {
                 *entry = row.clone();
             }
         }
@@ -239,10 +254,14 @@ impl Balancer {
         let balancer = Arc::clone(self);
         tokio::spawn(async move {
             let mut tick = 0u64;
+            // The last values that reached the store, so a tick with no new
+            // traffic performs no KV writes.
+            let mut shipped: HashMap<String, store::Usage> = HashMap::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 tick += 1;
                 let node = store.status().node_id;
+                let mut degraded = false;
                 let rows: Vec<(String, String, store::Usage)> = {
                     let map = balancer.usage_local.read().unwrap();
                     map.iter()
@@ -257,21 +276,28 @@ impl Balancer {
                     if usage.requests == 0 {
                         continue;
                     }
+                    if shipped.get(&format!("{token}.{window}")) == Some(&usage) {
+                        continue;
+                    }
                     if let Err(err) = store.put_usage(&node, &token, &window, &usage).await {
                         eprintln!("[balancer] store: usage publish failed: {err:#}");
+                        degraded = true;
                         break;
                     }
+                    shipped.insert(format!("{token}.{window}"), usage);
                 }
                 // Rollups (statistics ledger): publish only the rows touched
-                // since the last tick. On failure the key goes back to `dirty`
-                // — the next tick retries with the row's absolute totals, so a
-                // store outage costs freshness, never counted usage (the
-                // in-memory ledger keeps accumulating).
+                // since the last tick. On failure the key — and everything the
+                // loop never reached — goes back to `dirty`; the next tick
+                // retries with absolute totals, so a store outage costs
+                // freshness, never counted usage (the in-memory ledger keeps
+                // accumulating).
                 let dirty: HashSet<String> = {
                     let mut set = balancer.rollup_dirty.write().unwrap();
                     std::mem::take(&mut *set)
                 };
-                for key in dirty {
+                let mut pending = dirty.into_iter();
+                while let Some(key) = pending.next() {
                     let Some((token, bucket, model)) = split_rollup_key(&key) else {
                         continue;
                     };
@@ -281,18 +307,65 @@ impl Balancer {
                     };
                     if let Err(err) = store.put_rollup(&node, token, bucket, model, &rollup).await {
                         eprintln!("[balancer] store: rollup publish failed: {err:#}");
-                        balancer.rollup_dirty.write().unwrap().insert(key);
+                        let mut set = balancer.rollup_dirty.write().unwrap();
+                        set.insert(key);
+                        set.extend(pending);
+                        degraded = true;
                         break;
                     }
+                }
+                // While the store cannot take writes, keep the on-disk cache
+                // fresh with the live counters: a restart mid-outage must not
+                // lose the consumption it accumulated.
+                if degraded {
+                    let usage = balancer.usage_local.read().unwrap().clone();
+                    let rollups = balancer.rollup_local.read().unwrap().clone();
+                    store.cache_local_accounting(&node, &usage, &rollups);
                 }
                 // Retention sweep: half-hourly, so ledger size is bounded even
                 // though the publish path only ever touches live buckets.
                 if tick % 360 == 1 {
                     prune_rollups(&balancer, &store, &node).await;
+                    prune_usage_windows(&balancer, &store, &node, &mut shipped).await;
                 }
             }
         });
     }
+}
+
+/// Drop this node's legacy `usage.<node>.<token>.<window>` rows for windows
+/// past: only the current day/month windows feed quotas and the usage widget,
+/// and the statistics ledger carries the history. Without this the bucket
+/// grows forever and every publish tick re-ships years of unchanged rows.
+async fn prune_usage_windows(
+    balancer: &Balancer,
+    store: &store::Store,
+    node: &str,
+    shipped: &mut HashMap<String, store::Usage>,
+) {
+    let (day, month) = (utc_day(), utc_month());
+    let prefix = store::usage_prefix_for_node(node);
+    let stale: Vec<String> = store
+        .snapshot()
+        .usage
+        .keys()
+        .filter_map(|key| {
+            let rest = key.strip_prefix(&prefix)?;
+            let (_, window) = rest.split_once('.')?;
+            (window != day && window != month).then(|| key.clone())
+        })
+        .collect();
+    for key in stale {
+        if let Err(err) = store.delete_usage(&key).await {
+            eprintln!("[balancer] store: usage prune failed for {key}: {err:#}");
+        }
+    }
+    let mut local = balancer.usage_local.write().unwrap();
+    local.retain(|key, _| match key.split_once('.') {
+        Some((_, window)) => window == day || window == month,
+        None => true,
+    });
+    shipped.retain(|key, _| local.contains_key(key));
 }
 
 /// How long ledger rows live: hour buckets for two days, day buckets for

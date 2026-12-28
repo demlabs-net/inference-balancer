@@ -8,26 +8,39 @@ pub(crate) const ADMIN_SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl Balancer {
-    /// Admin access = dashboard token/cookie, or a live password session.
-    /// With no admin_password configured the admin stays open (as before).
+    /// Admin access = dashboard token/cookie, or a live password session, or a
+    /// client token explicitly flagged `admin`. With no admin_password
+    /// configured the admin stays open (as before). The password is read from
+    /// the live (hot) config so a fleet-store change takes effect without a
+    /// restart — the same source the admin UI reports from.
     pub(crate) async fn admin_authorized(&self, headers: &HeaderMap) -> bool {
         // With a password configured the admin is password-only: a dashboard
         // token (or no token at all) must not bypass it.
         if self
-            .cfg
+            .hot()
             .admin_password
             .as_deref()
             .is_none_or(|password| password.is_empty())
         {
             return dashboard_allowed(self, headers);
         }
-        let Some(sid) = cookie_value(headers, "inference_admin") else {
-            return false;
-        };
-        let sessions = self.admin_sessions.read().await;
-        sessions
-            .get(&sid)
-            .is_some_and(|at| at.elapsed() <= ADMIN_SESSION_TTL)
+        if let Some(sid) = cookie_value(headers, "inference_admin") {
+            let sessions = self.admin_sessions.read().await;
+            if sessions
+                .get(&sid)
+                .is_some_and(|at| at.elapsed() <= ADMIN_SESSION_TTL)
+            {
+                return true;
+            }
+        }
+        // A client token flagged `admin` opens the admin with its own key.
+        if let Some(secret) = client_token(headers) {
+            let tokens = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(token) = tokens.get(&hash_secret(&secret)) {
+                return token.enabled && token.admin;
+            }
+        }
+        false
     }
 }
 

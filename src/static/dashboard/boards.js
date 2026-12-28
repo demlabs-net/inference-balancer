@@ -246,19 +246,23 @@ export async function refreshDashboards() {
       hint.textContent = "layouts not saved";
     }
     /* a fresh browser (no #board in the url, nothing remembered) opens the
-       board the team marked as default */
-    if (!S.boardPinned && payload.default) {
+       board the team marked as default — but only when that is not already the
+       board on screen: this runs on a 30 s interval, and reloading an unchanged
+       board flickers and (tab-only, no shared store) throws away the user's
+       unsaved edits */
+    if (!S.boardPinned && payload.default && S.dashName !== payload.default) {
       await loadBoard(payload.default);
-      return;
+      return true;
     }
     if (!S.dashNames.includes(S.dashName)) {
       await loadBoard(S.dashDefault && S.dashNames.includes(S.dashDefault) ? S.dashDefault : (S.dashNames[0] || "main"));
-      return;
+      return true;
     }
   } catch (err) {
     /* the board still works from the default layout */
   }
   renderDashSelect();
+  return false;
 }
 
 // ── settings modal ──────────────────────────────────────────────────────

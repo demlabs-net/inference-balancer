@@ -521,6 +521,11 @@ registerTab({
     $("#addUserBtn").addEventListener("click", async () => {
       const name = $("#newUserName").value.trim();
       if (!name) { toast("a user needs a name", true); return; }
+      // Disabled while the request is in flight: a double click would create
+      // the user twice (the second POST just overwrites, but the toast and
+      // the reload imply two distinct successes).
+      const btn = $("#addUserBtn");
+      btn.disabled = true;
       try {
         await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, display: $("#newUserDisplay").value.trim() || null, enabled: true }) });
         $("#newUserName").value = "";
@@ -529,10 +534,15 @@ registerTab({
         loadUsers();
       } catch (e) {
         showErr(e.message || String(e));
+      } finally {
+        btn.disabled = false;
       }
     });
 
     $("#createTokenBtn").addEventListener("click", async () => {
+      const btn = $("#createTokenBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       const body = {
         user: $("#tokUser").value || null,
         note: $("#tokNote").value.trim() || null,
@@ -551,6 +561,8 @@ registerTab({
         loadUsers();
       } catch (e) {
         showErr(e.message || String(e));
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -574,7 +586,8 @@ registerTab({
         } else if (el.dataset.userEdit) {
           openUserEditor(el.dataset.userEdit);
         } else if (el.dataset.userToggle) {
-          const user = (C.usersData.users || []).find((u) => u.name === el.dataset.userToggle);
+          const user = ((C.usersData && C.usersData.users) || []).find((u) => u.name === el.dataset.userToggle);
+          if (!user) { toast("users changed — reopen the tab first", true); return; }
           // The save replaces the whole user: keep its lane map on a toggle.
           await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1", commercial: user.commercial === true, plan: user.plan || null, model_lanes: user.model_lanes || {} }) });
           loadUsers();

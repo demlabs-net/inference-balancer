@@ -160,6 +160,9 @@ fn rollup_sink_records_hour_and_day_buckets_per_model() {
             map: Arc::clone(&map),
             dirty: Arc::clone(&dirty),
             token: "tok".to_string(),
+            hour: utc_hour(),
+            day: utc_day(),
+            user: Some("writer".to_string()),
         }),
     };
     sink.record(100, 40, 25, 10, Some("cx/gpt-6.2-astra"));

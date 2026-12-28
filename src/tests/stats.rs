@@ -53,6 +53,7 @@ fn snap_with_ledger() -> store::Snapshot {
             key.to_string(),
             store::Rollup {
                 model: model.to_string(),
+                user: None,
                 usage: store::Usage {
                     prompt,
                     completion,
@@ -70,6 +71,7 @@ fn snap_with_ledger() -> store::Snapshot {
         "rollup.mac.bbb.2026-12-27.qwen3_8_27b-lr".to_string(),
         store::Rollup {
             model: "qwen3.8-27b-lr".to_string(),
+            user: None,
             usage: store::Usage {
                 prompt: 7,
                 completion: 3,
@@ -117,6 +119,7 @@ fn stats_merges_this_nodes_live_ledger_over_its_published_rows() {
         format!("aaa{ROLLUP_SEP}2026-12-27{ROLLUP_SEP}auto-medium"),
         store::Rollup {
             model: "auto-medium".to_string(),
+            user: None,
             usage: store::Usage {
                 prompt: 30,
                 completion: 2,
@@ -202,6 +205,65 @@ fn stats_hour_granularity_and_filters() {
     );
     assert_eq!(model_filter.len(), 1);
     assert_eq!(model_filter[0].model, "qwen3.8-27b-lr");
+}
+
+#[test]
+fn stats_row_user_wins_over_the_tokens_current_owner() {
+    let mut snapshot = snap_with_ledger();
+    // `aaa` belongs to "sales-1" in the snapshot; a row booked while it was
+    // still owned by "oldowner" must keep reporting oldowner — closed periods
+    // are not rewritten when a token moves between users.
+    snapshot.rollup.insert(
+        "rollup.mac.aaa.2026-12-26.qwen4".to_string(),
+        store::Rollup {
+            model: "auto-medium".to_string(),
+            user: Some("oldowner".to_string()),
+            usage: store::Usage {
+                prompt: 5,
+                completion: 1,
+                requests: 1,
+                cached: 0,
+                reasoning: 0,
+            },
+        },
+    );
+    let dims: HashSet<String> = ["user"].iter().map(|s| s.to_string()).collect();
+    let old = collect_stat_rows(
+        &snapshot,
+        &HashMap::new(),
+        "spark",
+        &LedgerFilter {
+            hourly: false,
+            from: "2026-12-20".to_string(),
+            to: String::new(),
+            dims: dims.clone(),
+            user: Some("oldowner".to_string()),
+            token: None,
+            model: None,
+        },
+    );
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].prompt, 5);
+    // Rows without a booked user still fall back to the snapshot owner.
+    let now = collect_stat_rows(
+        &snapshot,
+        &HashMap::new(),
+        "spark",
+        &LedgerFilter {
+            hourly: false,
+            from: "2026-12-20".to_string(),
+            to: String::new(),
+            dims,
+            user: Some("sales-1".to_string()),
+            token: None,
+            model: None,
+        },
+    );
+    assert_eq!(now.len(), 1);
+    assert_eq!(
+        now[0].prompt, 150,
+        "zeus+atlant day rows, not the oldowner row"
+    );
 }
 
 #[test]

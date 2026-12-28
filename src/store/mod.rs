@@ -14,7 +14,7 @@
 //! [`Store::status`] (the admin shows a banner).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -579,6 +579,10 @@ impl Store {
         self.delete_key(key, "rollup").await
     }
 
+    pub async fn delete_usage(&self, key: &str) -> anyhow::Result<()> {
+        self.delete_key(key, "usage").await
+    }
+
     /// The fleet price list under the single `pricing` key.
     pub async fn put_pricing(&self, list: &PriceList) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(list)?;
@@ -838,6 +842,38 @@ impl Store {
                 }
                 *self.inner.last_save.write().unwrap() = std::time::Instant::now();
             }
+        }
+    }
+
+    /// While the store refuses writes (no JetStream quorum), fold this node's
+    /// live usage/rollup counters into the on-disk snapshot cache. Without
+    /// this the cache freezes at the moment of the outage, and a restart
+    /// mid-outage seeds from it and loses every token counted since — quotas
+    /// and billing both. The in-memory snapshot (which drives `apply_snapshot`
+    /// and the watch subscribers) is deliberately left untouched.
+    pub fn cache_local_accounting(
+        &self,
+        node: &str,
+        usage: &HashMap<String, Usage>,
+        rollups: &HashMap<String, Rollup>,
+    ) {
+        let Some(path) = self.cache_path() else {
+            return;
+        };
+        let mut snapshot = self.snapshot();
+        for (key, value) in usage {
+            snapshot
+                .usage
+                .insert(format!("{}{key}", usage_prefix_for_node(node)), *value);
+        }
+        for (key, row) in rollups {
+            snapshot.rollup.insert(
+                format!("{}{key}", rollup_prefix_for_node(node)),
+                row.clone(),
+            );
+        }
+        if let Err(err) = save_cache(path, &snapshot) {
+            eprintln!("[balancer] store: accounting cache write failed: {err:#}");
         }
     }
 }

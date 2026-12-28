@@ -88,8 +88,10 @@ pub(crate) fn window_bounds(window: Option<&str>) -> (u64, u64) {
         return (0, 7);
     };
     match unit {
-        "h" | "hour" | "hours" => (n, 0),
-        "d" | "day" | "days" => (0, n),
+        // Ten years of buckets is far past any retention; clamping here keeps
+        // a hand-typed `window=9999999999999d` from overflowing the UTC math.
+        "h" | "hour" | "hours" => (n.min(24 * 3650), 0),
+        "d" | "day" | "days" => (0, n.min(3650)),
         _ => (0, 7),
     }
 }
@@ -132,62 +134,71 @@ pub(crate) fn collect_stat_rows(
     let (by_user, by_token, by_model) = (user, token, model);
     let mut rows: HashMap<(String, String, String, String, String), StatRow> = HashMap::new();
 
-    let mut consider =
-        |bucket: String, token: String, model: String, node: String, usage: &store::Usage| {
-            let info = snapshot.tokens.get(&token);
-            let user = info.and_then(|t| t.user.clone()).unwrap_or_default();
-            let hint = info.map(|t| t.hint.clone()).unwrap_or_default();
-            if by_user.as_deref().is_some_and(|want| want != user)
-                || by_token.as_deref().is_some_and(|want| want != token)
-                || by_model
-                    .as_deref()
-                    .is_some_and(|want| !model.contains(want))
-            {
-                return;
-            }
-            let key = (
-                if dims.contains("bucket") {
-                    bucket.clone()
-                } else {
-                    String::new()
-                },
-                if dims.contains("user") {
-                    user
-                } else {
-                    String::new()
-                },
-                if dims.contains("token") {
-                    token
-                } else {
-                    String::new()
-                },
-                if dims.contains("model") {
-                    model
-                } else {
-                    String::new()
-                },
-                if dims.contains("node") {
-                    node
-                } else {
-                    String::new()
-                },
-            );
-            let (b, u, t, m, n) = key.clone();
-            let row = rows.entry(key).or_insert_with(|| StatRow {
-                bucket: b,
-                user: u,
-                token: t,
-                hint: if dims.contains("token") {
-                    hint
-                } else {
-                    String::new()
-                },
-                model: m,
-                node: n,
-                ..Default::default()
-            });
-            row.add(usage);
-        };
+    let mut consider = |bucket: String,
+                        token: String,
+                        model: String,
+                        node: String,
+                        row_user: Option<String>,
+                        usage: &store::Usage| {
+        let info = snapshot.tokens.get(&token);
+        // The user recorded on the row at accounting time wins: a token
+        // deleted or moved to another user must not rewrite closed periods.
+        // Rows written before the field existed fall back to the snapshot.
+        let user = row_user
+            .or_else(|| info.and_then(|t| t.user.clone()))
+            .unwrap_or_default();
+        let hint = info.map(|t| t.hint.clone()).unwrap_or_default();
+        if by_user.as_deref().is_some_and(|want| want != user)
+            || by_token.as_deref().is_some_and(|want| want != token)
+            || by_model
+                .as_deref()
+                .is_some_and(|want| !model.contains(want))
+        {
+            return;
+        }
+        let key = (
+            if dims.contains("bucket") {
+                bucket.clone()
+            } else {
+                String::new()
+            },
+            if dims.contains("user") {
+                user
+            } else {
+                String::new()
+            },
+            if dims.contains("token") {
+                token
+            } else {
+                String::new()
+            },
+            if dims.contains("model") {
+                model
+            } else {
+                String::new()
+            },
+            if dims.contains("node") {
+                node
+            } else {
+                String::new()
+            },
+        );
+        let (b, u, t, m, n) = key.clone();
+        let row = rows.entry(key).or_insert_with(|| StatRow {
+            bucket: b,
+            user: u,
+            token: t,
+            hint: if dims.contains("token") {
+                hint
+            } else {
+                String::new()
+            },
+            model: m,
+            node: n,
+            ..Default::default()
+        });
+        row.add(usage);
+    };
 
     // Other nodes: their published rows. This node's published rows are stale
     // by the publish interval, and `own` below carries the live truth.
@@ -203,6 +214,7 @@ pub(crate) fn collect_stat_rows(
             token.to_string(),
             row.model.clone(),
             node.to_string(),
+            row.user.clone(),
             &row.usage,
         );
     }
@@ -219,6 +231,7 @@ pub(crate) fn collect_stat_rows(
             token.to_string(),
             model.to_string(),
             own_node.to_string(),
+            row.user.clone(),
             &row.usage,
         );
     }
@@ -243,7 +256,9 @@ pub(crate) async fn stats_api(
     Query(query): Query<StatsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !dashboard_allowed(&balancer, &headers) {
+    // The admin Statistics tab calls this with the admin session cookie, and
+    // the dashboard with the dashboard token — either principal is fine.
+    if !dashboard_allowed(&balancer, &headers) && !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(store) = balancer.store.as_ref() else {
@@ -261,11 +276,15 @@ pub(crate) async fn stats_api(
         Some("day") => false,
         _ => hours > 0 && days == 0,
     };
+    // An explicit `hour` with a multi-day window still cannot reach past the
+    // hour-bucket retention — clamp instead of silently serving 24 h.
     let (from, to) = if hourly {
-        (
-            utc_hour_at(if hours > 0 { hours } else { 24 }),
-            String::new(),
-        )
+        let span = if hours > 0 {
+            hours
+        } else {
+            (days.max(1) as u64).saturating_mul(24)
+        };
+        (utc_hour_at(span.min(ROLLUP_RETAIN_HOURS)), String::new())
     } else {
         (utc_day_at(if days > 0 { days } else { 7 }), String::new())
     };

@@ -26,10 +26,18 @@ function query() {
 async function loadStats() {
   const btn = $("#stLoad");
   btn.disabled = true;
+  // Capture dims at request time: the checkboxes may move while the fetch is
+  // in flight, and rendering the rows against the NEW selection mislabels
+  // columns. Header colspan must follow the same captured set.
+  const params = query();
+  const dims = (params.get("group_by") || "").split(",").filter(Boolean);
+  const show = (dim) => dims.includes(dim);
+  const cols = dims.length + 6;
   try {
-    const d = await api("/api/stats?" + query().toString());
+    const d = await api("/api/stats?" + params.toString());
     if (!d.store) {
-      setHtml("#stRows", '<tr><td colspan="10" class="muted">this balancer runs without a shared store: statistics are unavailable</td></tr>');
+      setHtml("#stHead", "");
+      setHtml("#stRows", `<tr><td colspan="${cols}" class="muted">this balancer runs without a shared store: statistics are unavailable</td></tr>`);
       return;
     }
     const t = d.total || {};
@@ -37,7 +45,6 @@ async function loadStats() {
       `${d.granularity === "hour" ? "hourly" : "daily"} · ${d.rows.length} rows · ` +
       `${fmt(t.requests)} req · prompt ${fmt(t.prompt)} · completion ${fmt(t.completion)} · ` +
       `cached ${fmt(t.cached)} · reasoning ${fmt(t.reasoning)} · ${fmt(t.tokens)} tokens`;
-    const show = (dim) => query().get("group_by").split(",").includes(dim);
     const head = [
       show("bucket") ? "<th>bucket</th>" : "",
       show("user") ? "<th>user</th>" : "",
@@ -54,7 +61,7 @@ async function loadStats() {
       ${show("node") ? `<td class="muted">${esc(r.node)}</td>` : ""}
       <td>${fmt(r.requests)}</td><td>${fmt(r.prompt)}</td><td>${fmt(r.completion)}</td>
       <td>${fmt(r.cached)}</td><td>${fmt(r.reasoning)}</td><td>${fmt(r.tokens)}</td>
-    </tr>`).join("") || '<tr><td colspan="10" class="muted">no usage in this window</td></tr>';
+    </tr>`).join("") || `<tr><td colspan="${cols}" class="muted">no usage in this window</td></tr>`;
     setHtml("#stHead", head);
     setHtml("#stRows", body);
   } catch (e) {

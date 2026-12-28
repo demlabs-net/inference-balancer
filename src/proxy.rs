@@ -91,6 +91,9 @@ pub(crate) async fn proxy_handler(
                 map: Arc::clone(&balancer.rollup_local),
                 dirty: Arc::clone(&balancer.rollup_dirty),
                 token: identity.token.id.clone(),
+                hour: utc_hour(),
+                day: utc_day(),
+                user: identity.token.user.clone(),
             }),
         }),
     };

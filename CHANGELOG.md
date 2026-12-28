@@ -32,6 +32,38 @@ Detached store mode, usage statistics and first billing.
   have one helper each (`store_err`/`no_store`); one token renderer backs both
   token lists in `admin_users`; `stats.rs` reuses `usage::split_rollup_key`
   instead of a private twin. No response shapes changed.
+- **Full-code review round (three review passes, fixes across the board):**
+  - *Accounting truth*: rollup rows now carry the **user recorded at booking
+    time**, so moving or deleting a token no longer rewrites closed periods in
+    Statistics/Billing; the publisher skips already-shipped rows, restores the
+    dirty set when a publish fails (no lost increments), prunes stale
+    `usage.*` windows from the store, and while detached keeps the on-disk
+    cache fresh with local counters — a restart mid-outage no longer forgets
+    the day's usage. Snapshot seeding prefers the richer row on a tie.
+  - *Gating*: when every backend is in its fail cooldown, queued requests now
+    wake at the earliest cooldown expiry instead of idling until their own
+    deadline; a failed or timed-out lane wait releases the lane it took.
+  - *Admin APIs*: `/api/stats` and `/api/billing` accept the admin session (and
+    an `admin: true` token) even when the dashboard token is unset — the tabs
+    were an endless 401 loop in that config; login/page read the live config
+    (`hot()`) instead of the boot one; `month=` outside `YYYY-MM` is a 400,
+    not a silent 500.
+  - *Store boot*: a configured shared store is retried for 30 s before falling
+    back to file mode — after a host reboot the balancer used to beat its own
+    nats-server and come up detached.
+  - *Telemetry details*: `vllm:kv_cache_usage_perc` is read as a gauge max
+    (sum across labeled series inflated it), the output estimate no longer
+    collapses to `None` when only one of chunks/chars was seen, and NATS
+    conflict detection matches `wrong last sequence/revision` instead of any
+    message containing "sequence"/"revision".
+  - *Frontend*: the Statistics tab renders rows against the column set of the
+    request that produced them (checkboxes moving mid-fetch mislabeled columns;
+    colspan was fixed at 10); add-user/create-token disable themselves while
+    in flight (double click created two tokens); the user toggle no longer
+    throws before the first load; the dashboard's 30 s board refresh no longer
+    reloads an unchanged board (flicker, and tab-only layouts were reset to
+    defaults), and choosing a board pins it; a failed login with a non-JSON
+    error page says `HTTP <status>` instead of "wrong password".
 
 ## 0.3.0 — 2026-12-19
 

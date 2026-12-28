@@ -157,7 +157,7 @@ pub(crate) async fn dashboard_page(
     headers: HeaderMap,
 ) -> Response {
     if let Some(expected) = balancer
-        .cfg
+        .hot()
         .dashboard_token
         .as_deref()
         .filter(|token| !token.is_empty())

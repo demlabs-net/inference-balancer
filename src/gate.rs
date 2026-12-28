@@ -109,7 +109,18 @@ impl Balancer {
                 return Some(done);
             }
             if self.usable_count().await == 0 {
-                return None; // whole fleet down: waiting cannot help
+                // A fleet where every live node is in retry cooldown is not
+                // a dead fleet: waiting until the cooldown lifts does help.
+                // Only bail out when nothing could become usable.
+                let Some(until) = self.cooldown_release().await else {
+                    return None; // whole fleet down: waiting cannot help
+                };
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let nap = (until - Instant::now()).min(poll.saturating_mul(8));
+                let _ = timeout(nap, self.slot_freed.notified()).await;
+                continue;
             }
             if Instant::now() >= deadline {
                 return None;
@@ -120,6 +131,26 @@ impl Balancer {
             // happened elsewhere.
             let _ = timeout(poll, self.slot_freed.notified()).await;
         }
+    }
+
+    /// When the earliest retry cooldown (`down_until` set after a transient
+    /// failure, the node itself still `up`) expires, if any usable node is
+    /// only waiting out that penalty. The queue loops use this to sleep
+    /// instead of giving up on a fleet that is alive but punished.
+    pub(crate) async fn cooldown_release(&self) -> Option<Instant> {
+        let states = self.states.read().await;
+        let down = self.down_until.read().await;
+        let now = Instant::now();
+        let mut soonest: Option<Instant> = None;
+        for (name, s) in states.iter() {
+            if !s.up || !self.enabled(name) || self.draining(name) {
+                continue;
+            }
+            if let Some(until) = down.get(name.as_str()).filter(|until| **until > now) {
+                soonest = Some(soonest.map_or(*until, |best| best.min(*until)));
+            }
+        }
+        soonest
     }
 
     pub(crate) async fn usable_count(&self) -> usize {
@@ -496,7 +527,15 @@ impl Balancer {
         // slot and the request waits in the queue like any other full gate.
         let mut long_counter = None;
         if let Some(rule) = ctx_rule(&name) {
-            let long = self.long_inflight_counter(&name)?;
+            let long = match self.long_inflight_counter(&name) {
+                Some(long) => long,
+                None => {
+                    // The general slot is already ours; a missing long
+                    // counter must not leak it for the process lifetime.
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+            };
             let limit = rule_limit(&states, &name, &rule);
             let mut taken = false;
             loop {
@@ -737,7 +776,17 @@ pub(crate) async fn admit_with_lanes(
             held = Some(lanes);
         }
         if balancer.usable_count().await == 0 {
-            return Err(WaitReason::Queue);
+            // Cooldown is not an outage: park until the earliest penalty
+            // expires instead of failing the request (the single-node case
+            // after one 5xx storm used to 502 instantly).
+            match balancer.cooldown_release().await {
+                Some(until) if Instant::now() < deadline => {
+                    let nap = (until - Instant::now()).min(poll.saturating_mul(8));
+                    let _ = timeout(nap, balancer.slot_freed.notified()).await;
+                    continue;
+                }
+                _ => return Err(WaitReason::Queue),
+            }
         }
         if Instant::now() >= deadline {
             return Err(match last_block {

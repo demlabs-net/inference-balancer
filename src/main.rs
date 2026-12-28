@@ -144,22 +144,36 @@ async fn main() -> anyhow::Result<()> {
     let listen = cfg.listen.clone();
     let port = cfg.port;
     // Shared store: when configured it is the fleet's source of truth, so the
-    // startup configuration comes from it, not from the file copy.
+    // startup configuration comes from it, not from the file copy. After a
+    // host reboot the balancer often beats its own nats-server (or the peer
+    // half of the cluster) to the party, so retry for a bounded window before
+    // falling back to file mode; past that, serving alone beats waiting.
     let mut store_handle: Option<Arc<store::Store>> = None;
     if let Some(section) = cfg.store.clone() {
-        match store::Store::connect(section, &cfg).await {
-            Ok(store) => {
-                apply_snapshot_to_cfg(&mut cfg, &store.snapshot());
-                eprintln!(
-                    "[balancer] store: connected to {} as node {}",
-                    store.status().bucket,
-                    store.status().node_id
-                );
-                store_handle = Some(store);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match store::Store::connect(section.clone(), &cfg).await {
+                Ok(store) => {
+                    apply_snapshot_to_cfg(&mut cfg, &store.snapshot());
+                    eprintln!(
+                        "[balancer] store: connected to {} as node {}",
+                        store.status().bucket,
+                        store.status().node_id
+                    );
+                    store_handle = Some(store);
+                    break;
+                }
+                Err(err) if attempt < 10 => {
+                    eprintln!(
+                        "[balancer] store: attempt {attempt}/10 failed: {err:#}; retrying in 3 s"
+                    );
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                Err(err) => eprintln!(
+                    "[balancer] store: {err:#}; starting from {config_path} (changes will be local)"
+                ),
             }
-            Err(err) => eprintln!(
-                "[balancer] store: {err:#}; starting from {config_path} (changes will be local)"
-            ),
         }
     }
     let mut balancer = Balancer::new_at(cfg, PathBuf::from(&config_path))?;

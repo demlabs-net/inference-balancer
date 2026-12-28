@@ -60,7 +60,7 @@ pub(crate) async fn admin_page(
 ) -> Response {
     // Same token/cookie flow as the dashboard.
     if let Some(expected) = balancer
-        .cfg
+        .hot()
         .dashboard_token
         .as_deref()
         .filter(|token| !token.is_empty())
@@ -104,8 +104,8 @@ pub(crate) async fn admin_login(
     State(balancer): State<Arc<Balancer>>,
     axum::Json(body): axum::Json<LoginBody>,
 ) -> Response {
-    let Some(expected) = balancer
-        .cfg
+    let hot = balancer.hot();
+    let Some(expected) = hot
         .admin_password
         .as_deref()
         .filter(|password| !password.is_empty())

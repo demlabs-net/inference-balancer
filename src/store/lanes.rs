@@ -473,7 +473,9 @@ fn cas_conflict(text: &str) -> bool {
         || text.contains("already exists")
         || text.contains("key exists")
         || text.contains("conflict")
-        // Covers the wording variants across nats-server versions.
-        || text.contains("sequence")
-        || text.contains("revision")
+        // Covers the wording variants across nats-server versions — but only
+        // the full phrases: bare "sequence"/"revision" appear in unrelated
+        // JetStream errors and turned every such error into 64 retry rounds.
+        || text.contains("wrong last sequence")
+        || text.contains("wrong last revision")
 }

@@ -67,7 +67,10 @@ form.addEventListener("submit", async (ev) => {
       location.replace("/admin");
       return;
     }
-    err.textContent = data.error || "wrong password";
+    // A non-JSON failure (proxy error page, balancer mid-restart) must not be
+    // reported as "wrong password" — that sends people retyping a good secret.
+    err.textContent = data.error
+      || (res.ok ? "login failed" : "balancer error: HTTP " + res.status);
     err.style.display = "block";
     input.select();
   } catch (e) {

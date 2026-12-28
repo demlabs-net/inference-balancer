@@ -146,11 +146,15 @@ impl Usage {
 
 /// One time bucket of usage for one token and model. The key carries a
 /// NATS-safe slug of the model; the original name lives in the value so the
-/// statistics page can label rows honestly.
+/// statistics page can label rows honestly. `user` is recorded at accounting
+/// time so a deleted or reassigned token cannot rewrite closed periods; rows
+/// written before this field existed resolve through the live snapshot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Rollup {
     #[serde(default)]
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     #[serde(flatten)]
     pub usage: Usage,
 }

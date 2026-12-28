@@ -124,13 +124,9 @@ impl Balancer {
         let lookup =
             |map: &BTreeMap<String, u32>| names.iter().find_map(|name| map.get(name).copied());
         let mut caps = Vec::new();
+        let token_cap = token.and_then(|t| t.model_lanes.as_ref()).and_then(lookup);
         if let Some(token) = token {
-            if let Some(cap) = token
-                .model_lanes
-                .as_ref()
-                .and_then(lookup)
-                .filter(|cap| *cap > 0)
-            {
+            if let Some(cap) = token_cap.filter(|cap| *cap > 0) {
                 caps.push(LaneCap {
                     subject: format!("t:{}", token.id),
                     pool: pool.clone(),
@@ -139,13 +135,20 @@ impl Balancer {
                 });
             }
         }
-        let chosen = match token {
-            Some(_) => user_map
-                .as_ref()
-                .and_then(lookup)
-                .or_else(|| lookup(&hot.model_lanes))
-                .or(hot.model_lanes_default),
-            None => lookup(&hot.model_lanes).or(hot.model_lanes_default),
+        // A `0` at the token level means unlimited and stops the fallback —
+        // no user or fleet per-user cap applies to this token then (the
+        // fleet total ceiling below stays independent, as documented).
+        let chosen = if token_cap == Some(0) {
+            None
+        } else {
+            match token {
+                Some(_) => user_map
+                    .as_ref()
+                    .and_then(lookup)
+                    .or_else(|| lookup(&hot.model_lanes))
+                    .or(hot.model_lanes_default),
+                None => lookup(&hot.model_lanes).or(hot.model_lanes_default),
+            }
         };
         // The fleet-wide ceiling for the model itself: all users together.
         // It is independent of the per-user maps above.
@@ -253,6 +256,7 @@ impl Balancer {
                 }
                 Ok(Err(err)) => {
                     self.note_lane_store_error(&err);
+                    self.compensate_lane(store, cap);
                     if self.hot().lane_store_policy == "closed" {
                         return None;
                     }
@@ -261,6 +265,7 @@ impl Balancer {
                     self.note_lane_store_error(&anyhow::anyhow!(
                         "the lane counter did not answer within 1.5 s"
                     ));
+                    self.compensate_lane(store, cap);
                     if self.hot().lane_store_policy == "closed" {
                         return None;
                     }
@@ -268,6 +273,21 @@ impl Balancer {
             }
         }
         self.acquire_local_lane(&cap.subject, &cap.pool, cap.cap)
+    }
+
+    /// A KV increment behind a failed acquire may still have committed (the
+    /// answer was lost, not the write). Send a compensating release: it only
+    /// touches this instance's share and stops at zero, so it is harmless
+    /// when nothing was committed and repairs the phantom lane when it was.
+    fn compensate_lane(&self, store: &Arc<store::Store>, cap: &LaneCap) {
+        let store = Arc::clone(store);
+        let subject = cap.subject.clone();
+        let pool = cap.pool.clone();
+        tokio::spawn(async move {
+            if let Err(err) = store.release_lane(&subject, &pool).await {
+                eprintln!("[balancer] lane: compensating release failed: {err:#}");
+            }
+        });
     }
 
     /// Log a degraded lane-counter state at most once a minute.

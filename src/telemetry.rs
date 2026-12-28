@@ -215,15 +215,15 @@ impl RequestTelemetry {
         }
         let estimated = self.output_tokens.is_none();
         let prompt_estimated = self.prompt_tokens.is_none() && prompt_est.is_some();
-        let output_tokens = self.output_tokens.or_else(|| {
-            if self.chunks > 0 {
-                Some(self.chunks)
-            } else if self.output_chars > 0 {
-                Some((self.output_chars / 4).max(1) as u64)
-            } else {
-                None
-            }
-        });
+        // Streams without a usage chunk: one SSE event is often a whole
+        // sentence (shims, MTPLX), so the chunk count alone undercounts hard.
+        // Take the better of events and the chars/4 floor, like LiveRequest.
+        let output_tokens = self
+            .output_tokens
+            .or_else(|| match (self.chunks, self.output_chars) {
+                (0, 0) => None,
+                (chunks, chars) => Some(chunks.max((chars / 4) as u64).max(1)),
+            });
         let prompt_tokens = self.prompt_tokens.or(prompt_est.map(u64::from));
         let ttft_s = self
             .first_token
