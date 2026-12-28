@@ -132,6 +132,12 @@ pub(crate) struct Balancer {
     /// This node's token usage: key `<token>.<window>` with `day`/`month`
     /// windows, published to the store every few seconds.
     pub(crate) usage_local: Arc<StdRwLock<HashMap<String, store::Usage>>>,
+    /// This node's time-bucket rollups (ledger v2): key
+    /// `<token>\u{1f}<bucket>\u{1f}<model>`; the separator never occurs in a
+    /// token id or a bucket, so the model name can be kept raw. Only entries
+    /// flagged dirty are published, and the retention sweep deletes old ones.
+    pub(crate) rollup_local: Arc<StdRwLock<HashMap<String, store::Rollup>>>,
+    pub(crate) rollup_dirty: Arc<StdRwLock<HashSet<String>>>,
     /// When this node last wrote a token's `last_used` (throttles the write).
     pub(crate) token_last_used: StdRwLock<HashMap<String, Instant>>,
     /// The freshest /health view of every peer, by peer URL.
@@ -209,6 +215,8 @@ impl Balancer {
             model_lane_inflight: StdRwLock::new(HashMap::new()),
             lane_store_error_at: StdRwLock::new(None),
             usage_local: Arc::new(StdRwLock::new(HashMap::new())),
+            rollup_local: Arc::new(StdRwLock::new(HashMap::new())),
+            rollup_dirty: Arc::new(StdRwLock::new(HashSet::new())),
             token_last_used: StdRwLock::new(HashMap::new()),
             peer_views: std::sync::Mutex::new(HashMap::new()),
             peer_queue: StdRwLock::new(HashMap::new()),

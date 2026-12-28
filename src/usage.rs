@@ -4,24 +4,66 @@ use super::*;
 
 /// Records a finished request against its token for quota accounting. One
 /// counter per window; the publisher ships the absolute totals to the store.
+/// The optional `rollup` writes the same request into the statistics ledger
+/// (hour and day buckets per model) — see [`RollupSink`].
 #[derive(Clone)]
 pub(crate) struct UsageSink {
     pub(crate) map: Arc<StdRwLock<HashMap<String, store::Usage>>>,
     pub(crate) token: String,
     pub(crate) day: String,
     pub(crate) month: String,
+    pub(crate) rollup: Option<RollupSink>,
+}
+
+/// Local key separator for rollup rows: token, bucket and model name joined by
+/// a character no id or model name ever contains.
+pub(crate) const ROLLUP_SEP: char = '\u{1f}';
+
+/// One node's in-memory copy of its time-bucket rollups. `map` holds
+/// `token SEP bucket SEP model -> Rollup`; `dirty` names the rows touched
+/// since the last publish so the publisher ships only changes, not the whole
+/// ledger, every tick. The store key is derived on publish
+/// (`rollup.<node>.<token>.<bucket>.<model-slug>`).
+#[derive(Clone)]
+pub(crate) struct RollupSink {
+    pub(crate) map: Arc<StdRwLock<HashMap<String, store::Rollup>>>,
+    pub(crate) dirty: Arc<StdRwLock<HashSet<String>>>,
+    pub(crate) token: String,
 }
 
 impl UsageSink {
-    pub(crate) fn record(&self, prompt: u64, completion: u64) {
+    pub(crate) fn record(
+        &self,
+        prompt: u64,
+        completion: u64,
+        cached: u64,
+        reasoning: u64,
+        model: Option<&str>,
+    ) {
         if prompt == 0 && completion == 0 {
             return;
         }
-        let mut map = self.map.write().unwrap();
-        for window in [&self.day, &self.month] {
-            map.entry(format!("{}.{}", self.token, window))
-                .or_default()
-                .add(prompt, completion);
+        {
+            let mut map = self.map.write().unwrap();
+            for window in [&self.day, &self.month] {
+                map.entry(format!("{}.{}", self.token, window))
+                    .or_default()
+                    .add(prompt, completion, cached, reasoning);
+            }
+        }
+        if let Some(rollup) = &self.rollup {
+            let model = model.unwrap_or("").to_string();
+            let mut map = rollup.map.write().unwrap();
+            let mut dirty = rollup.dirty.write().unwrap();
+            for bucket in [utc_hour(), utc_day()] {
+                let key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{model}", rollup.token);
+                let entry = map.entry(key.clone()).or_default();
+                entry.usage.add(prompt, completion, cached, reasoning);
+                if entry.model.is_empty() {
+                    entry.model = model.clone();
+                }
+                dirty.insert(key);
+            }
         }
     }
 }
@@ -35,6 +77,34 @@ pub(crate) fn utc_day() -> String {
 pub(crate) fn utc_month() -> String {
     let (year, month, _) = utc_ymd();
     format!("{year:04}-{month:02}")
+}
+
+/// UTC hour bucket (`2026-12-28T03`) — the fine grain of the statistics ledger.
+pub(crate) fn utc_hour() -> String {
+    let seconds = epoch_seconds();
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}T{:02}", seconds / 3_600 % 24)
+}
+
+/// Hour bucket `hours` before now — lexicographically comparable to `utc_hour`.
+pub(crate) fn utc_hour_at(hours_ago: u64) -> String {
+    let seconds = epoch_seconds() - (hours_ago as i64) * 3_600;
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}T{:02}", seconds / 3_600 % 24)
+}
+
+/// Day bucket `days` before now — lexicographically comparable to `utc_day`.
+pub(crate) fn utc_day_at(days_ago: u64) -> String {
+    let seconds = epoch_seconds() - (days_ago as i64) * 86_400;
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn epoch_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// `HH:MM` UTC, for a human-friendly `last_used` stamp.
@@ -118,6 +188,33 @@ impl Balancer {
         }
     }
 
+    /// The same seeding for the statistics ledger: the publisher ships rollup
+    /// rows as absolute per-node totals, so a restart must not let a
+    /// from-zero in-memory ledger overwrite the store's bigger day/hour row.
+    /// Local keys rebuild the model from the row's display name; publishing
+    /// re-slugs it to the very key it was read from.
+    pub(crate) fn seed_rollups_from_snapshot(&self, snapshot: &store::Snapshot) {
+        let node = self.store_node_id();
+        if node.is_empty() {
+            return;
+        }
+        let prefix = store::rollup_prefix_for_node(&node);
+        let mut local = self.rollup_local.write().unwrap_or_else(|p| p.into_inner());
+        for (key, row) in &snapshot.rollup {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            let Some((_, token, bucket, _)) = store::parse_rollup_key(key) else {
+                continue;
+            };
+            let local_key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{}", token, row.model);
+            let entry = local.entry(local_key).or_default();
+            if row.usage.tokens() > entry.usage.tokens() {
+                *entry = row.clone();
+            }
+        }
+    }
+
     pub(crate) fn store_node_id(&self) -> String {
         self.store
             .as_ref()
@@ -141,8 +238,10 @@ impl Balancer {
         };
         let balancer = Arc::clone(self);
         tokio::spawn(async move {
+            let mut tick = 0u64;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
+                tick += 1;
                 let node = store.status().node_id;
                 let rows: Vec<(String, String, store::Usage)> = {
                     let map = balancer.usage_local.read().unwrap();
@@ -163,9 +262,94 @@ impl Balancer {
                         break;
                     }
                 }
+                // Rollups (statistics ledger): publish only the rows touched
+                // since the last tick. On failure the key goes back to `dirty`
+                // — the next tick retries with the row's absolute totals, so a
+                // store outage costs freshness, never counted usage (the
+                // in-memory ledger keeps accumulating).
+                let dirty: HashSet<String> = {
+                    let mut set = balancer.rollup_dirty.write().unwrap();
+                    std::mem::take(&mut *set)
+                };
+                for key in dirty {
+                    let Some((token, bucket, model)) = split_rollup_key(&key) else {
+                        continue;
+                    };
+                    let rollup = match balancer.rollup_local.read().unwrap().get(&key) {
+                        Some(rollup) => rollup.clone(),
+                        None => continue,
+                    };
+                    if let Err(err) = store.put_rollup(&node, token, bucket, model, &rollup).await {
+                        eprintln!("[balancer] store: rollup publish failed: {err:#}");
+                        balancer.rollup_dirty.write().unwrap().insert(key);
+                        break;
+                    }
+                }
+                // Retention sweep: half-hourly, so ledger size is bounded even
+                // though the publish path only ever touches live buckets.
+                if tick % 360 == 1 {
+                    prune_rollups(&balancer, &store, &node).await;
+                }
             }
         });
     }
+}
+
+/// How long ledger rows live: hour buckets for two days, day buckets for
+/// thirteen months. Hour detail answers "what is happening now"; long-range
+/// statistics and billing read the day buckets.
+pub(crate) const ROLLUP_RETAIN_HOURS: u64 = 48;
+pub(crate) const ROLLUP_RETAIN_DAYS: u64 = 400;
+
+/// Split a local rollup key (`token SEP bucket SEP model`). The model may
+/// itself contain the separator only never — ids and model names have no
+/// unit separators — so exactly three parts.
+pub(crate) fn split_rollup_key(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.split(ROLLUP_SEP);
+    let (Some(token), Some(bucket), Some(model)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((token, bucket, model))
+}
+
+pub(crate) fn rollup_expired(bucket: &str, hour_cutoff: &str, day_cutoff: &str) -> bool {
+    // ISO-8601 buckets compare lexicographically.
+    if bucket.contains('T') {
+        bucket < hour_cutoff
+    } else {
+        bucket < day_cutoff
+    }
+}
+
+/// Drop this node's rollups past their retention from the store and from the
+/// local ledger, so the ledger is bounded whether or not the store is up.
+async fn prune_rollups(balancer: &Balancer, store: &store::Store, node: &str) {
+    let hour_cutoff = utc_hour_at(ROLLUP_RETAIN_HOURS);
+    let day_cutoff = utc_day_at(ROLLUP_RETAIN_DAYS);
+    let stale: Vec<String> = store
+        .snapshot()
+        .rollup
+        .keys()
+        .filter_map(|key| {
+            let (key_node, _, bucket, _) = store::parse_rollup_key(key)?;
+            (key_node == node && rollup_expired(bucket, &hour_cutoff, &day_cutoff))
+                .then(|| key.clone())
+        })
+        .collect();
+    for key in stale {
+        if let Err(err) = store.delete_rollup(&key).await {
+            eprintln!("[balancer] store: rollup prune failed for {key}: {err:#}");
+        }
+    }
+    let mut local = balancer.rollup_local.write().unwrap();
+    local.retain(|key, _| match split_rollup_key(key) {
+        Some((_, bucket, _)) => !rollup_expired(bucket, &hour_cutoff, &day_cutoff),
+        None => true,
+    });
 }
 
 /// Sum the fleet's `usage.<node>.<token>.<window>` keys per token. Pure so the

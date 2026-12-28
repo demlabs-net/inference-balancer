@@ -103,9 +103,16 @@ struct Inner {
 pub(crate) struct Store {
     section: StoreSection,
     nats: async_nats::Client,
-    kv: async_nats::jetstream::kv::Store,
+    /// Bucket handles. When JetStream is alive but has no quorum (two of the
+    /// three JetStream servers down), neither `get` nor `create` succeeds —
+    /// the store then runs DETACHED: the fields are `None`, the last cached
+    /// snapshot keeps serving tokens/users/limits, and the watch loop
+    /// re-acquires the handles and replays the bucket once JetStream returns.
+    /// Quorum may delay writes and freshness; it must never decide what a
+    /// node is able to serve.
+    kv: RwLock<Option<async_nats::jetstream::kv::Store>>,
     /// Fleet-wide lane counters and instance heartbeats (own bucket).
-    lanes: async_nats::jetstream::kv::Store,
+    lanes: RwLock<Option<async_nats::jetstream::kv::Store>>,
     /// The balancer's queue wake-up, called when any node releases a lane.
     lane_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// This process's unique id inside lane counter values (`<node>-<random>`),
@@ -143,117 +150,9 @@ impl Store {
             .await
             .with_context(|| format!("connect to NATS at {:?}", section.servers))?;
         let nats = client.clone();
-        let jetstream = async_nats::jetstream::new(client);
         let bucket = section.bucket.clone();
-        let replicas = section.replicas.unwrap_or(3).max(1);
-        let create = |replicas: usize| {
-            let jetstream = jetstream.clone();
-            let bucket = bucket.clone();
-            async move {
-                jetstream
-                    .create_key_value(async_nats::jetstream::kv::Config {
-                        bucket,
-                        description: "inference balancer shared configuration".to_string(),
-                        history: 10,
-                        num_replicas: replicas,
-                        ..Default::default()
-                    })
-                    .await
-            }
-        };
-        let kv = match jetstream.get_key_value(bucket.clone()).await {
-            Ok(kv) => kv,
-            // A single-node NATS (the compose default) rejects a replica count
-            // above one. Carry on with a single replica instead of refusing to
-            // start: the bucket is then as durable as the one node serving it.
-            Err(_) => match create(replicas).await {
-                Ok(kv) => kv,
-                Err(create_err) => {
-                    // Two nodes booting together both see "no bucket" and both
-                    // try to create it; the loser must join the winner instead
-                    // of starting in file mode (no tokens!).
-                    match jetstream.get_key_value(bucket.clone()).await {
-                        Ok(kv) => kv,
-                        Err(_) if replicas > 1 => {
-                            eprintln!(
-                                "[balancer] store: {replicas} replicas are not available ({create_err}); \
-                                 creating the bucket with one replica — a single-node store cannot survive \
-                                 losing that node"
-                            );
-                            match create(1).await {
-                                Ok(kv) => kv,
-                                Err(err) => match jetstream.get_key_value(bucket.clone()).await {
-                                    Ok(kv) => kv,
-                                    Err(_) => {
-                                        return Err(err)
-                                            .with_context(|| format!("create KV bucket {bucket}"))
-                                    }
-                                },
-                            }
-                        }
-                        Err(_) => {
-                            return Err(create_err)
-                                .with_context(|| format!("create KV bucket {bucket}"))
-                        }
-                    }
-                }
-            },
-        };
-        // The lane counters are a bucket of their own: their very high write
-        // rate must not churn the config watcher, and CAS updates need only
-        // the latest revision (history 1).
         let lanes_bucket = format!("{bucket}-lanes");
-        let lane_create = |replicas: usize| {
-            let jetstream = jetstream.clone();
-            let lanes_bucket = lanes_bucket.clone();
-            async move {
-                jetstream
-                    .create_key_value(async_nats::jetstream::kv::Config {
-                        bucket: lanes_bucket,
-                        description: "inference balancer fleet lane counters".to_string(),
-                        history: 1,
-                        num_replicas: replicas,
-                        ..Default::default()
-                    })
-                    .await
-            }
-        };
-        let lanes = match jetstream.get_key_value(lanes_bucket.clone()).await {
-            Ok(kv) => kv,
-            Err(_) => match lane_create(replicas).await {
-                Ok(kv) => kv,
-                Err(create_err) => {
-                    // Same boot race as the config bucket: if another node won
-                    // the create, join its bucket.
-                    match jetstream.get_key_value(lanes_bucket.clone()).await {
-                        Ok(kv) => kv,
-                        Err(_) if replicas > 1 => {
-                            eprintln!(
-                                "[balancer] store: the lane bucket is falling back to one replica \
-                                 ({create_err})"
-                            );
-                            match lane_create(1).await {
-                                Ok(kv) => kv,
-                                Err(err) => {
-                                    match jetstream.get_key_value(lanes_bucket.clone()).await {
-                                        Ok(kv) => kv,
-                                        Err(_) => {
-                                            return Err(err).with_context(|| {
-                                                format!("create KV bucket {lanes_bucket}")
-                                            })
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            return Err(create_err)
-                                .with_context(|| format!("create KV bucket {lanes_bucket}"))
-                        }
-                    }
-                }
-            },
-        };
+        let replicas = section.replicas.unwrap_or(3).max(1);
         let instance = format!("{}-{}", node_id(&section), random_suffix());
 
         let mut snapshot = Snapshot::default();
@@ -264,32 +163,57 @@ impl Store {
                 snapshot = cached;
             }
         }
-        let empty = match snapshot_from_kv(&kv).await {
-            Ok(loaded) => {
-                let empty = loaded.backends.is_empty() && loaded.settings.auth_mode.is_none();
-                if !empty {
-                    snapshot = loaded;
+
+        // Open the buckets. JetStream can be up yet unable to hand them out:
+        // with no quorum (two of three JetStream servers down) both `get` and
+        // `create` fail. That must not demote the node to an empty file mode
+        // (no tokens, no limits) — it starts DETACHED on the cache: the last
+        // known fleet state keeps serving, writes fail loudly until the store
+        // returns, and the watch loop re-acquires the handles and replays the
+        // bucket (`watch_many_with_history` is a full LastPerSubject replay)
+        // once JetStream recovers. Quorum decides freshness and writability,
+        // never what a node can serve.
+        let (kv_handle, lanes_handle) =
+            match open_buckets(&nats, &bucket, &lanes_bucket, replicas).await {
+                Ok((kv, lanes)) => (Some(kv), Some(lanes)),
+                Err(err) => {
+                    eprintln!(
+                        "[balancer] store: {err:#}; starting detached \
+                     (serving the cached fleet state until JetStream recovers)"
+                    );
+                    (None, None)
                 }
-                empty
+            };
+        if let Some(kv) = kv_handle.as_ref() {
+            let empty = match snapshot_from_kv(kv).await {
+                Ok(loaded) => {
+                    let empty = loaded.backends.is_empty() && loaded.settings.auth_mode.is_none();
+                    if !empty {
+                        snapshot = loaded;
+                    }
+                    empty
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[balancer] store: could not read the bucket yet ({err:#}); using the cache"
+                    );
+                    false
+                }
+            };
+            if empty && section.seed_from_config {
+                seed_bucket(kv, cfg).await?;
+                snapshot = snapshot_from_kv(kv).await?;
             }
-            Err(err) => {
-                eprintln!(
-                    "[balancer] store: could not read the bucket yet ({err:#}); using the cache"
-                );
-                false
-            }
-        };
-        if empty && section.seed_from_config {
-            seed_bucket(&kv, cfg).await?;
-            snapshot = snapshot_from_kv(&kv).await?;
         }
 
         let status = Status {
             bucket: bucket.clone(),
             node_id: node_id(&section),
             servers: section.servers.clone(),
-            connected: true,
-            error: None,
+            connected: kv_handle.is_some(),
+            error: kv_handle
+                .is_none()
+                .then(|| "detached: JetStream gives no buckets".to_string()),
             revision: 0,
             backends: snapshot.backends.len(),
             users: snapshot.users.len(),
@@ -309,8 +233,8 @@ impl Store {
         let store = Arc::new(Self {
             section,
             nats,
-            kv,
-            lanes,
+            kv: RwLock::new(kv_handle),
+            lanes: RwLock::new(lanes_handle),
             lane_wake: Mutex::new(None),
             instance,
             lane_releases: Mutex::new(Vec::new()),
@@ -354,6 +278,143 @@ impl Store {
 }
 
 impl Store {
+    /// (Re)open both bucket handles against the live JetStream and mark the
+    /// store connected. Called lazily from `bucket()`/`lanes_bucket()` while
+    /// the store runs detached after a quorum loss.
+    async fn acquire(&self) -> anyhow::Result<()> {
+        let lanes_bucket = format!("{}-lanes", self.section.bucket);
+        let (kv, lanes) = open_buckets(
+            &self.nats,
+            &self.section.bucket,
+            &lanes_bucket,
+            self.section.replicas.unwrap_or(3).max(1),
+        )
+        .await?;
+        *self.kv.write().unwrap() = Some(kv);
+        *self.lanes.write().unwrap() = Some(lanes);
+        let mut status = self.inner.status.write().unwrap();
+        status.connected = true;
+        status.error = None;
+        Ok(())
+    }
+
+    /// Handle of the config bucket, re-acquiring it when the store booted or
+    /// dropped into detached mode. Errors loudly while JetStream is still out.
+    async fn bucket(&self) -> anyhow::Result<async_nats::jetstream::kv::Store> {
+        if let Some(kv) = self.kv.read().unwrap().clone() {
+            return Ok(kv);
+        }
+        self.acquire().await?;
+        self.kv
+            .read()
+            .unwrap()
+            .clone()
+            .context("store: config bucket still unavailable")
+    }
+
+    async fn lanes_bucket(&self) -> anyhow::Result<async_nats::jetstream::kv::Store> {
+        if let Some(kv) = self.lanes.read().unwrap().clone() {
+            return Ok(kv);
+        }
+        self.acquire().await?;
+        self.lanes
+            .read()
+            .unwrap()
+            .clone()
+            .context("store: lane bucket still unavailable")
+    }
+}
+
+/// Open (creating when genuinely missing) both KV buckets.
+async fn open_buckets(
+    nats: &async_nats::Client,
+    bucket: &str,
+    lanes_bucket: &str,
+    replicas: usize,
+) -> anyhow::Result<(
+    async_nats::jetstream::kv::Store,
+    async_nats::jetstream::kv::Store,
+)> {
+    let jetstream = async_nats::jetstream::new(nats.clone());
+    let kv = open_bucket(
+        &jetstream,
+        bucket,
+        "inference balancer shared configuration",
+        10,
+        replicas,
+    )
+    .await?;
+    // The lane counters are a bucket of their own: their very high write
+    // rate must not churn the config watcher, and CAS updates need only
+    // the latest revision (history 1).
+    let lanes = open_bucket(
+        &jetstream,
+        lanes_bucket,
+        "inference balancer fleet lane counters",
+        1,
+        replicas,
+    )
+    .await?;
+    Ok((kv, lanes))
+}
+
+/// `get` first: the bucket usually exists. `create` covers the first start and
+/// the case where the cluster rejects the requested replica count (a
+/// single-node NATS — the compose default — refuses more than one): fall back
+/// to one replica instead of refusing to start. Two nodes booting together
+/// both see "no bucket" and both try to create it; the loser joins the
+/// winner's bucket rather than starting in file mode (no tokens!).
+async fn open_bucket(
+    jetstream: &async_nats::jetstream::Context,
+    bucket: &str,
+    description: &str,
+    history: usize,
+    replicas: usize,
+) -> anyhow::Result<async_nats::jetstream::kv::Store> {
+    if let Ok(kv) = jetstream.get_key_value(bucket.to_string()).await {
+        return Ok(kv);
+    }
+    let create = |replicas: usize| {
+        let jetstream = jetstream.clone();
+        let bucket = bucket.to_string();
+        let description = description.to_string();
+        async move {
+            jetstream
+                .create_key_value(async_nats::jetstream::kv::Config {
+                    bucket,
+                    description,
+                    history: history as i64,
+                    num_replicas: replicas,
+                    ..Default::default()
+                })
+                .await
+        }
+    };
+    match create(replicas).await {
+        Ok(kv) => Ok(kv),
+        Err(create_err) => {
+            if let Ok(kv) = jetstream.get_key_value(bucket.to_string()).await {
+                return Ok(kv);
+            }
+            if replicas > 1 {
+                eprintln!(
+                    "[balancer] store: {replicas} replicas are not available ({create_err}); \
+                     trying the bucket with one replica — a single-node store cannot survive \
+                     losing that node"
+                );
+                if let Ok(kv) = create(1).await {
+                    return Ok(kv);
+                }
+                if let Ok(kv) = jetstream.get_key_value(bucket.to_string()).await {
+                    return Ok(kv);
+                }
+            }
+            Err(create_err).with_context(|| format!("open KV bucket {bucket}"))
+        }
+    }
+}
+
+impl Store {
     /// The watch stream alone can stay silent for a while when every server
     /// disappears, so ask the bucket directly every 10 s: the admin's
     /// "store: connected" badge must reflect reality, and a recovered cluster
@@ -361,8 +422,19 @@ impl Store {
     async fn health_loop(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            match self.kv.get(KEY_SETTINGS).await {
-                Ok(_) => {
+            let probe = match self.bucket().await {
+                // A detached store re-enters here every 10 s: `bucket()`
+                // retries the acquisition, so a recovered JetStream is picked
+                // up by this probe alone (the watch loop runs in parallel).
+                Ok(kv) => kv
+                    .get(KEY_SETTINGS)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| format!("{err}")),
+                Err(err) => Err(format!("{err:#}")),
+            };
+            match probe {
+                Ok(()) => {
                     let mut status = self.inner.status.write().unwrap();
                     status.connected = true;
                     status.error = None;
@@ -397,7 +469,8 @@ impl Store {
         let key = backend_key(&backend.name);
         let value = serde_json::to_vec(backend)?;
         let rev = self
-            .kv
+            .bucket()
+            .await?
             .put(key, bytes::Bytes::from(value))
             .await
             .context("store: put backend")?;
@@ -406,7 +479,7 @@ impl Store {
 
     pub async fn delete_backend(&self, name: &str) -> anyhow::Result<()> {
         let key = backend_key(name);
-        match self.kv.delete(key).await {
+        match self.bucket().await?.delete(key).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 // Deleting a key that never existed is not an error for us;
@@ -426,7 +499,8 @@ impl Store {
     pub async fn put_settings(&self, settings: &Settings) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(settings)?;
         let rev = self
-            .kv
+            .bucket()
+            .await?
             .put(KEY_SETTINGS, bytes::Bytes::from(value))
             .await
             .context("store: put settings")?;
@@ -436,7 +510,8 @@ impl Store {
     /// Create or replace a user.
     pub async fn put_user(&self, user: &UserCfg) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(user)?;
-        self.kv
+        self.bucket()
+            .await?
             .put(user_key(&user.name), bytes::Bytes::from(value))
             .await
             .context("store: put user")
@@ -450,7 +525,8 @@ impl Store {
     /// generates the secret and shows it once.
     pub async fn put_token(&self, token: &TokenCfg) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(token)?;
-        self.kv
+        self.bucket()
+            .await?
             .put(token_key(&token.id), bytes::Bytes::from(value))
             .await
             .context("store: put token")
@@ -470,10 +546,37 @@ impl Store {
         usage: &Usage,
     ) -> anyhow::Result<u64> {
         let value = serde_json::to_vec(usage)?;
-        self.kv
+        self.bucket()
+            .await?
             .put(usage_key(node, token, window), bytes::Bytes::from(value))
             .await
             .context("store: put usage")
+    }
+
+    /// Publish one of this node's rollup buckets (see `rollup_key`). Only
+    /// buckets that actually changed are written; old ones are deleted by the
+    /// retention sweep.
+    pub async fn put_rollup(
+        &self,
+        node: &str,
+        token: &str,
+        bucket: &str,
+        model: &str,
+        rollup: &Rollup,
+    ) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(rollup)?;
+        self.bucket()
+            .await?
+            .put(
+                rollup_key(node, token, bucket, model),
+                bytes::Bytes::from(value),
+            )
+            .await
+            .context("store: put rollup")
+    }
+
+    pub async fn delete_rollup(&self, key: &str) -> anyhow::Result<()> {
+        self.delete_key(key, "rollup").await
     }
 
     /// Per-node board: `board.<node>.<name>`. The node id is slugged, the board
@@ -487,7 +590,8 @@ impl Store {
         let key = format!("{KEY_BOARD_PREFIX}{}.{name}", entity_key("", node));
         let value = serde_json::to_vec(layout)?;
         let revision = self
-            .kv
+            .bucket()
+            .await?
             .put(key.clone(), bytes::Bytes::from(value.clone()))
             .await
             .context("store: put board")?;
@@ -510,7 +614,8 @@ impl Store {
         let key = format!("{KEY_BOARD_DEFAULT_PREFIX}{}", entity_key("", node));
         let value = serde_json::to_vec(&name)?;
         let revision = self
-            .kv
+            .bucket()
+            .await?
             .put(key.clone(), bytes::Bytes::from(value.clone()))
             .await
             .context("store: put board default")?;
@@ -542,7 +647,7 @@ impl Store {
     }
 
     async fn delete_key(&self, key: &str, what: &str) -> anyhow::Result<()> {
-        match self.kv.delete(key.to_string()).await {
+        match self.bucket().await?.delete(key.to_string()).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 let text = err.to_string().to_ascii_lowercase();
@@ -563,7 +668,7 @@ impl Store {
         // not stay in the bucket. Done only on an explicit save (not on
         // connect), so a rolling binary upgrade cannot make an old peer
         // re-read missing fields as its 1-slot default mid-deploy.
-        let mut writes = match strip_legacy_slot_field(&self.kv).await {
+        let mut writes = match strip_legacy_slot_field(&self.bucket().await?).await {
             Ok(n) => {
                 if n > 0 {
                     eprintln!(
@@ -635,7 +740,18 @@ impl Store {
             // so there is no gap, and it also heals a snapshot cached during
             // an outage. Replayed entries are value-compared in
             // `apply_entry`, so repeats are free.
-            match self.kv.watch_many_with_history([">"]).await {
+            let kv = match self.bucket().await {
+                Ok(kv) => kv,
+                Err(err) => {
+                    // Detached (JetStream without quorum or simply down): the
+                    // cached snapshot keeps serving; try again with backoff.
+                    self.set_error(format!("acquire: {err}"));
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+            };
+            match kv.watch_many_with_history([">"]).await {
                 Ok(mut watch) => {
                     backoff = Duration::from_millis(500);
                     {
@@ -690,6 +806,11 @@ impl Store {
         let mut status = self.inner.status.write().unwrap();
         status.connected = false;
         status.error = Some(error.chars().take(200).collect());
+        drop(status);
+        // Force the next operation to re-acquire the handles: the streams may
+        // have been lost, recreated or moved while our handles were held.
+        *self.kv.write().unwrap() = None;
+        *self.lanes.write().unwrap() = None;
     }
 
     /// Broadcast the snapshot to the balancer and refresh the cache file.
@@ -859,11 +980,13 @@ mod tests {
             prompt: 10,
             completion: 5,
             requests: 1,
+            ..Default::default()
         };
         let b = Usage {
             prompt: 20,
             completion: 7,
             requests: 2,
+            ..Default::default()
         };
         for (node, token, window, usage) in [
             ("atlant", "tok1", "2026-11-18", &a),
@@ -887,7 +1010,8 @@ mod tests {
             Usage {
                 prompt: 30,
                 completion: 12,
-                requests: 3
+                requests: 3,
+                ..Default::default()
             }
         );
         assert_eq!(total.tokens(), 42);

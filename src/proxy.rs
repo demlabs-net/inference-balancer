@@ -87,6 +87,11 @@ pub(crate) async fn proxy_handler(
             token: identity.token.id.clone(),
             day: utc_day(),
             month: utc_month(),
+            rollup: Some(RollupSink {
+                map: Arc::clone(&balancer.rollup_local),
+                dirty: Arc::clone(&balancer.rollup_dirty),
+                token: identity.token.id.clone(),
+            }),
         }),
     };
     // Anonymous lane caps key on the TCP peer only: X-Forwarded-For is

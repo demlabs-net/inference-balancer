@@ -89,7 +89,12 @@ impl Store {
     pub async fn acquire_lane(&self, subject: &str, pool: &str, cap: u32) -> anyhow::Result<bool> {
         let key = lane_counter_key(subject, pool);
         for _ in 0..LANE_CAS_ATTEMPTS {
-            let entry = self.lanes.entry(&key).await.context("lane: read counter")?;
+            let entry = self
+                .lanes_bucket()
+                .await?
+                .entry(&key)
+                .await
+                .context("lane: read counter")?;
             let (mut counter, revision) = match entry.filter(|entry| {
                 matches!(entry.operation, async_nats::jetstream::kv::Operation::Put)
             }) {
@@ -111,13 +116,15 @@ impl Store {
             let value = bytes::Bytes::from(serde_json::to_vec(&counter)?);
             let result: anyhow::Result<()> = match revision {
                 Some(revision) => self
-                    .lanes
+                    .lanes_bucket()
+                    .await?
                     .update(&key, value, revision)
                     .await
                     .map(|_| ())
                     .map_err(|err| anyhow!("{err}")),
                 None => self
-                    .lanes
+                    .lanes_bucket()
+                    .await?
                     .create(&key, value)
                     .await
                     .map(|_| ())
@@ -141,7 +148,13 @@ impl Store {
     pub async fn release_lane(&self, subject: &str, pool: &str) -> anyhow::Result<()> {
         let key = lane_counter_key(subject, pool);
         for _ in 0..LANE_CAS_ATTEMPTS {
-            let Some(entry) = self.lanes.entry(&key).await.context("lane release: read")? else {
+            let Some(entry) = self
+                .lanes_bucket()
+                .await?
+                .entry(&key)
+                .await
+                .context("lane release: read")?
+            else {
                 return Ok(());
             };
             if !matches!(entry.operation, async_nats::jetstream::kv::Operation::Put) {
@@ -159,7 +172,12 @@ impl Store {
             }
             counter.updated = unix_seconds();
             let value = bytes::Bytes::from(serde_json::to_vec(&counter)?);
-            match self.lanes.update(&key, value, entry.revision).await {
+            match self
+                .lanes_bucket()
+                .await?
+                .update(&key, value, entry.revision)
+                .await
+            {
                 Ok(_) => {
                     self.publish_lane_released().await;
                     return Ok(());
@@ -220,7 +238,8 @@ impl Store {
             "node": node_id(&self.section),
             "ts": unix_seconds(),
         }))?;
-        self.lanes
+        self.lanes_bucket()
+            .await?
             .put(key, bytes::Bytes::from(value))
             .await
             .context("lane heartbeat")?;
@@ -267,13 +286,18 @@ impl Store {
 
     async fn prune_empty_lanes(&self) -> anyhow::Result<()> {
         let now = unix_seconds();
-        let mut keys = self.lanes.keys().await.context("lane prune: list")?;
+        let mut keys = self
+            .lanes_bucket()
+            .await?
+            .keys()
+            .await
+            .context("lane prune: list")?;
         while let Some(key) = keys.next().await {
             let key = key.context("lane prune: key")?;
             if !key.starts_with(LANE_KEY_PREFIX) {
                 continue;
             }
-            let Some(entry) = self.lanes.entry(&key).await? else {
+            let Some(entry) = self.lanes_bucket().await?.entry(&key).await? else {
                 continue;
             };
             if !matches!(entry.operation, async_nats::jetstream::kv::Operation::Put) {
@@ -286,7 +310,8 @@ impl Store {
                 continue;
             }
             let _ = self
-                .lanes
+                .lanes_bucket()
+                .await?
                 .delete_expect_revision(&key, Some(entry.revision))
                 .await;
         }
@@ -299,13 +324,18 @@ impl Store {
     async fn sweep_dead_instances(&self) -> anyhow::Result<()> {
         let now = unix_seconds();
         let mut stale: Vec<(String, String)> = Vec::new();
-        let mut keys = self.lanes.keys().await.context("lane sweep: list")?;
+        let mut keys = self
+            .lanes_bucket()
+            .await?
+            .keys()
+            .await
+            .context("lane sweep: list")?;
         while let Some(key) = keys.next().await {
             let key = key.context("lane sweep: key")?;
             if !key.starts_with(LANE_HB_PREFIX) {
                 continue;
             }
-            let Some(entry) = self.lanes.entry(&key).await? else {
+            let Some(entry) = self.lanes_bucket().await?.entry(&key).await? else {
                 continue;
             };
             if !matches!(entry.operation, async_nats::jetstream::kv::Operation::Put) {
@@ -323,7 +353,7 @@ impl Store {
         }
         for (heartbeat_key, instance) in stale {
             self.remove_instance_lanes(&instance).await?;
-            let _ = self.lanes.delete(&heartbeat_key).await;
+            let _ = self.lanes_bucket().await?.delete(&heartbeat_key).await;
             eprintln!("[balancer] store: released the lanes of dead instance {instance}");
         }
         // Lanes just became available: wake parked requests on every node.
@@ -333,7 +363,8 @@ impl Store {
 
     async fn remove_instance_lanes(&self, instance: &str) -> anyhow::Result<()> {
         let mut keys = self
-            .lanes
+            .lanes_bucket()
+            .await?
             .keys()
             .await
             .context("lane sweep: list counters")?;
@@ -343,7 +374,7 @@ impl Store {
                 continue;
             }
             for _ in 0..LANE_CAS_ATTEMPTS {
-                let Some(entry) = self.lanes.entry(&key).await? else {
+                let Some(entry) = self.lanes_bucket().await?.entry(&key).await? else {
                     break;
                 };
                 if !matches!(entry.operation, async_nats::jetstream::kv::Operation::Put) {
@@ -357,11 +388,17 @@ impl Store {
                 }
                 counter.updated = unix_seconds();
                 let value = bytes::Bytes::from(serde_json::to_vec(&counter)?);
-                match self.lanes.update(&key, value, entry.revision).await {
+                match self
+                    .lanes_bucket()
+                    .await?
+                    .update(&key, value, entry.revision)
+                    .await
+                {
                     Ok(revision) => {
                         if counter.counts.is_empty() {
                             let _ = self
-                                .lanes
+                                .lanes_bucket()
+                                .await?
                                 .delete_expect_revision(&key, Some(revision))
                                 .await;
                         }
@@ -382,13 +419,18 @@ impl Store {
     /// the sum over every instance.
     pub async fn lane_usage(&self) -> anyhow::Result<BTreeMap<String, BTreeMap<String, u32>>> {
         let mut usage: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
-        let mut keys = self.lanes.keys().await.context("lane usage: list")?;
+        let mut keys = self
+            .lanes_bucket()
+            .await?
+            .keys()
+            .await
+            .context("lane usage: list")?;
         while let Some(key) = keys.next().await {
             let key = key.context("lane usage: key")?;
             if !key.starts_with(LANE_KEY_PREFIX) {
                 continue;
             }
-            let Some(entry) = self.lanes.entry(&key).await? else {
+            let Some(entry) = self.lanes_bucket().await?.entry(&key).await? else {
                 continue;
             };
             if !matches!(entry.operation, async_nats::jetstream::kv::Operation::Put) {

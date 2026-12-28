@@ -12,6 +12,11 @@ const KEY_TOKEN_PREFIX: &str = "token.";
 
 const KEY_USAGE_PREFIX: &str = "usage.";
 
+/// Time-bucketed usage rollups (ledger v2, the statistics and billing source):
+/// `rollup.<node>.<token>.<bucket>.<model-slug>`, bucket = `2026-12-28` (day)
+/// or `2026-12-28T14` (hour). Each node owns and prunes its own buckets.
+const KEY_ROLLUP_PREFIX: &str = "rollup.";
+
 /// Legacy fleet-wide boards (`dashboard.<name>`). Read once at startup and
 /// copied into each node's own namespace.
 const KEY_DASHBOARD_PREFIX: &str = "dashboard.";
@@ -86,7 +91,9 @@ pub(crate) struct TokenCfg {
 }
 
 /// Token usage counters. Each node publishes its own absolute totals for a
-/// window; the fleet total is the sum of the per-node keys.
+/// window; the fleet total is the sum of the per-node keys. `cached` and
+/// `reasoning` are parts of `prompt`/`completion`, kept apart for the price
+/// model (cache hits and thinking tokens are usually cheaper).
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Usage {
     #[serde(default)]
@@ -95,6 +102,10 @@ pub(crate) struct Usage {
     pub completion: u64,
     #[serde(default)]
     pub requests: u64,
+    #[serde(default)]
+    pub cached: u64,
+    #[serde(default)]
+    pub reasoning: u64,
 }
 
 impl Usage {
@@ -102,11 +113,32 @@ impl Usage {
         self.prompt.saturating_add(self.completion)
     }
 
-    pub fn add(&mut self, prompt: u64, completion: u64) {
+    pub fn add(&mut self, prompt: u64, completion: u64, cached: u64, reasoning: u64) {
         self.prompt = self.prompt.saturating_add(prompt);
         self.completion = self.completion.saturating_add(completion);
         self.requests = self.requests.saturating_add(1);
+        self.cached = self.cached.saturating_add(cached);
+        self.reasoning = self.reasoning.saturating_add(reasoning);
     }
+
+    pub fn merge(&mut self, other: &Usage) {
+        self.prompt = self.prompt.saturating_add(other.prompt);
+        self.completion = self.completion.saturating_add(other.completion);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.cached = self.cached.saturating_add(other.cached);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+    }
+}
+
+/// One time bucket of usage for one token and model. The key carries a
+/// NATS-safe slug of the model; the original name lives in the value so the
+/// statistics page can label rows honestly.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Rollup {
+    #[serde(default)]
+    pub model: String,
+    #[serde(flatten)]
+    pub usage: Usage,
 }
 
 /// Tunables that live in the bucket. Absent fields keep the bootstrap value.
@@ -177,6 +209,9 @@ pub(crate) struct Snapshot {
     /// Per-node token usage, keyed by the full KV key
     /// `usage.<node>.<token>.<window>`; the fleet total is the sum.
     pub usage: BTreeMap<String, Usage>,
+    /// Per-node time-bucket rollups, keyed by the full KV key
+    /// `rollup.<node>.<token>.<bucket>.<model-slug>`; see [`Rollup`].
+    pub rollup: BTreeMap<String, Rollup>,
     /// Legacy fleet-wide layouts (`dashboard.<name>`), kept for migration.
     pub dashboards: BTreeMap<String, serde_json::Value>,
     /// Per-node layouts, keyed `<node>.<name>` (`board.<node>.<name>`).
@@ -215,9 +250,7 @@ impl Snapshot {
                     continue;
                 }
             }
-            total.prompt = total.prompt.saturating_add(usage.prompt);
-            total.completion = total.completion.saturating_add(usage.completion);
-            total.requests = total.requests.saturating_add(usage.requests);
+            total.merge(usage);
         }
         total
     }
@@ -283,6 +316,37 @@ pub(super) fn usage_key(node: &str, token: &str, window: &str) -> String {
     format!("{KEY_USAGE_PREFIX}{node}.{token}.{window}")
 }
 
+/// Prefix of one node's own rollup keys (`rollup.<node>.`).
+pub(crate) fn rollup_prefix_for_node(node: &str) -> String {
+    format!("{KEY_ROLLUP_PREFIX}{}.", entity_key("", node))
+}
+
+pub(super) fn rollup_key(node: &str, token: &str, bucket: &str, model: &str) -> String {
+    format!(
+        "{KEY_ROLLUP_PREFIX}{}.{}.{}.{}",
+        entity_key("", node),
+        token,
+        bucket,
+        entity_key("", model)
+    )
+}
+
+/// Split a rollup key into its four segments (node, token, bucket, model slug).
+/// Every segment is dot-free by construction (entity_key slugs dots away).
+pub(crate) fn parse_rollup_key(key: &str) -> Option<(&str, &str, &str, &str)> {
+    let rest = key.strip_prefix(KEY_ROLLUP_PREFIX)?;
+    let mut parts = rest.split('.');
+    let (Some(node), Some(token), Some(bucket), Some(model)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((node, token, bucket, model))
+}
+
 pub(super) fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
     if key == KEY_SETTINGS {
         match serde_json::from_slice::<Settings>(value) {
@@ -302,6 +366,7 @@ pub(super) fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> b
         || key.starts_with(KEY_USER_PREFIX)
         || key.starts_with(KEY_TOKEN_PREFIX)
         || key.starts_with(KEY_USAGE_PREFIX)
+        || key.starts_with(KEY_ROLLUP_PREFIX)
         || key.starts_with(KEY_DASHBOARD_PREFIX)
         || key.starts_with(KEY_BOARD_PREFIX)
         || key.starts_with(KEY_BOARD_DEFAULT_PREFIX)
@@ -379,6 +444,19 @@ fn key_backend(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
             }
         }
     }
+    if key.starts_with(KEY_ROLLUP_PREFIX) {
+        match serde_json::from_slice::<Rollup>(value) {
+            Ok(rollup) => {
+                let same = snapshot.rollup.get(key).is_some_and(|old| old == &rollup);
+                snapshot.rollup.insert(key.to_string(), rollup);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: rollup {key} is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
     if let Some(rest) = key.strip_prefix(KEY_BOARD_DEFAULT_PREFIX) {
         return match serde_json::from_slice::<String>(value) {
             Ok(name) => {
@@ -440,6 +518,9 @@ pub(super) fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
     }
     if key.starts_with(KEY_USAGE_PREFIX) {
         return snapshot.usage.remove(key).is_some();
+    }
+    if key.starts_with(KEY_ROLLUP_PREFIX) {
+        return snapshot.rollup.remove(key).is_some();
     }
     if let Some(name) = key.strip_prefix(KEY_DASHBOARD_PREFIX) {
         return snapshot.dashboards.remove(name).is_some();
@@ -591,6 +672,8 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
         #[serde(default)]
         usage: BTreeMap<String, Usage>,
         #[serde(default)]
+        rollup: BTreeMap<String, Rollup>,
+        #[serde(default)]
         dashboards: BTreeMap<String, serde_json::Value>,
         #[serde(default)]
         boards: BTreeMap<String, serde_json::Value>,
@@ -605,6 +688,13 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
         users: cached.users,
         tokens: cached.tokens,
         usage: cached.usage,
+        // Rollups live in the cache too: detached mode (no JetStream quorum)
+        // must not blank the statistics history, and after a restart the
+        // publisher re-ships this node's rows as absolute totals — seeding
+        // from the cache prevents it from overwriting the store's bigger
+        // numbers with a ledger that started at zero. The watch replay
+        // refreshes everything from NATS once quorum is back.
+        rollup: cached.rollup,
         dashboards: cached.dashboards,
         boards: cached.boards,
         board_defaults: cached.board_defaults,
@@ -621,7 +711,10 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
         backends: &'a BTreeMap<String, BackendCfg>,
         users: &'a BTreeMap<String, UserCfg>,
         tokens: &'a BTreeMap<String, TokenCfg>,
+        #[serde(default)]
         usage: &'a BTreeMap<String, Usage>,
+        #[serde(default)]
+        rollup: &'a BTreeMap<String, Rollup>,
         dashboards: &'a BTreeMap<String, serde_json::Value>,
         boards: &'a BTreeMap<String, serde_json::Value>,
         board_defaults: &'a BTreeMap<String, String>,
@@ -632,6 +725,7 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
         users: &snapshot.users,
         tokens: &snapshot.tokens,
         usage: &snapshot.usage,
+        rollup: &snapshot.rollup,
         dashboards: &snapshot.dashboards,
         boards: &snapshot.boards,
         board_defaults: &snapshot.board_defaults,

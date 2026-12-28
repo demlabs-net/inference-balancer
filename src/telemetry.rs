@@ -14,6 +14,14 @@ pub(crate) struct RequestTelemetry {
     output_chars: usize,
     prompt_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    /// Prompt tokens served from the engine's prefix cache (vLLM/OpenAI
+    /// `prompt_tokens_details.cached_tokens`, Anthropic
+    /// `cache_read_input_tokens`). A subset of `prompt_tokens`, kept apart
+    /// because cached tokens are billed differently.
+    cached_tokens: Option<u64>,
+    /// Output tokens the engine spent thinking (`completion_tokens_details.
+    /// reasoning_tokens`); a subset of `output_tokens`.
+    reasoning_tokens: Option<u64>,
     finish: Option<String>,
     sse: bool,
     sse_buf: String,
@@ -93,6 +101,27 @@ impl RequestTelemetry {
                 if let Some(live) = &self.live {
                     live.set_usage(n);
                 }
+            }
+            // Details the price model cares about: cache hits inside the
+            // prompt (vLLM/OpenAI `prompt_tokens_details.cached_tokens`,
+            // Anthropic `cache_read_input_tokens`) and thinking tokens the
+            // engine charged as output (`completion_tokens_details.
+            // reasoning_tokens`). Zero is a real value here — an engine that
+            // reports the field says "nothing was cached".
+            if let Some(n) = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| usage.get("cache_read_input_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.cached_tokens = Some(n);
+            }
+            if let Some(n) = usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.reasoning_tokens = Some(n);
             }
         }
         // Anthropic finish: `stop_reason` at the top level or inside `delta`.
@@ -209,6 +238,8 @@ impl RequestTelemetry {
         json!({
             "prompt_tokens": prompt_tokens,
             "output_tokens": output_tokens,
+            "cached_tokens": self.cached_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
             "decode_tok_s": decode_tok_s,
             "ttft_s": ttft_s,
             "finish": self.finish,
@@ -348,7 +379,15 @@ impl Drop for LogGuard {
                 .get("output_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            usage.record(prompt, completion);
+            let cached = telemetry
+                .get("cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let reasoning = telemetry
+                .get("reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            usage.record(prompt, completion, cached, reasoning, self.model.as_deref());
         }
         push_recent_with(
             &self.recent,

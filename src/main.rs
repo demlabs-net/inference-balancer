@@ -169,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
         // not only after the next store event.
         balancer.apply_snapshot(&store.snapshot()).await;
         balancer.seed_usage_from_snapshot(&store.snapshot());
+        balancer.seed_rollups_from_snapshot(&store.snapshot());
         balancer.migrate_boards(&store).await;
         let mut updates = store.subscribe();
         let target = Arc::clone(&balancer);

@@ -22,6 +22,7 @@ async fn daily_quota_sums_this_nodes_usage() {
             prompt: 60,
             completion: 50,
             requests: 1,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -40,6 +41,7 @@ async fn a_restart_continues_the_usage_counters_from_the_store() {
             prompt: 500,
             completion: 50,
             requests: 5,
+            ..Default::default()
         },
     );
     balancer.seed_usage_from_snapshot(&snapshot);
@@ -71,6 +73,7 @@ async fn a_restart_continues_the_usage_counters_from_the_store() {
             prompt: 500,
             completion: 50,
             requests: 5,
+            ..Default::default()
         },
     );
     snapshot.usage.insert(
@@ -79,6 +82,7 @@ async fn a_restart_continues_the_usage_counters_from_the_store() {
             prompt: 999,
             completion: 1,
             requests: 1,
+            ..Default::default()
         },
     );
     balancer.seed_usage_from_snapshot(&snapshot);
@@ -94,7 +98,7 @@ async fn a_restart_continues_the_usage_counters_from_the_store() {
         .unwrap()
         .entry("aaa.2026-11-19".to_string())
         .or_default()
-        .add(100, 10);
+        .add(100, 10, 0, 0);
     let local = balancer.usage_local.read().unwrap();
     assert_eq!(local.get("aaa.2026-11-19").unwrap().prompt, 600);
 }
@@ -119,6 +123,7 @@ fn token_usage_sums_the_fleet_and_ignores_other_windows() {
                 prompt,
                 completion,
                 requests,
+                ..Default::default()
             },
         );
     }
@@ -139,4 +144,92 @@ fn token_usage_sums_the_fleet_and_ignores_other_windows() {
     let without_atlant = usage_by_token_excluding(&snapshot, day, "atlant");
     assert_eq!(without_atlant.get("aaa").map(|u| u.prompt), Some(53));
     assert_eq!(without_atlant.get("bbb").map(|u| u.tokens()), Some(0));
+}
+
+#[test]
+fn rollup_sink_records_hour_and_day_buckets_per_model() {
+    let map: Arc<StdRwLock<HashMap<String, store::Rollup>>> =
+        Arc::new(StdRwLock::new(HashMap::new()));
+    let dirty: Arc<StdRwLock<HashSet<String>>> = Arc::new(StdRwLock::new(HashSet::new()));
+    let sink = UsageSink {
+        map: Arc::new(StdRwLock::new(HashMap::new())),
+        token: "tok".to_string(),
+        day: utc_day(),
+        month: utc_month(),
+        rollup: Some(RollupSink {
+            map: Arc::clone(&map),
+            dirty: Arc::clone(&dirty),
+            token: "tok".to_string(),
+        }),
+    };
+    sink.record(100, 40, 25, 10, Some("cx/gpt-6.2-astra"));
+    sink.record(10, 5, 0, 0, Some("cx/gpt-6.2-astra"));
+    sink.record(7, 1, 0, 0, Some("auto-medium"));
+
+    let rows = map.read().unwrap();
+    assert_eq!(rows.len(), 4, "two models x (hour, day)");
+    for (key, row) in rows.iter() {
+        let (token, bucket, model) = split_rollup_key(key).expect("local key shape");
+        assert_eq!(token, "tok");
+        assert_eq!(row.model, model, "display name lives in the value");
+        if bucket.contains('T') {
+            assert_eq!(bucket, utc_hour());
+        } else {
+            assert_eq!(bucket, utc_day());
+        }
+    }
+    let day_big = &rows[&format!("tok{ROLLUP_SEP}{}{ROLLUP_SEP}cx/gpt-6.2-astra", utc_day())];
+    assert_eq!(day_big.usage.requests, 2);
+    assert_eq!(day_big.usage.prompt, 110);
+    assert_eq!(day_big.usage.cached, 25);
+    assert_eq!(day_big.usage.reasoning, 10);
+    let day_small = &rows[&format!("tok{ROLLUP_SEP}{}{ROLLUP_SEP}auto-medium", utc_day())];
+    assert_eq!(day_small.usage.requests, 1);
+    assert_eq!(day_small.usage.prompt, 7);
+    assert!(rows.contains_key(&format!(
+        "tok{ROLLUP_SEP}{}{ROLLUP_SEP}auto-medium",
+        utc_hour()
+    )));
+    assert_eq!(
+        dirty.read().unwrap().len(),
+        4,
+        "every touched row waits for the publisher"
+    );
+
+    // The legacy quota counters still see the same totals (plus cached/reasoning).
+    let legacy = sink.map.read().unwrap();
+    let day = legacy.get(&format!("tok.{}", utc_day())).unwrap();
+    assert_eq!(day.prompt, 117);
+    assert_eq!(day.cached, 25);
+    assert_eq!(day.reasoning, 10);
+    assert_eq!(day.requests, 3);
+}
+
+#[test]
+fn rollup_keys_round_trip_and_retention_fences() {
+    let key = "rollup.zeus.tok1.2026-12-28T03.qwen3_8_27b-1a2b3c4d";
+    assert_eq!(
+        store::parse_rollup_key(key),
+        Some(("zeus", "tok1", "2026-12-28T03", "qwen3_8_27b-1a2b3c4d"))
+    );
+    assert_eq!(store::parse_rollup_key("rollup.zeus.tok1.2026-12-28"), None);
+    assert_eq!(store::parse_rollup_key("usage.zeus.tok1.2026-12-28"), None);
+    assert_eq!(
+        store::parse_rollup_key("rollup.zeus.tok1.2026-12-28T03.slug.extra"),
+        None
+    );
+
+    // ISO buckets compare lexicographically; equal-to-cutoff stays (>= kept).
+    assert!(rollup_expired(
+        "2026-12-26T10",
+        "2026-12-27T00",
+        "2026-01-01"
+    ));
+    assert!(!rollup_expired(
+        "2026-12-27T00",
+        "2026-12-27T00",
+        "2026-01-01"
+    ));
+    assert!(!rollup_expired("2026-12-28", "2026-12-27T00", "2026-01-01"));
+    assert!(rollup_expired("2025-12-01", "2026-12-27T00", "2026-01-01"));
 }
