@@ -52,7 +52,7 @@ proxy queue instead of receiving an immediate 429 or 503. It fails with
 | Access control | `auth_mode: open` or `token`; per-token model and node allowlists with glob patterns; `rpm`, fleet-wide concurrency, daily and monthly token quotas; enable/disable; secret rotation; one-time secret display. |
 | Telemetry | Per-model and per-node throughput, prefill rate, slots, queue, cache hit rate, and KV usage; live requests; request history; prompt and output token counts; TTFT; decode rate; finish reason; hardware data from `hw_url`; request log with client IP, user, and token hint. |
 | Dashboard | WYSIWYG widget board built on gridstack: models, engines, chart, queue, live requests, request history, balancer log, cloud endpoints, token usage, and a routing view with client-to-engine lanes with stage styling. Widgets have configurable columns, chart palettes and scales, and each node keeps its own named boards and default board. |
-| Admin | Node CRUD and live probing, enable/disable, drain/undrain, fleet queue and history, Users & tokens tab, cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart. |
+| Admin | Node CRUD and live probing, enable/disable, drain/undrain, fleet queue and history, Users & tokens tab, Price list tab (subscription plans and monthly bills), Statistics tab (fleet usage ledger with filters and CSV), cloud node editor, raw JSON editor with validation, atomic saves with backups and rollback, diagnostics, audit log, restart. |
 | Safety | Configuration validation before writing, the last ten backups, atomic replacement, password-only admin login with an 8-hour HttpOnly session, optional dashboard token, masked secrets, admin audit log, and graceful drain on SIGTERM for streaming clients. |
 
 ## Screenshots
@@ -223,6 +223,26 @@ Model aliases that `model_map` resolves to one engine model share a pool. For
 example, `model-0` and its client alias cannot exceed the cap together. The
 admin UI on **Users & tokens** edits the defaults, per-user maps, and per-token
 maps; changes apply fleet-wide without a restart.
+
+## Usage statistics and billing
+
+Every balancer keeps a usage ledger: per token, per model, per hour (48 h) and
+per day (a year), with the cached and reasoning parts of a request counted
+separately, and publishes it to the fleet bucket. `GET /api/stats` merges all
+nodes: `window=24h…365d`, `granularity=hour|day` (auto by default),
+`group_by=bucket,user,token,model,node`, filters `user`/`token`/`model`, and
+`format=csv` for spreadsheets. The **Statistics** admin tab wraps the same API.
+
+Billing turns the same ledger into money. The **Price list** tab stores plans in
+the fleet store — a plan is a monthly token allowance for a flat price, plus
+overage tariffs per 1M tokens (prompt / completion / cached / reasoning apart,
+`*` catches unlisted models). A user is marked `commercial` (billed) or left
+internal (shown for information at the same rates), and is priced by their
+`plan`, falling back to the plan named `default`. `GET /api/billing?month=YYYY-MM`
+returns each user's bill: allowance consumption (models in name order), the
+overage split, per-model detail, and totals; tokens above the allowance with no
+tariff are reported as `unpriced_tokens` rather than silently priced. With a
+price list saved the totals appear on the tab.
 
 ## Cloud endpoints
 

@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Detached store mode, usage statistics and first billing.
+
+- **Detached mode without JetStream quorum.** When the NATS meta layer loses
+  quorum the balancer keeps serving from the last store snapshot (banner
+  `store: DISCONNECTED`, admin badge red) instead of stalling; counters fall
+  back per node and state re-syncs when the store returns.
+- **Usage ledger v2**: per-token rollups per model per hour/day bucket with the
+  cached/reasoning parts kept separate, published to the fleet bucket; hour
+  buckets live 48 h, day buckets a year.
+- **`GET /api/stats`**: the fleet ledger with `window`/`granularity`
+  (`24h…365d`, hour/day), `group_by=user,token,model,node,bucket`, exact filters
+  and `format=csv`. Admin tab **Statistics** wraps it.
+- **Billing**: a price list in the shared store — subscription plans with a
+  monthly token allowance, a flat price and per-model overage tariffs
+  (prompt/completion/cached/reasoning priced apart, `*` catch-all); users get
+  `commercial` (billed) / internal markers and a `plan` name.
+  `GET /api/billing?month=YYYY-MM` returns monthly bills per user with the
+  included/overage split and per-model detail; `GET|POST /api/admin/pricing`
+  reads and replaces the price list. Admin tab **Price list** edits it and
+  shows the bills.
+- **Admin hardening**: `poll_interval_s` bounds enforced server-side (the raw
+  JSON editor bypassed the form), `admin_validate` restores masked secrets
+  before checking, creating or reassigning a token to an unknown user is
+  rejected instead of producing a `403 user_unknown` dud, and a test now fails
+  when a file in `src/static/` is not embedded.
+
 ## 0.3.0 — 2026-12-19
 
 Live slot capacity, repository rename, English/Russian documentation, and
