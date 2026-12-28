@@ -353,6 +353,17 @@ pub(crate) async fn admin_token_create(
     let Some(store) = balancer.store.as_ref() else {
         return no_store();
     };
+    // A token naming an unknown user would land in `unassigned` and answer
+    // 403 user_unknown on every call — reject it instead of storing a dud.
+    if let Some(user) = body.user.as_deref().filter(|u| !u.is_empty()) {
+        if !store.snapshot().users.contains_key(user) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": format!("no such user '{user}': create the user first, or leave it unassigned")})),
+            )
+                .into_response();
+        }
+    }
     let secret = format!("ib_{}", random_hex(32));
     let hint = token_hint(&secret);
     let token = store::TokenCfg {
@@ -419,6 +430,13 @@ pub(crate) async fn admin_token_patch(
         token.note = Some(note);
     }
     if let Some(user) = body.user {
+        if !user.is_empty() && !store.snapshot().users.contains_key(&user) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": format!("no such user '{user}': create the user first, or leave it unassigned")})),
+            )
+                .into_response();
+        }
         token.user = (!user.is_empty()).then_some(user);
     }
     if let Some(models) = body.models {

@@ -194,13 +194,7 @@ pub(crate) async fn admin_put_config(
     // when the editor did not change them. With a shared store the live
     // snapshot is the truth, not the file.
     let mut incoming = body.config;
-    let current: Value = if let Some(store) = balancer.store.as_ref() {
-        let mut live = balancer.cfg.clone();
-        apply_snapshot_to_cfg(&mut live, &store.snapshot());
-        serde_json::to_value(&live).unwrap_or(Value::Null)
-    } else {
-        read_config_checked(&balancer.config_path).0
-    };
+    let current = live_config(&balancer).0;
     restore_secrets(&mut incoming, &current);
     let cfg: Config = match serde_json::from_value(incoming.clone()) {
         Ok(cfg) => cfg,

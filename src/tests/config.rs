@@ -175,6 +175,31 @@ fn a_cloud_node_carries_a_static_catalog_and_a_model_map() {
 }
 
 #[test]
+fn poll_interval_has_a_server_side_floor_and_ceiling() {
+    // The raw JSON editor in Settings bypasses the client form's min/max, so
+    // the range has to be enforced here too.
+    let mut cfg: Config = serde_json::from_str(
+        r#"{"backends":[{"name":"n","kind":"vllm","base_url":"http://h:1"}]}"#,
+    )
+    .unwrap();
+    assert!(
+        validate_config(&cfg).is_empty(),
+        "{:?}",
+        validate_config(&cfg)
+    );
+    cfg.poll_interval_s = 0.01;
+    assert!(validate_config(&cfg)
+        .iter()
+        .any(|e| e.contains("poll_interval_s")));
+    cfg.poll_interval_s = 600.0;
+    assert!(validate_config(&cfg)
+        .iter()
+        .any(|e| e.contains("poll_interval_s")));
+    cfg.poll_interval_s = 0.05;
+    assert!(validate_config(&cfg).is_empty());
+}
+
+#[test]
 fn url_host_port_defaults_by_scheme() {
     assert_eq!(
         url_host_port("https://api.example.com/v1"),
@@ -253,6 +278,41 @@ fn assets_revalidate_by_etag_instead_of_a_long_max_age() {
     assert!(asset("nope.js").is_none());
     assert!(asset("../Cargo.toml").is_none());
     assert!(asset_names().len() >= 3);
+}
+
+#[test]
+fn every_static_file_is_embedded_and_no_entry_is_stale() {
+    // A file in src/static/ that the macro forgot 404s only in the browser;
+    // a renamed-away file breaks the build. Walk the tree and compare.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/static");
+    let mut on_disk: HashSet<String> = HashSet::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src/static") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                on_disk.insert(format!("static/{rel}"));
+            }
+        }
+    }
+    let embedded: HashSet<String> = asset_files().iter().map(|s| s.to_string()).collect();
+    let missing: Vec<&String> = on_disk.difference(&embedded).collect();
+    assert!(
+        missing.is_empty(),
+        "src/static files not embedded: {missing:?}"
+    );
+    let stale: Vec<&String> = embedded.difference(&on_disk).collect();
+    assert!(
+        stale.is_empty(),
+        "embedded entries point at missing files: {stale:?}"
+    );
 }
 
 #[test]

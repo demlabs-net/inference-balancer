@@ -280,6 +280,13 @@ pub(crate) fn validate_config(cfg: &Config) -> Vec<String> {
             errors.push(format!("{label} must be a non-negative number"));
         }
     }
+    // The raw JSON editor bypasses the form's min/max, and a 0.01 s health
+    // poll turns every node into a hammer. 0.05 s is the fastest anything
+    // here (including the test harnesses) ever asks for; 300 s the slowest
+    // useful.
+    if !(0.05..=300.0).contains(&cfg.poll_interval_s) && cfg.poll_interval_s >= 0.0 {
+        errors.push("poll_interval_s must be within 0.05..300 seconds".to_string());
+    }
     let mut seen = HashSet::new();
     for b in &cfg.backends {
         let name = b.name.trim();

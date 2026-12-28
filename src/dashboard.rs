@@ -327,6 +327,12 @@ macro_rules! embedded_assets {
         pub(crate) fn asset_names() -> Vec<&'static str> {
             ASSETS.iter().map(|entry| entry.0).collect()
         }
+
+        /// The source path of every embedded asset, for the completeness test.
+        #[cfg(test)]
+        pub(crate) fn asset_files() -> Vec<&'static str> {
+            vec![$($file),*]
+        }
     };
 }
 

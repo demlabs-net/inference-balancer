@@ -174,14 +174,7 @@ pub(crate) async fn admin_state(
     // In store mode the bucket, not the file, is the truth: showing the file
     // would present stale tunables/peers and let an admin save them back over
     // a newer fleet-wide change.
-    let (mut config, config_error) = match balancer.store.as_ref() {
-        Some(store) => {
-            let mut live = balancer.cfg.clone();
-            apply_snapshot_to_cfg(&mut live, &store.snapshot());
-            (serde_json::to_value(&live).unwrap_or(Value::Null), None)
-        }
-        None => read_config_checked(&balancer.config_path),
-    };
+    let (mut config, config_error) = live_config(&balancer);
     redact_config(&mut config);
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -226,6 +219,20 @@ pub(crate) async fn admin_state(
         .into_response()
 }
 
+/// The config exactly as it stands: in store mode the fleet bucket is the
+/// truth (merged over this node's file so secrets and local overrides survive);
+/// in file mode the file on disk, with any parse error reported, not swallowed.
+pub(super) fn live_config(balancer: &Balancer) -> (Value, Option<String>) {
+    match balancer.store.as_ref() {
+        Some(store) => {
+            let mut live = balancer.cfg.clone();
+            apply_snapshot_to_cfg(&mut live, &store.snapshot());
+            (serde_json::to_value(&live).unwrap_or(Value::Null), None)
+        }
+        None => read_config_checked(&balancer.config_path),
+    }
+}
+
 pub(crate) async fn admin_validate(
     State(balancer): State<Arc<Balancer>>,
     headers: HeaderMap,
@@ -234,6 +241,10 @@ pub(crate) async fn admin_validate(
     if !balancer.admin_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
+    // The editor shows masked secrets; validating them literally would report
+    // false failures for a config that would save fine. Same rule as the save.
+    let mut body = body;
+    restore_secrets(&mut body, &live_config(&balancer).0);
     let cfg: Config = match serde_json::from_value(body) {
         Ok(cfg) => cfg,
         Err(err) => {
