@@ -27,6 +27,11 @@ Detached store mode, usage statistics and first billing.
   before checking, creating or reassigning a token to an unknown user is
   rejected instead of producing a `403 user_unknown` dud, and a test now fails
   when a file in `src/static/` is not embedded.
+- **Backend dedup**: the admin 401 prologue (26 copies) is now an `AdminGate`
+  request-parts extractor; store failures and the "no shared store" conflict
+  have one helper each (`store_err`/`no_store`); one token renderer backs both
+  token lists in `admin_users`; `stats.rs` reuses `usage::split_rollup_key`
+  instead of a private twin. No response shapes changed.
 
 ## 0.3.0 — 2026-12-19
 
