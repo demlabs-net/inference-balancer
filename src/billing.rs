@@ -266,24 +266,13 @@ pub(crate) async fn billing_api(
     .into_response()
 }
 
-fn no_store() -> Response {
-    (
-        StatusCode::CONFLICT,
-        axum::Json(json!({"ok": false, "error": "this balancer runs without a shared store: billing needs one"})),
-    )
-        .into_response()
-}
-
 /// The price list as stored (null until the admin sets one).
 pub(crate) async fn admin_pricing_get(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("billing needs one");
     };
     let pricing = store.snapshot().pricing;
     axum::Json(json!({ "ok": true, "pricing": pricing })).into_response()
@@ -293,14 +282,11 @@ pub(crate) async fn admin_pricing_get(
 /// and model keys are free text (a `"*"` model key is the catch-all tariff).
 pub(crate) async fn admin_pricing_save(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<store::PriceList>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("billing needs one");
     };
     let bad = body.plans.values().any(|plan| {
         !plan.price.is_finite()
@@ -326,10 +312,6 @@ pub(crate) async fn admin_pricing_save(
             );
             axum::Json(json!({"ok": true, "revision": revision})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }

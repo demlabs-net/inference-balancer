@@ -208,7 +208,7 @@ pub(crate) fn collect_stat_rows(
     }
     // This node: the live local ledger, keyed `token SEP bucket SEP model`.
     for (key, row) in own {
-        let Some((token, bucket, model)) = split_rollup_key_local(key) else {
+        let Some((token, bucket, model)) = split_rollup_key(key) else {
             continue;
         };
         if bucket.contains('T') != *hourly || !in_window(bucket, from, to) {
@@ -236,20 +236,6 @@ pub(crate) fn collect_stat_rows(
 /// `[from_bucket, to_bucket)`; an empty `to_bucket` means "no upper bound".
 fn in_window(bucket: &str, from_bucket: &str, to_bucket: &str) -> bool {
     bucket >= from_bucket && (to_bucket.is_empty() || bucket < to_bucket)
-}
-
-/// Same split as `usage::split_rollup_key`, kept local to keep this module
-/// independent of the publisher's internals.
-fn split_rollup_key_local(key: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = key.split('\u{1f}');
-    let (Some(token), Some(bucket), Some(model)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((token, bucket, model))
 }
 
 pub(crate) async fn stats_api(

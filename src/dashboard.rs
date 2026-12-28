@@ -523,11 +523,7 @@ pub(crate) async fn dashboard_put(
     let node = balancer.node_label();
     match store.put_board(&node, &name, &layout).await {
         Ok(_) => axum::Json(json!({"ok": true, "name": name})).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
@@ -549,11 +545,7 @@ pub(crate) async fn dashboard_delete(
     let node = balancer.node_label();
     match store.delete_board(&node, &name).await {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
@@ -581,11 +573,7 @@ pub(crate) async fn dashboard_set_default(
     let node = balancer.node_label();
     match store.put_board_default(&node, &body.name).await {
         Ok(_) => axum::Json(json!({"ok": true, "default": body.name})).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 

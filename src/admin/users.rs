@@ -101,24 +101,13 @@ pub(crate) struct TokenPatch {
     admin: Option<bool>,
 }
 
-fn no_store() -> Response {
-    (
-        StatusCode::CONFLICT,
-        axum::Json(json!({"ok": false, "error": "this balancer runs without a shared store: users and tokens need one"})),
-    )
-        .into_response()
-}
-
 /// Users and tokens as the fleet sees them (hashes never leave the store).
 pub(crate) async fn admin_users(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let snapshot = store.snapshot();
     let day = utc_day();
@@ -145,6 +134,31 @@ pub(crate) async fn admin_users(
         }
         merged
     };
+    // One token view for both lists below; the parent is implied for the
+    // per-user list and named (possibly dangling) for orphans.
+    let render_token = |token: &crate::store::TokenCfg| -> Value {
+        let day_usage = snapshot.usage_total(&token.id, &day);
+        let month_usage = snapshot.usage_total(&token.id, &month);
+        json!({
+            "id": token.id,
+            "hint": token.hint,
+            "user": token.user,
+            "enabled": token.enabled,
+            "note": token.note,
+            "last_used": token.last_used,
+            "models": token.models,
+            "backends": token.backends,
+            "rpm": token.rpm,
+            "concurrency": token.concurrency,
+            "model_lanes": token.model_lanes,
+            "lanes_now": token_lanes_now(&token.id),
+            "daily_tokens": token.daily_tokens,
+            "monthly_tokens": token.monthly_tokens,
+            "admin": token.admin,
+            "day": { "tokens": day_usage.tokens(), "requests": day_usage.requests },
+            "month": { "tokens": month_usage.tokens(), "requests": month_usage.requests },
+        })
+    };
     let users: Vec<Value> = snapshot
         .users
         .values()
@@ -153,26 +167,7 @@ pub(crate) async fn admin_users(
                 .tokens
                 .values()
                 .filter(|token| token.user.as_deref() == Some(user.name.as_str()))
-                .map(|token| {
-                    json!({
-                        "id": token.id,
-                        "hint": token.hint,
-                        "enabled": token.enabled,
-                        "note": token.note,
-                        "last_used": token.last_used,
-                        "models": token.models,
-                        "backends": token.backends,
-                        "rpm": token.rpm,
-                        "concurrency": token.concurrency,
-                        "model_lanes": token.model_lanes,
-                        "lanes_now": token_lanes_now(&token.id),
-                        "daily_tokens": token.daily_tokens,
-                        "monthly_tokens": token.monthly_tokens,
-                        "admin": token.admin,
-                        "day": { "tokens": snapshot.usage_total(&token.id, &day).tokens(), "requests": snapshot.usage_total(&token.id, &day).requests },
-                        "month": { "tokens": snapshot.usage_total(&token.id, &month).tokens(), "requests": snapshot.usage_total(&token.id, &month).requests },
-                    })
-                })
+                .map(render_token)
                 .collect();
             json!({
                 "name": user.name,
@@ -196,27 +191,7 @@ pub(crate) async fn admin_users(
                     .users
                     .contains_key(token.user.as_deref().unwrap_or(""))
         })
-        .map(|token| {
-            json!({
-                "id": token.id,
-                "hint": token.hint,
-                "user": token.user,
-                "enabled": token.enabled,
-                "note": token.note,
-                "last_used": token.last_used,
-                "models": token.models,
-                "backends": token.backends,
-                "rpm": token.rpm,
-                "concurrency": token.concurrency,
-                "model_lanes": token.model_lanes,
-                "lanes_now": token_lanes_now(&token.id),
-                "daily_tokens": token.daily_tokens,
-                "monthly_tokens": token.monthly_tokens,
-                "admin": token.admin,
-                "day": { "tokens": snapshot.usage_total(&token.id, &day).tokens(), "requests": snapshot.usage_total(&token.id, &day).requests },
-                "month": { "tokens": snapshot.usage_total(&token.id, &month).tokens(), "requests": snapshot.usage_total(&token.id, &month).requests },
-            })
-        })
+        .map(render_token)
         .collect();
     let anonymous_lanes: Vec<Value> = lanes_now
         .iter()
@@ -255,14 +230,11 @@ pub(crate) async fn admin_users(
 
 pub(crate) async fn admin_user_save(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<UserBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let name = body.name.trim().to_string();
     if name.is_empty() {
@@ -308,35 +280,24 @@ pub(crate) async fn admin_user_save(
             balancer.audit("user_saved", json!({"name": name}));
             axum::Json(json!({"ok": true, "name": user.name})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
 pub(crate) async fn admin_user_delete(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     match store.delete_user(&name).await {
         Ok(()) => {
             balancer.audit("user_deleted", json!({"name": name}));
             axum::Json(json!({"ok": true})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
@@ -344,14 +305,11 @@ pub(crate) async fn admin_user_delete(
 /// exactly once in the response.
 pub(crate) async fn admin_token_create(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<TokenCreate>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     // A token naming an unknown user would land in `unassigned` and answer
     // 403 user_unknown on every call — reject it instead of storing a dud.
@@ -396,25 +354,18 @@ pub(crate) async fn admin_token_create(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
 pub(crate) async fn admin_token_patch(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::Json(body): axum::Json<TokenPatch>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
         return (
@@ -468,25 +419,18 @@ pub(crate) async fn admin_token_patch(
             balancer.audit("token_updated", json!({"id": token.id}));
             axum::Json(json!({"ok": true})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
 /// Replace a token's secret, keeping its id, limits and history.
 pub(crate) async fn admin_token_rotate(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
         return (
@@ -511,35 +455,24 @@ pub(crate) async fn admin_token_rotate(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
 pub(crate) async fn admin_token_delete(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     match store.delete_token(&id).await {
         Ok(()) => {
             balancer.audit("token_deleted", json!({"id": id}));
             axum::Json(json!({"ok": true})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
@@ -551,12 +484,9 @@ pub(crate) struct AuthModeBody {
 /// Switch client authentication between open and token-required, fleet-wide.
 pub(crate) async fn admin_auth_mode(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<AuthModeBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let mode = body.mode.trim().to_ascii_lowercase();
     if mode != "open" && mode != "token" {
         return (
@@ -566,7 +496,7 @@ pub(crate) async fn admin_auth_mode(
             .into_response();
     }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let mut settings = store.snapshot().settings;
     settings.auth_mode = Some(mode.clone());
@@ -575,11 +505,7 @@ pub(crate) async fn admin_auth_mode(
             balancer.audit("auth_mode", json!({"mode": mode}));
             axum::Json(json!({"ok": true, "auth_mode": mode})).into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }
 
@@ -607,14 +533,11 @@ pub(crate) struct ModelLanesBody {
 /// the per-user values; the change applies to every balancer at once.
 pub(crate) async fn admin_model_lanes(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<ModelLanesBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
-        return no_store();
+        return no_store("users and tokens need one");
     };
     let mut settings = store.snapshot().settings;
     settings.model_lanes = (!body.models.is_empty()).then_some(body.models);
@@ -654,10 +577,6 @@ pub(crate) async fn admin_model_lanes(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
-        )
-            .into_response(),
+        Err(err) => store_err(&err),
     }
 }

@@ -7,13 +7,10 @@ use super::*;
 /// not otherwise reachable from a browser.
 pub(crate) async fn node_proxy(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::extract::Path(params): axum::extract::Path<HashMap<String, String>>,
     req: Request,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(name) = params.get("name").cloned() else {
         return (StatusCode::BAD_REQUEST, "missing node name").into_response();
     };
@@ -73,12 +70,9 @@ pub(crate) struct TestBody {
 
 pub(crate) async fn admin_test(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<TestBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let backend = if let Some(name) = body.name {
         match balancer.backend(&name) {
             Some(b) => b.clone(),
@@ -184,12 +178,9 @@ pub(crate) struct PutConfigBody {
 
 pub(crate) async fn admin_put_config(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<PutConfigBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     // The browser only ever sees masked secrets; put the real values back
     // when the editor did not change them. With a shared store the live
     // snapshot is the truth, not the file.
@@ -319,11 +310,8 @@ pub(crate) async fn admin_put_config(
 
 pub(crate) async fn admin_restart(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     balancer.audit("restart", json!({}));
     schedule_restart();
     axum::Json(json!({"ok": true, "restarting": true})).into_response()
@@ -338,12 +326,9 @@ pub(crate) struct DrainBody {
 
 pub(crate) async fn admin_drain(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<DrainBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(backend) = balancer.backend(&body.name) else {
         return (
             StatusCode::NOT_FOUND,
@@ -367,12 +352,9 @@ pub(crate) struct EnableBody {
 /// needed for this field.
 pub(crate) async fn admin_enable(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<EnableBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(backend) = balancer.backend(&body.name) else {
         return (
             StatusCode::NOT_FOUND,
@@ -424,12 +406,9 @@ pub(crate) struct PauseBody {
 
 pub(crate) async fn admin_pause(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<PauseBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     balancer.paused.store(body.paused, Ordering::Relaxed);
     balancer.audit("pause", json!({"paused": body.paused}));
     axum::Json(json!({"ok": true, "paused": body.paused})).into_response()
@@ -437,11 +416,8 @@ pub(crate) async fn admin_pause(
 
 pub(crate) async fn admin_clear_sticky(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     balancer.sticky.write().await.clear();
     balancer.audit("sticky_clear", json!({}));
     axum::Json(json!({"ok": true, "message": "sticky conversations cleared"})).into_response()
@@ -449,11 +425,8 @@ pub(crate) async fn admin_clear_sticky(
 
 pub(crate) async fn admin_backups(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     axum::Json(json!({"ok": true, "backups": list_backups(&balancer.config_path)})).into_response()
 }
 
@@ -464,12 +437,9 @@ pub(crate) struct RollbackBody {
 
 pub(crate) async fn admin_rollback(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<RollbackBody>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let name = std::path::Path::new(&body.file)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())

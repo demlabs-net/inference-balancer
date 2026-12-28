@@ -2,11 +2,56 @@
 
 pub(super) use super::*;
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+
 mod nodes;
 mod users;
 
 pub(super) use nodes::*;
 pub(super) use users::*;
+
+/// A store write failed — the same 500 body everywhere, error chain included.
+pub(crate) fn store_err(err: &anyhow::Error) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(json!({"ok": false, "error": format!("store: {err:#}")})),
+    )
+        .into_response()
+}
+
+/// This node runs without the fleet bucket and the feature needs it (409).
+pub(crate) fn no_store(needs: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(json!({
+            "ok": false,
+            "error": format!("this balancer runs without a shared store: {needs}")
+        })),
+    )
+        .into_response()
+}
+
+/// Router-level admin check: guarded handlers take it in place of `HeaderMap`
+/// and never see the headers themselves. Login/logout and the page itself
+/// authenticate by hand.
+pub(crate) struct AdminGate;
+
+#[axum::async_trait]
+impl FromRequestParts<Arc<Balancer>> for AdminGate {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<Balancer>,
+    ) -> Result<Self, Self::Rejection> {
+        if state.admin_authorized(&parts.headers).await {
+            Ok(AdminGate)
+        } else {
+            Err((StatusCode::UNAUTHORIZED, "unauthorized\n").into_response())
+        }
+    }
+}
 
 pub(crate) async fn admin_page(
     State(balancer): State<Arc<Balancer>>,
@@ -119,11 +164,8 @@ pub(crate) async fn admin_logout(
 
 pub(crate) async fn admin_state(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let states = balancer.states.read().await;
     let mut backends = Vec::new();
     let backend_list = balancer.backends();
@@ -235,12 +277,9 @@ pub(super) fn live_config(balancer: &Balancer) -> (Value, Option<String>) {
 
 pub(crate) async fn admin_validate(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     // The editor shows masked secrets; validating them literally would report
     // false failures for a config that would save fine. Same rule as the save.
     let mut body = body;
@@ -272,11 +311,8 @@ pub(crate) async fn admin_validate(
 /// agrees on right now.
 pub(crate) async fn admin_store(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let Some(store) = balancer.store.as_ref() else {
         return axum::Json(json!({"ok": true, "enabled": false})).into_response();
     };
@@ -293,11 +329,8 @@ pub(crate) async fn admin_store(
 
 pub(crate) async fn admin_diagnostics(
     State(balancer): State<Arc<Balancer>>,
-    headers: HeaderMap,
+    _gate: AdminGate,
 ) -> Response {
-    if !balancer.admin_authorized(&headers).await {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-    }
     let states = balancer.states.read().await;
     let mut backends = Vec::new();
     let backend_list = balancer.backends();
