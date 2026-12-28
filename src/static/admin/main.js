@@ -12,6 +12,8 @@ import { openEditor } from "/static/admin-nodes.js";
 import "/static/admin-nodes.js";
 import "/static/admin-settings.js";
 import "/static/admin-users.js";
+import "/static/admin-pricing.js";
+import "/static/admin-stats.js";
 import "/static/admin-diagnostics.js";
 import "/static/admin-help.js";
 

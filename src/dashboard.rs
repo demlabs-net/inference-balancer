@@ -368,6 +368,8 @@ embedded_assets! {
     ("admin-nodes.js", "static/admin/nodes.js"),
     ("admin-settings.js", "static/admin/settings.js"),
     ("admin-users.js", "static/admin/users.js"),
+    ("admin-stats.js", "static/admin/stats.js"),
+    ("admin-pricing.js", "static/admin/pricing.js"),
     ("admin-diagnostics.js", "static/admin/diagnostics.js"),
     ("admin-help.js", "static/admin/help.js"),
 }

@@ -74,7 +74,7 @@ function showSecret(label, token, autoCopy) {
 
 async function loadUsers() {
   if (!C.state || !C.state.store || !C.state.store.bucket) {
-    $("#userRows").innerHTML = '<tr><td colspan="8" class="muted">this balancer runs without a shared store: users and tokens are unavailable</td></tr>';
+    $("#userRows").innerHTML = '<tr><td colspan="9" class="muted">this balancer runs without a shared store: users and tokens are unavailable</td></tr>';
     $("#tokenRows").innerHTML = '<tr><td colspan="13" class="muted">—</td></tr>';
     return;
   }
@@ -119,6 +119,7 @@ async function loadUsers() {
       <td>${esc(u.name)}</td>
       <td class="muted">${esc(u.display || "")}</td>
       <td class="${u.enabled ? "ok" : "bad"}">${u.enabled ? "on" : "off"}</td>
+      <td class="muted">${u.commercial ? esc("billed · " + (u.plan || "default")) : "internal"}</td>
       <td>${(u.tokens || []).length}</td>
       <td>${used}</td>
       <td class="muted">${esc(lanesSummary(u.model_lanes))}</td>
@@ -128,7 +129,7 @@ async function loadUsers() {
         <button data-user-toggle="${esc(u.name)}" data-enabled="${u.enabled ? "0" : "1"}">${u.enabled ? "disable" : "enable"}</button>
         <button class="danger" data-user-delete="${esc(u.name)}">delete</button>
       </td></tr>`;
-  }).join("") || '<tr><td colspan="8" class="muted">no users yet</td></tr>');
+  }).join("") || '<tr><td colspan="9" class="muted">no users yet</td></tr>');
 
   renderTokenTable();
 }
@@ -278,6 +279,8 @@ function openUserEditor(name) {
   $("#eUserDisplay").value = user.display || "";
   $("#eUserNote").value = user.note || "";
   $("#eUserEnabled").checked = user.enabled !== false;
+  $("#eUserCommercial").checked = user.commercial === true;
+  $("#eUserPlan").value = user.plan || "";
   $("#eUserLanes").value = formatLanes(user.model_lanes);
   $("#userEditErr").style.display = "none";
   $("#userEditPanel").style.display = "block";
@@ -297,6 +300,8 @@ async function saveUser() {
     display: $("#eUserDisplay").value.trim() || null,
     note: $("#eUserNote").value.trim() || null,
     enabled: $("#eUserEnabled").checked,
+    commercial: $("#eUserCommercial").checked,
+    plan: $("#eUserPlan").value.trim(),
     model_lanes: parseLanes($("#eUserLanes").value),
   };
   try {
@@ -394,7 +399,7 @@ registerTab({
         <button id="addUserBtn">add user</button>
       </div>
       <table style="margin-top:8px"><thead><tr>
-        <th>user</th><th>display</th><th>enabled</th><th>tokens</th><th>used today</th><th>model lanes</th><th>lanes now</th><th></th>
+        <th>user</th><th>display</th><th>enabled</th><th>billing</th><th>tokens</th><th>used today</th><th>model lanes</th><th>lanes now</th><th></th>
       </tr></thead><tbody id="userRows"></tbody></table>
     </div>
 
@@ -406,6 +411,8 @@ registerTab({
         <div class="field"><label>display name</label><input id="eUserDisplay"></div>
         <div class="field"><label>note</label><input id="eUserNote"></div>
         <div class="field"><label>enabled</label><input type="checkbox" id="eUserEnabled"></div>
+        <div class="field"><label>commercial <span class="hint" data-tip="A commercial user is billed by the price list (Price list tab). Internal usage is computed the same way but shown as informational.">?</span></label><input type="checkbox" id="eUserCommercial"></div>
+        <div class="field"><label>plan <span class="hint" data-tip="Name of the subscription set from the price list that prices this user. Empty or an unknown name falls back to the plan named default.">?</span></label><input id="eUserPlan" placeholder="default"></div>
       </div>
       <div class="field" style="margin-top:6px">
         <label>model lanes <span class="hint" data-tip="Per-model override, one per line: model: max lanes. 0 = unlimited for this user; a model omitted here uses the fleet default.">?</span></label>
@@ -569,7 +576,7 @@ registerTab({
         } else if (el.dataset.userToggle) {
           const user = (C.usersData.users || []).find((u) => u.name === el.dataset.userToggle);
           // The save replaces the whole user: keep its lane map on a toggle.
-          await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1", model_lanes: user.model_lanes || {} }) });
+          await api("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: user.name, display: user.display, note: user.note, enabled: el.dataset.enabled === "1", commercial: user.commercial === true, plan: user.plan || null, model_lanes: user.model_lanes || {} }) });
           loadUsers();
         } else if (el.dataset.userDelete) {
           if (!confirm("delete this user? their tokens stay but become user-less")) return;
