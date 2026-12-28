@@ -10,15 +10,15 @@
   "queue_timeout_s": 1800,
   "shutdown_drain_s": 300,
   "peers": [
-    "http://10.0.44.6:20129",
-    "http://10.0.44.10:20129",
-    "http://10.0.44.4:20129"
+    "http://atlant.demlabs:20129",
+    "http://zeus.demlabs:20129",
+    "http://mac.demlabs:20129"
   ],
   "store": {
     "servers": [
       "nats://127.0.0.1:4222",
-      "nats://10.0.44.10:4222",
-      "nats://10.0.44.4:4222"
+      "nats://zeus.demlabs:4222",
+      "nats://mac.demlabs:4222"
     ],
     "user": "balancer",
     "password": "${NATS_PASSWORD}",
@@ -32,7 +32,7 @@
     {
       "name": "atlant",
       "order": 0,
-      "base_url": "http://10.0.44.6:48081",
+      "base_url": "http://atlant.demlabs:48081",
       "kind": "strata",
       "label": "qwen3.8-flash-next",
       "vision": true
@@ -40,21 +40,21 @@
     {
       "name": "zeus",
       "order": 1,
-      "base_url": "http://10.0.44.10:8095",
+      "base_url": "http://zeus.demlabs:8095",
       "kind": "vllm",
       "label": "qwen3.8-flash-next",
       "api_key": "${INFERNIX_API_KEY}",
       "enabled": true,
       "priority": 100,
-      "hw_url": "http://10.0.44.10:8098/hw",
-      "requests_url": "http://10.0.44.10:8098/requests",
+      "hw_url": "http://zeus.demlabs:8098/hw",
+      "requests_url": "http://zeus.demlabs:8098/requests",
       "telemetry_token": "${ZEUS_TELEMETRY_TOKEN}",
       "vision": true
     },
     {
       "name": "spark",
       "order": 2,
-      "base_url": "http://10.0.44.10:8096",
+      "base_url": "http://zeus.demlabs:8096",
       "context_slots": [
         {
           "min_tokens": 20000,
@@ -64,23 +64,23 @@
       "kind": "vllm",
       "label": "qwen3.8-27b",
       "unified_memory": true,
-      "hw_url": "http://10.0.44.10:8097/hw",
-      "requests_url": "http://10.0.44.10:8097/requests",
+      "hw_url": "http://zeus.demlabs:8097/hw",
+      "requests_url": "http://zeus.demlabs:8097/requests",
       "telemetry_token": "${SPARK_TELEMETRY_TOKEN}",
       "vision": false
     },
     {
       "name": "Mira Mac Studio",
       "order": 3,
-      "base_url": "http://10.0.44.4:8010",
+      "base_url": "http://mac.demlabs:8010",
       "kind": "vllm",
       "label": "qwen3.8-27b-lr",
       "max_context": 262144,
       "priority": 10,
       "api_key": "${MAC_MTPLX_API_KEY}",
       "unified_memory": true,
-      "hw_url": "http://10.0.44.4:8099/hw",
-      "requests_url": "http://10.0.44.4:8099/requests",
+      "hw_url": "http://mac.demlabs:8099/hw",
+      "requests_url": "http://mac.demlabs:8099/requests",
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
       "vision": false
     }
