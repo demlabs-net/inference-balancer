@@ -324,7 +324,10 @@ impl Balancer {
                 }
                 // Retention sweep: half-hourly, so ledger size is bounded even
                 // though the publish path only ever touches live buckets.
-                if tick % 360 == 1 {
+                // Skipped while the store rejects writes — every delete would
+                // fail and one log line per stale key is pure noise; retention
+                // is not urgent during an outage.
+                if tick % 360 == 1 && !degraded {
                     prune_rollups(&balancer, &store, &node).await;
                     prune_usage_windows(&balancer, &store, &node, &mut shipped).await;
                 }
