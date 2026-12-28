@@ -2,7 +2,7 @@
  * cpu, mem) drawn by IBCharts — hover tooltip, toggleable legend, DPR-aware. */
 
 import { esc, fmtCompact } from "/static/ui.js";
-import { IBCharts, colorFor } from "/static/charts.js";
+import IBCharts, { colorFor } from "/static/charts.js";
 import { clock, flatEngine } from "/static/dash-core.js";
 import { registerWidget } from "/static/dash-registry.js";
 

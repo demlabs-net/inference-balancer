@@ -333,7 +333,37 @@ macro_rules! embedded_assets {
 embedded_assets! {
     ("gridstack.js", "static/gridstack-all.js"),
     ("gridstack.css", "static/gridstack.min.css"),
-    ("dashboard.js", "static/dashboard.js"),
+    // Shared frontend libraries (window.IBUI / window.IBCharts + ES exports).
+    ("ui.js", "static/ui.js"),
+    ("charts.js", "static/charts.js"),
+    // Dashboard: the entry module is served as /static/dashboard.js (kept name,
+    // the page loads it with type="module"); /static/:name is single-segment,
+    // so every nested module file gets a flat URL name.
+    ("dashboard.js", "static/dashboard/main.js"),
+    ("dash-core.js", "static/dashboard/core.js"),
+    ("dash-registry.js", "static/dashboard/registry.js"),
+    ("dash-fleet.js", "static/dashboard/fleet.js"),
+    ("dash-boards.js", "static/dashboard/boards.js"),
+    ("dash-w-models.js", "static/dashboard/widgets/models.js"),
+    ("dash-w-engines.js", "static/dashboard/widgets/engines.js"),
+    ("dash-w-chart.js", "static/dashboard/widgets/chart.js"),
+    ("dash-w-queue.js", "static/dashboard/widgets/queue.js"),
+    ("dash-w-live.js", "static/dashboard/widgets/live.js"),
+    ("dash-w-requests.js", "static/dashboard/widgets/requests.js"),
+    ("dash-w-log.js", "static/dashboard/widgets/log.js"),
+    ("dash-w-cloud.js", "static/dashboard/widgets/cloud.js"),
+    ("dash-w-routing.js", "static/dashboard/widgets/routing.js"),
+    ("dash-w-usage.js", "static/dashboard/widgets/usage.js"),
+    // Admin: shell page + stylesheet + entry module + one module per tab.
+    ("admin.css", "static/admin.css"),
+    ("admin.js", "static/admin/main.js"),
+    ("admin-core.js", "static/admin/core.js"),
+    ("admin-tabs.js", "static/admin/tabs.js"),
+    ("admin-nodes.js", "static/admin/nodes.js"),
+    ("admin-settings.js", "static/admin/settings.js"),
+    ("admin-users.js", "static/admin/users.js"),
+    ("admin-diagnostics.js", "static/admin/diagnostics.js"),
+    ("admin-help.js", "static/admin/help.js"),
 }
 
 /// By file extension; scripts are the default, so a name without one still

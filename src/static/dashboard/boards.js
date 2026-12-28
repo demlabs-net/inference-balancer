@@ -12,12 +12,19 @@ let grid = null;
 let saveTimer = null;
 let settingsTarget = null;
 
-/// Exposed for main.js: the grid must exist before widgets are added.
-export function initGrid(GridStackOptions) {
-  grid = window.GridStack.init(GridStackOptions);
+/// Create the gridstack instance and wire its events. main.js calls this once
+/// before any widget is added; the instance stays module-private here.
+export function initGrid(options) {
+  grid = window.GridStack.init(options);
+  grid.on("change", () => { schedulePersist(); requestAnimationFrame(redrawAll); });
+  // A widget that owns a canvas has to redraw when its box changes; the poll
+  // above would fix it a second later, which looks like a glitch.
+  grid.on("resizestop", (_event, element) => {
+    const id = element.getAttribute("gs-id");
+    if (id) requestAnimationFrame(() => resizeWidget(id));
+  });
   return grid;
 }
-export function gridInstance() { return grid; }
 
 export function defaultLayout() {
   // Fewer columns by default: at 150% zoom a 12-column board leaves ~86 CSS px

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference Balancer — admin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+<header>
+  <h1>Inference <span>Balancer</span> <b>· admin</b></h1>
+  <div class="spacer"></div>
+  <span class="pill" id="storePill" title="shared configuration store">store</span>
+  <span class="pill" id="authPill">auth</span>
+  <a class="pill" href="/dashboard" style="text-decoration:none">dashboard</a>
+  <button id="reloadBtn" title="Re-read config and runtime state from the balancer">reload</button>
+  <button id="logoutBtn" title="End the admin session">logout</button>
+</header>
+<!-- The tab bar and one <section id="tab-<id>"> per tab are built by the
+     registry (src/static/admin/tabs.js) from the registered tab modules;
+     the location hash (#nodes/#settings/#users/#diagnostics/#help) selects
+     the tab on load and follows switches. -->
+<div class="tabs" id="tabBar"></div>
+<div class="page">
+  <div id="warn" class="warnbox" style="display:none"></div>
+  <div id="err" class="errbox"></div>
+  <div id="okmsg" class="okbox" style="display:none"></div>
+</div>
+<div id="toast" class="toast"></div>
+
+<!-- Admin logic lives in ES modules under src/static/admin/; admin.js is the
+     entry that imports them. Assets are served no-cache with an ETag, so no
+     cache-buster query is needed. -->
+<script type="module" src="/static/admin.js"></script>
+</body>
+</html>

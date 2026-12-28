@@ -4,12 +4,12 @@
  * file in `embedded_assets!` in src/dashboard.rs. */
 
 import { esc } from "/static/ui.js";
-import { S, pollDashboard, pollUsage, redrawAll, flash } from "/static/dash-core.js";
+import { S, pollDashboard, pollUsage, flash } from "/static/dash-core.js";
 import { REGISTRY } from "/static/dash-registry.js";
 import { pollFleet } from "/static/dash-fleet.js";
 import {
   addWidget, initGrid, loadBoard, refreshDashboards,
-  schedulePersist, closeSettings, saveSettings, defaultLayout, isSettingsOpen, resizeWidget,
+  schedulePersist, closeSettings, saveSettings, defaultLayout, isSettingsOpen,
 } from "/static/dash-boards.js";
 
 // Widget modules register themselves on import.
@@ -46,14 +46,6 @@ function boot() {
     draggable: { handle: ".w-head", cancel: ".w-tools" },
     resizable: { handles: "e,se,s,sw,w" },
     alwaysShowResizeHandle: true,
-  });
-  const grid = window.GridStack.get();
-  grid.on("change", () => { schedulePersist(); requestAnimationFrame(redrawAll); });
-  // A widget that owns a canvas has to redraw when its box changes; the poll
-  // above would fix it a second later, which looks like a glitch.
-  grid.on("resizestop", (_event, element) => {
-    const id = element.getAttribute("gs-id");
-    if (id) requestAnimationFrame(() => resizeWidget(id));
   });
 
   $("#dashSel").addEventListener("change", (event) => {

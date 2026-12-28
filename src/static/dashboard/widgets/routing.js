@@ -2,8 +2,8 @@
  * decode) and cache share, local or across the whole fleet. */
 
 import { esc, fmtFixed, fmtPct } from "/static/ui.js";
-import { flatEngine, mergeEngines, stageWord } from "/static/dash-core.js";
-import { registerWidget, requestColor } from "/static/dash-registry.js";
+import { flatEngine, mergeEngines } from "/static/dash-core.js";
+import { registerWidget, requestColor, stageWord } from "/static/dash-registry.js";
 import { F, fleetEngineRows } from "/static/dash-fleet.js";
 
 registerWidget("routing", {
