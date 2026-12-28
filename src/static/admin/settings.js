@@ -32,6 +32,25 @@ function renderRaw() {
 }
 
 function saveSettings(apply) {
+  // Every numeric field carries the floor the form promises (min="0.2" on the
+  // poll interval). The server only rejects negative values, so a stray 0.01
+  // used to be saved and turned into 100 polls per second per node.
+  const numeric = ["#sPort", "#sPoll", "#sSticky", "#sQueue", "#sCooldown", "#sConnect", "#sRead"];
+  const bad = [];
+  for (const sel of numeric) {
+    const el = $(sel);
+    const raw = String(el.value || "").trim();
+    const label = el.closest(".field")?.querySelector("label")?.firstChild?.textContent?.trim() || sel;
+    // A cleared field would silently fall back to the built-in default, which
+    // is the opposite of what the form shows — so say so instead.
+    if (!raw) { bad.push(`${label}: empty (clear the field only to keep the default shown on reload)`); continue; }
+    const value = Number(raw);
+    if (!Number.isFinite(value)) { bad.push(`${label}: not a number`); continue; }
+    if (el.min !== "" && value < Number(el.min)) bad.push(`${label}: must be at least ${el.min} (got ${value})`);
+  }
+  const port = Number($("#sPort").value || 20129);
+  if (!(port >= 1 && port <= 65535)) bad.push(`Port: must be 1..65535 (got ${port})`);
+  if (bad.length) { showErr(bad.join("\n")); return; }
   C.draft.peers = String($("#sPeers").value || "")
     .split("\n").map((line) => line.trim()).filter(Boolean);
   C.draft.listen = $("#sListen").value.trim() || "0.0.0.0";
@@ -105,9 +124,18 @@ registerTab({
       $("#rawErr").style.display = "none";
       try {
         const cfg = JSON.parse($("#rawConfig").value);
+        // The state hands secrets back masked as "***"; the validator sees the
+        // mask literally and would call admin_password too short. Saving keeps
+        // the real value (the server restores a mask), so drop masked fields
+        // for the check only and say so.
+        const skipped = ["dashboard_token", "admin_password"].filter(
+          (key) => cfg[key] === "***",
+        );
+        for (const key of skipped) delete cfg[key];
         const r = await api("/api/admin/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });
-        if (r.ok) showOk("config is valid" + ((r.warnings || []).length ? "\nwarnings: " + r.warnings.join("; ") : ""));
-        else showErr((r.errors || []).join("\n"));
+        const mask = skipped.length ? `\n(masked as *** and not checked: ${skipped.join(", ")})` : "";
+        if (r.ok) showOk("config is valid" + ((r.warnings || []).length ? "\nwarnings: " + r.warnings.join("; ") : "") + mask);
+        else showErr((r.errors || []).join("\n") + mask);
       } catch (e) { showErr("invalid JSON: " + (e.message || e)); }
     });
     $("#useRawBtn").addEventListener("click", () => {

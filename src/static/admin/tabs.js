@@ -44,12 +44,22 @@ export function initTabs() {
   const hash = (location.hash || "").replace("#", "");
   // Restore the #tab from the URL, or open the first tab (Nodes) — the old
   // static markup always showed one section, a blank page is a regression.
-  activateTab(hash && tabs.has(hash) ? hash : registeredTabs()[0].id);
+  // replaceState (not push) so the initial tab is not a history entry.
+  activateTab(hash && tabs.has(hash) ? hash : registeredTabs()[0].id, { fromUrl: true });
+  // A hash that changes without a page load — a pasted link, browser Back, a
+  // link from another page of the app — must move the page too, and Back must
+  // walk the tabs the user visited.
+  window.addEventListener("hashchange", () => {
+    const h = (location.hash || "").replace("#", "");
+    if (h && tabs.has(h) && h !== active) activateTab(h, { fromUrl: true });
+  });
 }
 
 /// Show one tab, hide the rest, keep the hash in sync and let the tab load
-/// its own data (onShow).
-export function activateTab(id) {
+/// its own data (onShow). A switch the user made through the tab bar pushes a
+/// history entry (so Back returns to the previous tab); a switch that came FROM
+/// the URL replaces instead, or Back would bounce between the same two tabs.
+export function activateTab(id, { fromUrl = false } = {}) {
   const def = tabs.get(id);
   if (!def) return;
   for (const t of tabs.values()) {
@@ -59,7 +69,10 @@ export function activateTab(id) {
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("active", btn.dataset.tab === id);
   }
-  if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
+  if (location.hash !== "#" + id) {
+    if (fromUrl) history.replaceState(null, "", "#" + id);
+    else history.pushState(null, "", "#" + id);
+  }
   active = id;
   if (typeof def.onShow === "function") def.onShow();
 }

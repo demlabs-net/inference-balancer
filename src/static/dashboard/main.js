@@ -52,24 +52,40 @@ function boot() {
     if (event.target.value) loadBoard(event.target.value);
   });
 
+  // Boards are stored per fleet in the shared store. Without one, +/−/★ only
+  // affect this browser tab — the board chip already says that, so the toolbar
+  // must not claim more than that.
+  const tabOnly = () => (S.dashStore ? null : " (this tab only: no shared store)");
+
   $("#dashNew").addEventListener("click", async () => {
     const name = prompt("New dashboard name (letters, digits, - _):", "board-2");
     if (!name) return;
     const clean = name.trim().replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 40);
     if (!clean) return;
-    await fetch(`/api/dashboards/${encodeURIComponent(clean)}`, {
+    const response = await fetch(`/api/dashboards/${encodeURIComponent(clean)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ version: 1, widgets: defaultLayout() }),
     });
+    if (S.dashStore && !response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      flash(`could not create "${clean}": ${payload.error || `HTTP ${response.status}`}`, true);
+      return;
+    }
     if (!S.dashNames.includes(clean)) S.dashNames.push(clean);
     await loadBoard(clean);
+    if (!S.dashStore) flash(`"${clean}" is a tab-only board${tabOnly()}`, true);
   });
 
   $("#dashDel").addEventListener("click", async () => {
-    if (!confirm(`Delete dashboard "${S.dashName}"?`)) return;
+    if (!confirm(`Delete dashboard "${S.dashName}"${S.dashStore ? "" : " (this tab only)"}?`)) return;
     const removed = S.dashName;
-    await fetch(`/api/dashboards/${encodeURIComponent(removed)}`, { method: "DELETE" });
+    const response = await fetch(`/api/dashboards/${encodeURIComponent(removed)}`, { method: "DELETE" });
+    if (S.dashStore && !response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      flash(`could not delete "${removed}": ${payload.error || `HTTP ${response.status}`}`, true);
+      return;
+    }
     S.dashNames = S.dashNames.filter((name) => name !== removed);
     const next = S.dashNames[0] || "main";
     // A deleted board must not stay "the default" for everyone else.
@@ -82,15 +98,24 @@ function boot() {
     }
     await refreshDashboards().catch(() => {});
     await loadBoard(next);
-    flash(`"${removed}" removed`);
+    flash(`"${removed}" removed${tabOnly()}`);
   });
 
   $("#dashDefault").addEventListener("click", async () => {
-    await fetch("/api/dashboards/default", {
+    if (!S.dashStore) {
+      flash("no shared store: there is nothing to make the default board for the fleet", true);
+      return;
+    }
+    const response = await fetch("/api/dashboards/default", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: S.dashName }),
     });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      flash(`could not set the default: ${payload.error || `HTTP ${response.status}`}`, true);
+      return;
+    }
     flash(`«${S.dashName}» opens by default`);
   });
 

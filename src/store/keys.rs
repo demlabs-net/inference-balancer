@@ -4,6 +4,10 @@ use super::*;
 
 pub(super) const KEY_SETTINGS: &str = "settings";
 
+/// The fleet price list of subscription sets (single key): token limits and
+/// per-model overage tariffs, the base of `/api/billing`.
+pub(super) const KEY_PRICING: &str = "pricing";
+
 const KEY_BACKEND_PREFIX: &str = "backend.";
 
 const KEY_USER_PREFIX: &str = "user.";
@@ -43,6 +47,16 @@ pub(crate) struct UserCfg {
     /// removes it for this user. Missing models fall back to the fleet values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_lanes: Option<BTreeMap<String, u32>>,
+    /// This user is a customer: their spend is billed per the price list.
+    /// Internal (non-commercial) users still see the computed cost — it is
+    /// what their usage would cost — but it is marked informational.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commercial: Option<bool>,
+    /// Name of the subscription set in the price list that covers this user.
+    /// A commercial user without a plan is billed pay-as-you-go on the
+    /// price list's `default` plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
@@ -199,10 +213,53 @@ pub(crate) struct Settings {
     pub lane_store_policy: Option<String>,
 }
 
+/// A subscription set on the price list: how many tokens are included per
+/// month and what the overage costs per million tokens, model by model.
+/// `overage` maps a model name (`"*"` = any model not listed) to a rate.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct Plan {
+    /// Included token allowance per calendar month (`prompt + completion`).
+    #[serde(default)]
+    pub monthly_tokens: u64,
+    /// Flat price of the set per month, in the price list's currency.
+    #[serde(default)]
+    pub price: f64,
+    /// Overage tariffs per million tokens. `cached` is a part of `prompt`
+    /// and `reasoning` a part of `completion`, priced separately when set.
+    #[serde(default)]
+    pub overage: BTreeMap<String, ModelPrice>,
+}
+
+/// One model's overage tariff per million tokens (a missing/zero part is
+/// simply not charged).
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct ModelPrice {
+    #[serde(default)]
+    pub prompt: f64,
+    #[serde(default)]
+    pub completion: f64,
+    #[serde(default)]
+    pub cached: f64,
+    #[serde(default)]
+    pub reasoning: f64,
+}
+
+/// The fleet price list, stored under the single `pricing` key. A commercial
+/// user without their own plan is billed on the `default` plan pay-as-you-go.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct PriceList {
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub plans: BTreeMap<String, Plan>,
+}
+
 /// What the fleet agrees on right now.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Snapshot {
     pub settings: Settings,
+    /// The price list (`pricing` key), absent until the admin sets one.
+    pub pricing: Option<PriceList>,
     pub backends: BTreeMap<String, BackendCfg>,
     pub users: BTreeMap<String, UserCfg>,
     pub tokens: BTreeMap<String, TokenCfg>,
@@ -362,6 +419,19 @@ pub(super) fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> b
             }
         }
     }
+    if key == KEY_PRICING {
+        match serde_json::from_slice::<PriceList>(value) {
+            Ok(list) => {
+                let same = snapshot.pricing.as_ref().is_some_and(|old| old == &list);
+                snapshot.pricing = Some(list);
+                return !same;
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: pricing is not valid JSON: {err}");
+                return false;
+            }
+        }
+    }
     if key.starts_with(KEY_BACKEND_PREFIX)
         || key.starts_with(KEY_USER_PREFIX)
         || key.starts_with(KEY_TOKEN_PREFIX)
@@ -516,6 +586,10 @@ pub(super) fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
         snapshot.settings = Settings::default();
         return true;
     }
+    if key == KEY_PRICING {
+        snapshot.pricing = None;
+        return true;
+    }
     if key.starts_with(KEY_USAGE_PREFIX) {
         return snapshot.usage.remove(key).is_some();
     }
@@ -664,6 +738,8 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
     struct Cached {
         settings: Settings,
         #[serde(default)]
+        pricing: Option<PriceList>,
+        #[serde(default)]
         backends: BTreeMap<String, BackendCfg>,
         #[serde(default)]
         users: BTreeMap<String, UserCfg>,
@@ -684,6 +760,7 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
     let cached: Cached = serde_json::from_slice(&raw).ok()?;
     Some(Snapshot {
         settings: cached.settings,
+        pricing: cached.pricing,
         backends: cached.backends,
         users: cached.users,
         tokens: cached.tokens,
@@ -708,6 +785,7 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
     #[derive(Serialize)]
     struct Cached<'a> {
         settings: &'a Settings,
+        pricing: Option<&'a PriceList>,
         backends: &'a BTreeMap<String, BackendCfg>,
         users: &'a BTreeMap<String, UserCfg>,
         tokens: &'a BTreeMap<String, TokenCfg>,
@@ -721,6 +799,7 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
     }
     let body = serde_json::to_vec_pretty(&Cached {
         settings: &snapshot.settings,
+        pricing: snapshot.pricing.as_ref(),
         backends: &snapshot.backends,
         users: &snapshot.users,
         tokens: &snapshot.tokens,

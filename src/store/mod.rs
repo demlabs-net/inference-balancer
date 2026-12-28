@@ -579,6 +579,16 @@ impl Store {
         self.delete_key(key, "rollup").await
     }
 
+    /// The fleet price list under the single `pricing` key.
+    pub async fn put_pricing(&self, list: &PriceList) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(list)?;
+        self.bucket()
+            .await?
+            .put(KEY_PRICING, bytes::Bytes::from(value))
+            .await
+            .context("store: put pricing")
+    }
+
     /// Per-node board: `board.<node>.<name>`. The node id is slugged, the board
     /// name is kept verbatim after the dot.
     pub async fn put_board(

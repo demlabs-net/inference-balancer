@@ -100,16 +100,36 @@ pub(crate) fn window_bounds(window: Option<&str>) -> (u64, u64) {
 /// which published rows `own` already replaces (absolute totals, same rule as
 /// the quota counters). Exactly one granularity is summed — mixing hour and
 /// day rows would count every request twice.
+pub(crate) struct LedgerFilter {
+    /// `true` = hour buckets, `false` = day buckets (one granularity only).
+    pub(crate) hourly: bool,
+    /// Window `[from, to)`; empty `to` means open-ended.
+    pub(crate) from: String,
+    pub(crate) to: String,
+    /// Dimensions to keep; others are aggregated away.
+    pub(crate) dims: HashSet<String>,
+    /// Exact-match filters (`model` matches by substring).
+    pub(crate) user: Option<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) model: Option<String>,
+}
+
 pub(crate) fn collect_stat_rows(
     snapshot: &store::Snapshot,
     own: &HashMap<String, store::Rollup>,
     own_node: &str,
-    hourly: bool,
-    cutoff: &str,
-    dims: &HashSet<String>,
-    filters: (&Option<String>, &Option<String>, &Option<String>),
+    filter: &LedgerFilter,
 ) -> Vec<StatRow> {
-    let (by_user, by_token, by_model) = filters;
+    let LedgerFilter {
+        hourly,
+        from,
+        to,
+        dims,
+        user,
+        token,
+        model,
+    } = filter;
+    let (by_user, by_token, by_model) = (user, token, model);
     let mut rows: HashMap<(String, String, String, String, String), StatRow> = HashMap::new();
 
     let mut consider =
@@ -175,7 +195,7 @@ pub(crate) fn collect_stat_rows(
         let Some((node, token, bucket, _)) = store::parse_rollup_key(key) else {
             continue;
         };
-        if node == own_node || bucket.contains('T') != hourly || bucket < cutoff {
+        if node == own_node || bucket.contains('T') != *hourly || !in_window(bucket, from, to) {
             continue;
         }
         consider(
@@ -191,7 +211,7 @@ pub(crate) fn collect_stat_rows(
         let Some((token, bucket, model)) = split_rollup_key_local(key) else {
             continue;
         };
-        if bucket.contains('T') != hourly || bucket < cutoff {
+        if bucket.contains('T') != *hourly || !in_window(bucket, from, to) {
             continue;
         }
         consider(
@@ -211,6 +231,11 @@ pub(crate) fn collect_stat_rows(
             .then_with(|| a.token.cmp(&b.token))
     });
     rows
+}
+
+/// `[from_bucket, to_bucket)`; an empty `to_bucket` means "no upper bound".
+fn in_window(bucket: &str, from_bucket: &str, to_bucket: &str) -> bool {
+    bucket >= from_bucket && (to_bucket.is_empty() || bucket < to_bucket)
 }
 
 /// Same split as `usage::split_rollup_key`, kept local to keep this module
@@ -250,10 +275,13 @@ pub(crate) async fn stats_api(
         Some("day") => false,
         _ => hours > 0 && days == 0,
     };
-    let cutoff = if hourly {
-        utc_hour_at(if hours > 0 { hours } else { 24 })
+    let (from, to) = if hourly {
+        (
+            utc_hour_at(if hours > 0 { hours } else { 24 }),
+            String::new(),
+        )
     } else {
-        utc_day_at(if days > 0 { days } else { 7 })
+        (utc_day_at(if days > 0 { days } else { 7 }), String::new())
     };
     let dims = wanted_dimensions(query.group_by.as_deref());
     let own = balancer
@@ -263,15 +291,16 @@ pub(crate) async fn stats_api(
         .clone();
     let snapshot = store.snapshot();
     let node = balancer.store_node_id();
-    let rows = collect_stat_rows(
-        &snapshot,
-        &own,
-        &node,
+    let filter = LedgerFilter {
         hourly,
-        &cutoff,
-        &dims,
-        (&query.user, &query.token, &query.model),
-    );
+        from,
+        to,
+        dims,
+        user: query.user,
+        token: query.token,
+        model: query.model,
+    };
+    let rows = collect_stat_rows(&snapshot, &own, &node, &filter);
 
     let total: StatRow = rows.iter().fold(StatRow::default(), |mut acc, r| {
         acc.add(&store::Usage {

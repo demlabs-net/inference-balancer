@@ -198,16 +198,22 @@ function tokenRow(t, groupName) {
 let editingToken = null;
 
 function openTokenEditor(id) {
-  const all = [];
-  for (const u of (C.usersData && C.usersData.users) || []) for (const t of (u.tokens || [])) all.push(t);
-  for (const t of (C.usersData && C.usersData.unassigned) || []) all.push(t);
-  const token = all.find((t) => t.id === id);
+  // The state nests a token under its user without repeating the name, so the
+  // owner has to be recovered from the nesting — otherwise saving the editor
+  // (which posts the whole record) would move the token to "unassigned".
+  let token = null;
+  let owner = "";
+  for (const u of (C.usersData && C.usersData.users) || []) {
+    const found = (u.tokens || []).find((t) => t.id === id);
+    if (found) { token = found; owner = u.name; break; }
+  }
+  if (!token) token = ((C.usersData && C.usersData.unassigned) || []).find((t) => t.id === id);
   if (!token) return;
   editingToken = token;
   const select = $("#eTokUser");
   select.innerHTML = '<option value="">— unassigned —</option>' +
     ((C.usersData.users || []).map((u) => `<option value="${esc(u.name)}">${esc(u.display || u.name)}</option>`).join(""));
-  select.value = token.user || "";
+  select.value = token.user || owner;
   $("#tokEditTitle").textContent = "Edit token " + token.hint;
   $("#tokEditHint").textContent = token.last_used ? "last used " + token.last_used : "never used";
   $("#eTokNote").value = token.note || "";

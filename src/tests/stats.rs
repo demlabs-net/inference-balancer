@@ -87,15 +87,16 @@ fn stats_day_granularity_sums_the_fleet_without_double_counting() {
     let snapshot = snap_with_ledger();
     let own = HashMap::new(); // zeus publishes nothing live here
     let dims: HashSet<String> = ["bucket", "token"].iter().map(|s| s.to_string()).collect();
-    let rows = collect_stat_rows(
-        &snapshot,
-        &own,
-        "zeus",
-        false,
-        "2026-12-20",
-        &dims,
-        (&None, &None, &None),
-    );
+    let filter = LedgerFilter {
+        hourly: false,
+        from: "2026-12-20".to_string(),
+        to: String::new(),
+        dims,
+        user: None,
+        token: None,
+        model: None,
+    };
+    let rows = collect_stat_rows(&snapshot, &own, "zeus", &filter);
     // "zeus" published rows are skipped (its local ledger owns those), so only
     // atlant+mac remain in the window; hour rows are a different granularity.
     assert_eq!(rows.len(), 2);
@@ -126,15 +127,16 @@ fn stats_merges_this_nodes_live_ledger_over_its_published_rows() {
         },
     )]);
     let dims: HashSet<String> = ["token", "model"].iter().map(|s| s.to_string()).collect();
-    let rows = collect_stat_rows(
-        &snapshot,
-        &own,
-        "zeus",
-        false,
-        "2026-12-20",
-        &dims,
-        (&None, &None, &None),
-    );
+    let filter = LedgerFilter {
+        hourly: false,
+        from: "2026-12-20".to_string(),
+        to: String::new(),
+        dims,
+        user: None,
+        token: None,
+        model: None,
+    };
+    let rows = collect_stat_rows(&snapshot, &own, "zeus", &filter);
     let aaa: Vec<&StatRow> = rows.iter().filter(|r| r.token == "aaa").collect();
     assert_eq!(aaa.len(), 1, "grouped without bucket");
     // atlant's published day row + this node's live row (published zeus row ignored)
@@ -152,15 +154,16 @@ fn stats_hour_granularity_and_filters() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let rows = collect_stat_rows(
-        &snapshot,
-        &own,
-        "spark",
-        true,
-        "2026-12-27T00",
-        &dims,
-        (&None, &None, &None),
-    );
+    let filter = LedgerFilter {
+        hourly: true,
+        from: "2026-12-27T00".to_string(),
+        to: String::new(),
+        dims: dims.clone(),
+        user: None,
+        token: None,
+        model: None,
+    };
+    let rows = collect_stat_rows(&snapshot, &own, "spark", &filter);
     assert_eq!(rows.len(), 1, "only hour rows in the window");
     assert_eq!(rows[0].node, "zeus");
     assert_eq!(rows[0].cached, 20);
@@ -169,10 +172,15 @@ fn stats_hour_granularity_and_filters() {
         &snapshot,
         &HashMap::new(),
         "spark",
-        false,
-        "2026-12-20",
-        &dims,
-        (&Some("writer".to_string()), &None, &None),
+        &LedgerFilter {
+            hourly: false,
+            from: "2026-12-20".to_string(),
+            to: String::new(),
+            dims: dims.clone(),
+            user: Some("writer".to_string()),
+            token: None,
+            model: None,
+        },
     );
     assert_eq!(writer_only.len(), 1);
     assert_eq!(writer_only[0].token, "bbb");
@@ -182,10 +190,15 @@ fn stats_hour_granularity_and_filters() {
         &snapshot,
         &HashMap::new(),
         "spark",
-        false,
-        "2026-12-20",
-        &dims,
-        (&None, &None, &Some("27b".to_string())),
+        &LedgerFilter {
+            hourly: false,
+            from: "2026-12-20".to_string(),
+            to: String::new(),
+            dims,
+            user: None,
+            token: None,
+            model: Some("27b".to_string()),
+        },
     );
     assert_eq!(model_filter.len(), 1);
     assert_eq!(model_filter[0].model, "qwen3.8-27b-lr");

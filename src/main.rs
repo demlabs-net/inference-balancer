@@ -57,6 +57,7 @@ use tokio::{
 mod admin;
 mod backend;
 mod balancer;
+mod billing;
 mod config;
 mod dashboard;
 mod fleet;
@@ -76,6 +77,7 @@ mod usage;
 use admin::*;
 use backend::*;
 use balancer::*;
+pub(crate) use billing::*;
 use config::*;
 use dashboard::*;
 use fleet::*;
@@ -239,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v0/models", get(lmstudio_models))
         .route("/api/token-usage", get(token_usage_api))
         .route("/api/stats", get(stats_api))
+        .route("/api/billing", get(billing_api))
         .route("/api/fleet/requests", get(fleet_requests))
         .route("/api/recent", get(recent_list))
         .route("/balancer/metrics", get(prometheus_metrics))
@@ -261,6 +264,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/tokens/:id/rotate", post(admin_token_rotate))
         .route("/api/admin/auth", post(admin_auth_mode))
         .route("/api/admin/model_lanes", post(admin_model_lanes))
+        .route(
+            "/api/admin/pricing",
+            get(admin_pricing_get).post(admin_pricing_save),
+        )
         .route("/api/admin/validate", post(admin_validate))
         .route("/api/admin/test", post(admin_test))
         .route("/api/admin/config", put(admin_put_config))

@@ -36,6 +36,13 @@ pub(crate) struct UserBody {
     /// does not wipe its caps); an empty object or null clears it.
     #[serde(default, deserialize_with = "present_or_null")]
     pub(crate) model_lanes: Option<Option<BTreeMap<String, u32>>>,
+    /// Billing marker. Absent = keep the stored value.
+    #[serde(default)]
+    pub(crate) commercial: Option<bool>,
+    /// Subscription set from the price list. Absent = keep the stored plan;
+    /// an empty string clears it.
+    #[serde(default)]
+    pub(crate) plan: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -173,6 +180,8 @@ pub(crate) async fn admin_users(
                 "note": user.note,
                 "enabled": user.enabled,
                 "model_lanes": user.model_lanes,
+                "commercial": user.commercial.unwrap_or(false),
+                "plan": user.plan,
                 "lanes_now": lanes_now.get(&format!("u:{}", user.name)),
                 "tokens": tokens,
             })
@@ -279,6 +288,16 @@ pub(crate) async fn admin_user_save(
         note: body.note,
         enabled: body.enabled,
         model_lanes,
+        commercial: body
+            .commercial
+            .or_else(|| previous.as_ref().and_then(|user| user.commercial)),
+        plan: match body.plan {
+            None => previous.as_ref().and_then(|user| user.plan.clone()),
+            Some(plan) => {
+                let plan = plan.trim().to_string();
+                (!plan.is_empty()).then_some(plan)
+            }
+        },
         created_at: previous
             .as_ref()
             .and_then(|user| user.created_at.clone())

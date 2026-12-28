@@ -1,6 +1,7 @@
 //! Unit tests, grouped by the module they exercise. Fixtures and helpers stay
 //! here; each domain file reaches both them and the crate through `use super::*`.
 
+mod billing;
 mod config;
 mod fleet;
 mod gate;

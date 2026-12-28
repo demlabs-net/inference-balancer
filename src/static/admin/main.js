@@ -19,6 +19,9 @@ function boot() {
   initTabs();
 
   document.querySelector("#reloadBtn").addEventListener("click", () => {
+    // "reload" means "drop my draft and re-read the balancer". With staged
+    // node or settings edits that silently throws away work, so ask first.
+    if (C.dirty && !confirm("Reload discards your unsaved edits in this admin session. Continue?")) return;
     C.dirty = false;
     loadState();
   });
@@ -32,6 +35,11 @@ function boot() {
     // for opening the node editor.
     const hash = (location.hash || "").replace("#", "");
     if (hash === "add") { activateTab("nodes"); openEditor(null); }
+  });
+  // The same deep link when the page is already open (a link pasted into the
+  // running admin, a bookmark): tabs.js walks registered tabs, "add" is ours.
+  window.addEventListener("hashchange", () => {
+    if ((location.hash || "").replace("#", "") === "add") { activateTab("nodes"); openEditor(null); }
   });
   startPolling();
 }

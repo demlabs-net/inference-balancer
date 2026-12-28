@@ -29,6 +29,10 @@ registerWidget("chart", {
     const times = [];            // one label per sample, aligned with history
 
     body.innerHTML = `<div class="muted" style="font-size:10px;margin:0 0 3px"></div><canvas height="120"></canvas>`;
+    // gridstack lays a 10px-tall resize strip across the bottom edge of every
+    // item (z-index 100). A legend drawn under it can only ever start a
+    // resize, so keep the body clear of that strip.
+    body.style.paddingBottom = "14px";
     const caption = body.querySelector("div");
     const canvas = body.querySelector("canvas");
     let chart = null;
