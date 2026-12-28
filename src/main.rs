@@ -69,6 +69,7 @@ mod live;
 mod openai;
 mod poll;
 mod proxy;
+mod stats;
 mod store;
 mod telemetry;
 mod usage;
@@ -84,6 +85,7 @@ use identity::*;
 use lanes::*;
 use live::*;
 use proxy::*;
+pub(crate) use stats::*;
 use telemetry::*;
 use usage::*;
 
@@ -236,6 +238,7 @@ async fn main() -> anyhow::Result<()> {
         // LM Studio compatibility: its SDK health check lists /api/v0/models.
         .route("/api/v0/models", get(lmstudio_models))
         .route("/api/token-usage", get(token_usage_api))
+        .route("/api/stats", get(stats_api))
         .route("/api/fleet/requests", get(fleet_requests))
         .route("/api/recent", get(recent_list))
         .route("/balancer/metrics", get(prometheus_metrics))

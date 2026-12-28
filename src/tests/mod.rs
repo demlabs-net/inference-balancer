@@ -8,6 +8,7 @@ mod identity;
 mod lanes;
 mod live;
 mod proxy;
+mod stats;
 mod telemetry;
 mod usage;
 

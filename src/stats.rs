@@ -1,0 +1,348 @@
+//! Fleet usage statistics built on the ledger v2 rollups: the same numbers the
+//! quota counters track, but split per model and time bucket and with the
+//! cached/reasoning parts of a request visible — the base for the statistics
+//! tab and for billing.
+
+use super::*;
+use serde::Serialize;
+
+/// One aggregated statistics row. Dimensions dropped by `group_by` come back
+/// empty, so the frontend can group by whatever it was asked for.
+#[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct StatRow {
+    pub bucket: String,
+    pub user: String,
+    pub token: String,
+    pub hint: String,
+    pub model: String,
+    pub node: String,
+    pub requests: u64,
+    pub prompt: u64,
+    pub completion: u64,
+    pub cached: u64,
+    pub reasoning: u64,
+}
+
+impl StatRow {
+    fn add(&mut self, usage: &store::Usage) {
+        self.requests = self.requests.saturating_add(usage.requests);
+        self.prompt = self.prompt.saturating_add(usage.prompt);
+        self.completion = self.completion.saturating_add(usage.completion);
+        self.cached = self.cached.saturating_add(usage.cached);
+        self.reasoning = self.reasoning.saturating_add(usage.reasoning);
+    }
+
+    fn tokens(&self) -> u64 {
+        self.prompt.saturating_add(self.completion)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StatsQuery {
+    /// How far back to look: `24h`, `3d`, `7d` (default), `31d`, `365d`.
+    #[serde(default)]
+    window: Option<String>,
+    /// `hour` (last two days only) or `day` (default).
+    #[serde(default)]
+    granularity: Option<String>,
+    /// Comma-separated dimensions: any of `bucket,user,token,model,node`.
+    /// Everything not listed is aggregated away. Default: `bucket,token`.
+    #[serde(default)]
+    group_by: Option<String>,
+    /// Exact-match filters.
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    /// `csv` serves plain rows for spreadsheets instead of JSON.
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// The dimensions a query groups by, normalized.
+pub(crate) fn wanted_dimensions(group_by: Option<&str>) -> HashSet<String> {
+    const ALLOWED: [&str; 5] = ["bucket", "user", "token", "model", "node"];
+    let requested: Vec<String> = match group_by {
+        None => vec!["bucket".to_string(), "token".to_string()],
+        Some(list) => list
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
+    requested
+        .into_iter()
+        .filter(|d| ALLOWED.contains(&d.as_str()))
+        .collect()
+}
+
+/// Parse a window like `7d`/`24h` into (hours_back, days_back). Anything
+/// unparsable falls back to 7 days.
+pub(crate) fn window_bounds(window: Option<&str>) -> (u64, u64) {
+    let raw = window.unwrap_or("7d").trim().to_ascii_lowercase();
+    let (number, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len()));
+    let unit = unit.trim();
+    let Ok(n) = number.parse::<u64>() else {
+        return (0, 7);
+    };
+    match unit {
+        "h" | "hour" | "hours" => (n, 0),
+        "d" | "day" | "days" => (0, n),
+        _ => (0, 7),
+    }
+}
+
+/// Collect and aggregate the fleet's rollup rows. Pure so the aggregation can
+/// be tested without NATS: `published` is the store snapshot's ledger (rows of
+/// every node) and `own` this node's live un-published rows; `own_node` marks
+/// which published rows `own` already replaces (absolute totals, same rule as
+/// the quota counters). Exactly one granularity is summed — mixing hour and
+/// day rows would count every request twice.
+pub(crate) fn collect_stat_rows(
+    snapshot: &store::Snapshot,
+    own: &HashMap<String, store::Rollup>,
+    own_node: &str,
+    hourly: bool,
+    cutoff: &str,
+    dims: &HashSet<String>,
+    filters: (&Option<String>, &Option<String>, &Option<String>),
+) -> Vec<StatRow> {
+    let (by_user, by_token, by_model) = filters;
+    let mut rows: HashMap<(String, String, String, String, String), StatRow> = HashMap::new();
+
+    let mut consider =
+        |bucket: String, token: String, model: String, node: String, usage: &store::Usage| {
+            let info = snapshot.tokens.get(&token);
+            let user = info.and_then(|t| t.user.clone()).unwrap_or_default();
+            let hint = info.map(|t| t.hint.clone()).unwrap_or_default();
+            if by_user.as_deref().is_some_and(|want| want != user)
+                || by_token.as_deref().is_some_and(|want| want != token)
+                || by_model
+                    .as_deref()
+                    .is_some_and(|want| !model.contains(want))
+            {
+                return;
+            }
+            let key = (
+                if dims.contains("bucket") {
+                    bucket.clone()
+                } else {
+                    String::new()
+                },
+                if dims.contains("user") {
+                    user
+                } else {
+                    String::new()
+                },
+                if dims.contains("token") {
+                    token
+                } else {
+                    String::new()
+                },
+                if dims.contains("model") {
+                    model
+                } else {
+                    String::new()
+                },
+                if dims.contains("node") {
+                    node
+                } else {
+                    String::new()
+                },
+            );
+            let (b, u, t, m, n) = key.clone();
+            let row = rows.entry(key).or_insert_with(|| StatRow {
+                bucket: b,
+                user: u,
+                token: t,
+                hint: if dims.contains("token") {
+                    hint
+                } else {
+                    String::new()
+                },
+                model: m,
+                node: n,
+                ..Default::default()
+            });
+            row.add(usage);
+        };
+
+    // Other nodes: their published rows. This node's published rows are stale
+    // by the publish interval, and `own` below carries the live truth.
+    for (key, row) in &snapshot.rollup {
+        let Some((node, token, bucket, _)) = store::parse_rollup_key(key) else {
+            continue;
+        };
+        if node == own_node || bucket.contains('T') != hourly || bucket < cutoff {
+            continue;
+        }
+        consider(
+            bucket.to_string(),
+            token.to_string(),
+            row.model.clone(),
+            node.to_string(),
+            &row.usage,
+        );
+    }
+    // This node: the live local ledger, keyed `token SEP bucket SEP model`.
+    for (key, row) in own {
+        let Some((token, bucket, model)) = split_rollup_key_local(key) else {
+            continue;
+        };
+        if bucket.contains('T') != hourly || bucket < cutoff {
+            continue;
+        }
+        consider(
+            bucket.to_string(),
+            token.to_string(),
+            model.to_string(),
+            own_node.to_string(),
+            &row.usage,
+        );
+    }
+
+    let mut rows: Vec<StatRow> = rows.into_values().filter(|r| r.requests > 0).collect();
+    rows.sort_by(|a, b| {
+        b.bucket
+            .cmp(&a.bucket)
+            .then(b.tokens().cmp(&a.tokens()))
+            .then_with(|| a.token.cmp(&b.token))
+    });
+    rows
+}
+
+/// Same split as `usage::split_rollup_key`, kept local to keep this module
+/// independent of the publisher's internals.
+fn split_rollup_key_local(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.split('\u{1f}');
+    let (Some(token), Some(bucket), Some(model)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((token, bucket, model))
+}
+
+pub(crate) async fn stats_api(
+    State(balancer): State<Arc<Balancer>>,
+    Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !dashboard_allowed(&balancer, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let Some(store) = balancer.store.as_ref() else {
+        return axum::Json(json!({
+            "ok": true, "store": false, "rows": [],
+            "message": "no shared store: statistics need the fleet bucket"
+        }))
+        .into_response();
+    };
+    let (hours, days) = window_bounds(query.window.as_deref());
+    // Hour buckets only live 48 h, so a `24h` window reads hour rows and a
+    // `7d` window day rows; an explicit `granularity` wins over the window.
+    let hourly = match query.granularity.as_deref() {
+        Some("hour") => true,
+        Some("day") => false,
+        _ => hours > 0 && days == 0,
+    };
+    let cutoff = if hourly {
+        utc_hour_at(if hours > 0 { hours } else { 24 })
+    } else {
+        utc_day_at(if days > 0 { days } else { 7 })
+    };
+    let dims = wanted_dimensions(query.group_by.as_deref());
+    let own = balancer
+        .rollup_local
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let snapshot = store.snapshot();
+    let node = balancer.store_node_id();
+    let rows = collect_stat_rows(
+        &snapshot,
+        &own,
+        &node,
+        hourly,
+        &cutoff,
+        &dims,
+        (&query.user, &query.token, &query.model),
+    );
+
+    let total: StatRow = rows.iter().fold(StatRow::default(), |mut acc, r| {
+        acc.add(&store::Usage {
+            prompt: r.prompt,
+            completion: r.completion,
+            requests: r.requests,
+            cached: r.cached,
+            reasoning: r.reasoning,
+        });
+        acc
+    });
+
+    if query.format.as_deref() == Some("csv") {
+        let mut out = String::from(
+            "bucket,user,token,hint,model,node,requests,prompt,completion,cached,reasoning\n",
+        );
+        for r in &rows {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{}\n",
+                r.bucket,
+                csv_cell(&r.user),
+                r.token,
+                csv_cell(&r.hint),
+                csv_cell(&r.model),
+                r.node,
+                r.requests,
+                r.prompt,
+                r.completion,
+                r.cached,
+                r.reasoning
+            ));
+        }
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+            out,
+        )
+            .into_response();
+    }
+
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "bucket": r.bucket, "user": r.user, "token": r.token, "hint": r.hint,
+                "model": r.model, "node": r.node,
+                "requests": r.requests, "prompt": r.prompt, "completion": r.completion,
+                "cached": r.cached, "reasoning": r.reasoning, "tokens": r.tokens(),
+            })
+        })
+        .collect();
+    axum::Json(json!({
+        "ok": true,
+        "store": true,
+        "granularity": if hourly { "hour" } else { "day" },
+        "window": query.window.unwrap_or_else(|| "7d".to_string()),
+        "rows": rows,
+        "total": {
+            "requests": total.requests, "prompt": total.prompt,
+            "completion": total.completion, "cached": total.cached,
+            "reasoning": total.reasoning, "tokens": total.tokens(),
+        },
+        "now": unix_now(),
+    }))
+    .into_response()
+}
+
+/// Quote a CSV cell when it contains separators.
+fn csv_cell(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
