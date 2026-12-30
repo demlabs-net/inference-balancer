@@ -359,3 +359,40 @@ fn shutdown_drain_defaults_and_overrides() {
     .unwrap();
     assert_eq!(cfg.shutdown_drain_s, 120.0);
 }
+
+#[test]
+fn duration_settings_are_bounded_before_from_secs_f64() {
+    let mut cfg: Config = serde_json::from_str(
+        r#"{"backends":[{"name":"a","base_url":"http://a","default_slots":1}]}"#,
+    )
+    .unwrap();
+    cfg.queue_timeout_s = 1e300;
+    assert!(validate_config(&cfg)
+        .iter()
+        .any(|e| e.contains("queue_timeout_s")));
+    cfg.queue_timeout_s = 1800.0;
+    cfg.shutdown_drain_s = 1e300;
+    assert!(validate_config(&cfg)
+        .iter()
+        .any(|e| e.contains("shutdown_drain_s")));
+}
+
+#[test]
+fn store_password_is_redacted_and_restored() {
+    let original = json!({
+        "store": {"servers": ["nats://127.0.0.1:4222"], "password": "nats-secret"}
+    });
+    let mut shown = original.clone();
+    redact_config(&mut shown);
+    assert_eq!(shown["store"]["password"], "***");
+    restore_secrets(&mut shown, &original);
+    assert_eq!(shown["store"]["password"], "nats-secret");
+    // An env placeholder stays visible and an empty value removes the key.
+    let templated = json!({"store": {"password": "${NATS_PASSWORD}"}});
+    let mut hidden = templated.clone();
+    redact_config(&mut hidden);
+    assert_eq!(hidden["store"]["password"], "${NATS_PASSWORD}");
+    let mut cleared = json!({"store": {"password": ""}});
+    restore_secrets(&mut cleared, &original);
+    assert!(cleared["store"].get("password").is_none());
+}

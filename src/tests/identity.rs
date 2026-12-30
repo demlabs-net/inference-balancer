@@ -11,16 +11,91 @@ async fn admin_password_session_authorizes() {
     );
     let mut headers = HeaderMap::new();
     assert!(!balancer.admin_authorized(&headers).await);
-    balancer
-        .admin_sessions
-        .write()
-        .await
-        .insert("sid".into(), Instant::now());
+    balancer.admin_sessions.write().await.insert(
+        "sid".into(),
+        (Instant::now(), password_fingerprint("secret")),
+    );
     headers.insert(
         header::COOKIE,
         HeaderValue::from_static("inference_admin=sid"),
     );
     assert!(balancer.admin_authorized(&headers).await);
+}
+
+#[tokio::test]
+async fn admin_session_is_invalidated_when_the_password_changes() {
+    use axum::http::HeaderValue;
+    let balancer = balancer_from_test_json(
+        r#"{"admin_password":"secret","backends":[
+            {"name":"a","base_url":"http://a.test","default_slots":1}]}"#,
+    );
+    balancer.admin_sessions.write().await.insert(
+        "sid".into(),
+        (Instant::now(), password_fingerprint("secret")),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_static("inference_admin=sid"),
+    );
+    assert!(balancer.admin_authorized(&headers).await);
+    balancer.hot.write().unwrap().admin_password = Some("rotated".into());
+    assert!(!balancer.admin_authorized(&headers).await);
+}
+
+#[tokio::test]
+async fn admin_token_honours_its_users_enabled_flag() {
+    let balancer = balancer_from_test_json(
+        r#"{"admin_password":"secret","backends":[
+            {"name":"a","base_url":"http://a.test","default_slots":1}]}"#,
+    );
+    let mut token = plain_token("ops", "secret-ops");
+    token.admin = true;
+    token.user = Some("ops".to_string());
+    seed_token(&balancer, token);
+    balancer.users.write().unwrap().insert(
+        "ops".to_string(),
+        store::UserCfg {
+            name: "ops".to_string(),
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    assert!(!balancer.admin_authorized(&bearer("secret-ops")).await);
+    balancer
+        .users
+        .write()
+        .unwrap()
+        .get_mut("ops")
+        .unwrap()
+        .enabled = true;
+    assert!(balancer.admin_authorized(&bearer("secret-ops")).await);
+}
+
+#[tokio::test]
+async fn sensitive_admin_tabs_require_login_when_admin_password_is_set() {
+    let balancer = balancer_from_test_json(
+        r#"{"admin_password":"secret","backends":[
+            {"name":"a","base_url":"http://a.test","default_slots":1}]}"#,
+    );
+    // No dashboard token: the dashboard itself stays open, but stats/billing
+    // must not be readable without the admin session when a password is set.
+    assert!(dashboard_allowed(&balancer, &HeaderMap::new()));
+    assert!(
+        !balancer
+            .admin_or_dashboard_authorized(&HeaderMap::new())
+            .await
+    );
+    balancer.admin_sessions.write().await.insert(
+        "sid".into(),
+        (Instant::now(), password_fingerprint("secret")),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        "inference_admin=sid".parse().unwrap(),
+    );
+    assert!(balancer.admin_or_dashboard_authorized(&headers).await);
 }
 
 #[test]

@@ -118,7 +118,9 @@ impl Balancer {
                 if Instant::now() >= deadline {
                     return None;
                 }
-                let nap = (until - Instant::now()).min(poll.saturating_mul(8));
+                let nap = until
+                    .saturating_duration_since(Instant::now())
+                    .min(poll.saturating_mul(8));
                 let _ = timeout(nap, self.slot_freed.notified()).await;
                 continue;
             }
@@ -781,7 +783,9 @@ pub(crate) async fn admit_with_lanes(
             // after one 5xx storm used to 502 instantly).
             match balancer.cooldown_release().await {
                 Some(until) if Instant::now() < deadline => {
-                    let nap = (until - Instant::now()).min(poll.saturating_mul(8));
+                    let nap = until
+                        .saturating_duration_since(Instant::now())
+                        .min(poll.saturating_mul(8));
                     let _ = timeout(nap, balancer.slot_freed.notified()).await;
                     continue;
                 }

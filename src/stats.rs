@@ -202,11 +202,13 @@ pub(crate) fn collect_stat_rows(
 
     // Other nodes: their published rows. This node's published rows are stale
     // by the publish interval, and `own` below carries the live truth.
+    // parse_rollup_key returns the node's key slug, so compare slugs.
+    let own_node_key = store::entity_key("", own_node);
     for (key, row) in &snapshot.rollup {
         let Some((node, token, bucket, _)) = store::parse_rollup_key(key) else {
             continue;
         };
-        if node == own_node || bucket.contains('T') != *hourly || !in_window(bucket, from, to) {
+        if node == own_node_key || bucket.contains('T') != *hourly || !in_window(bucket, from, to) {
             continue;
         }
         consider(
@@ -257,8 +259,8 @@ pub(crate) async fn stats_api(
     headers: HeaderMap,
 ) -> Response {
     // The admin Statistics tab calls this with the admin session cookie, and
-    // the dashboard with the dashboard token — either principal is fine.
-    if !dashboard_allowed(&balancer, &headers) && !balancer.admin_authorized(&headers).await {
+    // the dashboard with its configured token — either principal is fine.
+    if !balancer.admin_or_dashboard_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(store) = balancer.store.as_ref() else {
@@ -278,15 +280,28 @@ pub(crate) async fn stats_api(
     };
     // An explicit `hour` with a multi-day window still cannot reach past the
     // hour-bucket retention — clamp instead of silently serving 24 h.
+    // Windows are relative to now, so a 24h window covers the current hour
+    // plus the previous 23 (not the boundary hour from yesterday), and a 7d
+    // window covers today plus the previous 6 days.
     let (from, to) = if hourly {
         let span = if hours > 0 {
             hours
         } else {
-            (days.max(1) as u64).saturating_mul(24)
+            days.max(1).saturating_mul(24)
         };
-        (utc_hour_at(span.min(ROLLUP_RETAIN_HOURS)), String::new())
+        (
+            utc_hour_at(span.clamp(1, ROLLUP_RETAIN_HOURS).saturating_sub(1)),
+            String::new(),
+        )
     } else {
-        (utc_day_at(if days > 0 { days } else { 7 }), String::new())
+        let day_span = if days > 0 {
+            days
+        } else if hours > 0 {
+            hours.div_ceil(24).max(1)
+        } else {
+            7
+        };
+        (utc_day_at(day_span.saturating_sub(1)), String::new())
     };
     let dims = wanted_dimensions(query.group_by.as_deref());
     let own = balancer
@@ -325,12 +340,12 @@ pub(crate) async fn stats_api(
         for r in &rows {
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{},{}\n",
-                r.bucket,
+                csv_cell(&r.bucket),
                 csv_cell(&r.user),
-                r.token,
+                csv_cell(&r.token),
                 csv_cell(&r.hint),
                 csv_cell(&r.model),
-                r.node,
+                csv_cell(&r.node),
                 r.requests,
                 r.prompt,
                 r.completion,
@@ -372,11 +387,22 @@ pub(crate) async fn stats_api(
     .into_response()
 }
 
-/// Quote a CSV cell when it contains separators.
-fn csv_cell(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+/// Quote a CSV cell when it contains separators and neutralize spreadsheet
+/// formula prefixes (`=`, `+`, `-`, `@`) on text fields.
+pub(crate) fn csv_cell(value: &str) -> String {
+    let guarded = if matches!(value.chars().next(), Some('=' | '+' | '-' | '@')) {
+        format!("'{value}")
     } else {
         value.to_string()
+    };
+    if guarded.contains(',')
+        || guarded.contains('"')
+        || guarded.contains('\n')
+        || guarded.contains('\r')
+        || guarded.contains('\t')
+    {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }

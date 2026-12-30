@@ -64,6 +64,32 @@ Detached store mode, usage statistics and first billing.
     reloads an unchanged board (flicker, and tab-only layouts were reset to
     defaults), and choosing a board pins it; a failed login with a non-JSON
     error page says `HTTP <status>` instead of "wrong password".
+- **Second review round (live incident + code):**
+  - *Startup / store*: the NATS retry loop now really falls back to file mode
+    after the last attempt instead of looping forever; reconnect replaces the
+    cached snapshot from the bucket (revoked tokens/deleted keys no longer
+    linger after a detached outage); cached outage accounting is merged into a
+    recovered snapshot and repaired rollup keys are valid KV keys; rollup rows
+    restored from the cache are marked dirty so they are republished; the
+    cache file uses a unique temp name so concurrent writers cannot corrupt it.
+  - *Lanes*: fleet counters carry unique per-request holder ids (`<instance>|<seq>`) —
+    a compensating release after an ambiguous timeout/error removes exactly
+    its own lane, never another live request's; the sweeper re-checks a
+    heartbeat right before removal, and the heartbeat is written before the
+    first sleep so a freshly booted instance cannot leave unowned lanes.
+  - *Secrets / auth*: `store.password` and shared-store `settings` secrets are
+    masked in the admin; sessions are bound to the password that created them;
+    `admin: true` tokens honour their user's enabled flag; `/api/stats` and
+    `/api/billing` no longer open to anonymous callers when an admin password
+    is set without a dashboard token; clearing a secret in the shared settings
+    clears it in `hot()` too.
+  - *Validation / stats / billing*: all duration settings are bounded before
+    `Duration::from_secs_f64` (no panic on huge finite values); cooldown sleeps
+    use `saturating_duration_since`; token backend allowlists are validated;
+    CSV cells neutralize formula prefixes and quote CR/tab; statistics windows
+    no longer include an extra bucket and `granularity=day&window=24h` returns
+    one day, not seven; future billing months no longer charge base prices;
+    own-node rollup comparison uses the same key slug as the ledger publisher.
 
 ## 0.3.0 — 2026-12-19
 

@@ -301,6 +301,21 @@ pub(crate) async fn admin_user_delete(
     }
 }
 
+/// A token allowlist naming a backend that does not exist would pass admission
+/// and then park every request until the queue timeout; reject it up front.
+fn unknown_token_backends(store: &store::Store, backends: &[String]) -> Option<String> {
+    if backends.is_empty() {
+        return None;
+    }
+    let snapshot = store.snapshot();
+    let unknown: Vec<&str> = backends
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !snapshot.backends.contains_key(*name))
+        .collect();
+    (!unknown.is_empty()).then(|| format!("unknown backend(s): {}", unknown.join(", ")))
+}
+
 /// Create a token: the secret is generated here, stored as sha256 and shown
 /// exactly once in the response.
 pub(crate) async fn admin_token_create(
@@ -321,6 +336,13 @@ pub(crate) async fn admin_token_create(
             )
                 .into_response();
         }
+    }
+    if let Some(error) = unknown_token_backends(store, &body.backends) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": error})),
+        )
+            .into_response();
     }
     let secret = format!("ib_{}", random_hex(32));
     let hint = token_hint(&secret);
@@ -394,6 +416,13 @@ pub(crate) async fn admin_token_patch(
         token.models = models;
     }
     if let Some(backends) = body.backends {
+        if let Some(error) = unknown_token_backends(store, &backends) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "error": error})),
+            )
+                .into_response();
+        }
         token.backends = backends;
     }
     if let Some(value) = body.rpm {

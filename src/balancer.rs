@@ -111,8 +111,9 @@ pub(crate) struct Balancer {
     pub(crate) shutting_down: AtomicBool,
     /// One hyper client per Unix socket path (connection pooling per node).
     pub(crate) unix_clients: Mutex<HashMap<String, HyperClient<UnixConnector, Full<Bytes>>>>,
-    /// Admin login sessions: cookie id -> creation time (in-memory, 8h TTL).
-    pub(crate) admin_sessions: RwLock<HashMap<String, Instant>>,
+    /// Admin login sessions: cookie id -> (creation time, password fingerprint);
+    /// in-memory, 8h TTL, invalidated when the admin password changes.
+    pub(crate) admin_sessions: RwLock<HashMap<String, (Instant, String)>>,
     /// Peer balancer URLs from the config (replaceable by a store change).
     pub(crate) peers: StdRwLock<Vec<String>>,
     /// One poll task per backend name; reconciled by `sync_pollers`.
@@ -259,12 +260,11 @@ impl Balancer {
         if let Some(v) = s.shutdown_drain_s {
             hot.shutdown_drain_s = v;
         }
-        if let Some(v) = &s.admin_password {
-            hot.admin_password = Some(v.clone());
-        }
-        if let Some(v) = &s.dashboard_token {
-            hot.dashboard_token = Some(v.clone());
-        }
+        // Absent in the stored settings means the admin removed the secret:
+        // the store is authoritative, so clear it instead of keeping the old
+        // value until the next restart.
+        hot.admin_password = s.admin_password.clone();
+        hot.dashboard_token = s.dashboard_token.clone();
         if let Some(v) = &s.auth_mode {
             hot.auth_mode = v.clone();
         }

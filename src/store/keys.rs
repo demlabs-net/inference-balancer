@@ -321,7 +321,7 @@ impl Snapshot {
 /// token, so a display name like "Mira Mac Studio" is slugged and tagged with a
 /// short hash (uniqueness) instead of being used verbatim. The real name lives
 /// inside the value, so lookups never depend on the key text.
-pub(super) fn entity_key(prefix: &str, name: &str) -> String {
+pub(crate) fn entity_key(prefix: &str, name: &str) -> String {
     let safe = !name.is_empty()
         && name
             .chars()
@@ -813,7 +813,16 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
         boards: &snapshot.boards,
         board_defaults: &snapshot.board_defaults,
     })?;
-    let tmp = path.with_extension("tmp");
+    // Unique temp name: publish(), cache_local_accounting() and the usage
+    // publisher can save concurrently; sharing one `.tmp` path lets two writers
+    // truncate/rename each other's file and leave a corrupted cache.
+    static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache");
+    let tmp = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, path)?;
     Ok(())

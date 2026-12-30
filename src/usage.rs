@@ -213,6 +213,7 @@ impl Balancer {
         }
         let prefix = store::rollup_prefix_for_node(&node);
         let mut local = self.rollup_local.write().unwrap_or_else(|p| p.into_inner());
+        let mut dirty = self.rollup_dirty.write().unwrap_or_else(|p| p.into_inner());
         for (key, row) in &snapshot.rollup {
             if !key.starts_with(&prefix) {
                 continue;
@@ -221,12 +222,17 @@ impl Balancer {
                 continue;
             };
             let local_key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{}", token, row.model);
-            let entry = local.entry(local_key).or_default();
+            let entry = local.entry(local_key.clone()).or_default();
             if (row.usage.tokens(), row.usage.requests)
                 > (entry.usage.tokens(), entry.usage.requests)
             {
                 *entry = row.clone();
             }
+            // Rows restored from the cache (or from an older store snapshot)
+            // must be shipped back once the store returns; without this a
+            // detached restart keeps them in memory but never publishes them
+            // unless new traffic happens to touch the same bucket.
+            dirty.insert(local_key);
         }
     }
 
@@ -377,18 +383,14 @@ async fn prune_usage_windows(
 pub(crate) const ROLLUP_RETAIN_HOURS: u64 = 48;
 pub(crate) const ROLLUP_RETAIN_DAYS: u64 = 400;
 
-/// Split a local rollup key (`token SEP bucket SEP model`). The model may
-/// itself contain the separator only never — ids and model names have no
-/// unit separators — so exactly three parts.
+/// Split a local rollup key (`token SEP bucket SEP model`). `splitn(3)` keeps
+/// the model intact even if a client-supplied model name contains the separator.
 pub(crate) fn split_rollup_key(key: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = key.split(ROLLUP_SEP);
+    let mut parts = key.splitn(3, ROLLUP_SEP);
     let (Some(token), Some(bucket), Some(model)) = (parts.next(), parts.next(), parts.next())
     else {
         return None;
     };
-    if parts.next().is_some() {
-        return None;
-    }
     Some((token, bucket, model))
 }
 
@@ -406,13 +408,15 @@ pub(crate) fn rollup_expired(bucket: &str, hour_cutoff: &str, day_cutoff: &str) 
 async fn prune_rollups(balancer: &Balancer, store: &store::Store, node: &str) {
     let hour_cutoff = utc_hour_at(ROLLUP_RETAIN_HOURS);
     let day_cutoff = utc_day_at(ROLLUP_RETAIN_DAYS);
+    // Parse_rollup_key returns the node's key slug, not the display name.
+    let node_key = store::entity_key("", node);
     let stale: Vec<String> = store
         .snapshot()
         .rollup
         .keys()
         .filter_map(|key| {
             let (key_node, _, bucket, _) = store::parse_rollup_key(key)?;
-            (key_node == node && rollup_expired(bucket, &hour_cutoff, &day_cutoff))
+            (key_node == node_key && rollup_expired(bucket, &hour_cutoff, &day_cutoff))
                 .then(|| key.clone())
         })
         .collect();
@@ -424,7 +428,7 @@ async fn prune_rollups(balancer: &Balancer, store: &store::Store, node: &str) {
     let mut local = balancer.rollup_local.write().unwrap();
     local.retain(|key, _| match split_rollup_key(key) {
         Some((_, bucket, _)) => !rollup_expired(bucket, &hour_cutoff, &day_cutoff),
-        None => true,
+        None => false,
     });
 }
 
@@ -551,9 +555,18 @@ pub(crate) async fn token_usage_api(
         })
         .collect();
     rows.sort_by(|a, b| b["tokens"].as_u64().cmp(&a["tokens"].as_u64()));
-    let prompt: u64 = rows.iter().filter_map(|r| r["prompt"].as_u64()).sum();
-    let completion: u64 = rows.iter().filter_map(|r| r["completion"].as_u64()).sum();
-    let requests: u64 = rows.iter().filter_map(|r| r["requests"].as_u64()).sum();
+    let prompt = rows
+        .iter()
+        .filter_map(|r| r["prompt"].as_u64())
+        .fold(0u64, u64::saturating_add);
+    let completion = rows
+        .iter()
+        .filter_map(|r| r["completion"].as_u64())
+        .fold(0u64, u64::saturating_add);
+    let requests = rows
+        .iter()
+        .filter_map(|r| r["requests"].as_u64())
+        .fold(0u64, u64::saturating_add);
     axum::Json(json!({
         "ok": true,
         "store": true,

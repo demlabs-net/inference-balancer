@@ -120,7 +120,7 @@ pub(crate) struct Store {
     instance: String,
     /// Release requests from dropped lane guards, drained by a worker (a Drop
     /// cannot await); retried until the store takes them.
-    lane_releases: Mutex<Vec<(String, String)>>,
+    lane_releases: Mutex<Vec<(String, String, String)>>,
     lane_release_notify: Arc<tokio::sync::Notify>,
     inner: Arc<Inner>,
     tx: tokio::sync::watch::Sender<Snapshot>,
@@ -153,7 +153,8 @@ impl Store {
         let bucket = section.bucket.clone();
         let lanes_bucket = format!("{bucket}-lanes");
         let replicas = section.replicas.unwrap_or(3).max(1);
-        let instance = format!("{}-{}", node_id(&section), random_suffix());
+        let node = node_id(&section);
+        let instance = format!("{}-{}", node, random_suffix());
 
         let mut snapshot = Snapshot::default();
         // A previous snapshot first: if every server is unreachable right now
@@ -186,9 +187,15 @@ impl Store {
             };
         if let Some(kv) = kv_handle.as_ref() {
             let empty = match snapshot_from_kv(kv).await {
-                Ok(loaded) => {
+                Ok(mut loaded) => {
                     let empty = loaded.backends.is_empty() && loaded.settings.auth_mode.is_none();
                     if !empty {
+                        // Carry forward accounting cached while detached: KV
+                        // holds the last published totals, the cache holds the
+                        // increments accumulated during the outage. Keep the
+                        // richer own-node row so a restart after recovery does
+                        // not shrink quotas/statistics/billing.
+                        merge_cached_accounting(&mut loaded, &snapshot, &node);
                         snapshot = loaded;
                     }
                     empty
@@ -765,6 +772,38 @@ impl Store {
                     continue;
                 }
             };
+            // Reconcile from the bucket before following it: LastPerSubject
+            // only replays keys that currently exist, so a token/user/backend
+            // deleted (or the bucket recreated) while this node was detached
+            // would otherwise linger in the cached snapshot forever. Replace
+            // the snapshot wholesale when the bucket has state; an empty bucket
+            // keeps the cached fleet state.
+            match snapshot_from_kv(&kv).await {
+                Ok(fresh) => {
+                    let non_empty = !fresh.backends.is_empty()
+                        || !fresh.tokens.is_empty()
+                        || !fresh.users.is_empty()
+                        || fresh.settings.auth_mode.is_some()
+                        || fresh.settings.poll_interval_s.is_some();
+                    if non_empty {
+                        {
+                            let mut snapshot = self.inner.snapshot.write().unwrap();
+                            *snapshot = fresh;
+                            let mut status = self.inner.status.write().unwrap();
+                            status.backends = snapshot.backends.len();
+                            status.users = snapshot.users.len();
+                            status.tokens = snapshot.tokens.len();
+                        }
+                        self.publish();
+                    }
+                }
+                Err(err) => {
+                    self.set_error(format!("reconcile: {err}"));
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+            }
             match kv.watch_many_with_history([">"]).await {
                 Ok(mut watch) => {
                     backoff = Duration::from_millis(500);
@@ -867,13 +906,47 @@ impl Store {
                 .insert(format!("{}{key}", usage_prefix_for_node(node)), *value);
         }
         for (key, row) in rollups {
-            snapshot.rollup.insert(
-                format!("{}{key}", rollup_prefix_for_node(node)),
-                row.clone(),
-            );
+            // Local keys are `token SEP bucket SEP model`; the cached snapshot
+            // must carry the dotted KV key format, otherwise the startup seed
+            // (parse_rollup_key) drops every outage rollup.
+            let Some((token, bucket, model)) = crate::usage::split_rollup_key(key) else {
+                continue;
+            };
+            snapshot
+                .rollup
+                .insert(rollup_key(node, token, bucket, model), row.clone());
         }
         if let Err(err) = save_cache(path, &snapshot) {
             eprintln!("[balancer] store: accounting cache write failed: {err:#}");
+        }
+    }
+}
+
+/// Merge this node's cached usage/rollup rows into a freshly loaded KV snapshot
+/// (max per key, same rule as `seed_usage_from_snapshot`). Only own-node keys
+/// are taken from the cache: other nodes' rows in the cache can be stale and KV
+/// is authoritative for them.
+fn merge_cached_accounting(fresh: &mut Snapshot, cached: &Snapshot, node: &str) {
+    let usage_prefix = usage_prefix_for_node(node);
+    for (key, value) in &cached.usage {
+        if !key.starts_with(&usage_prefix) {
+            continue;
+        }
+        let entry = fresh.usage.entry(key.clone()).or_default();
+        if (value.tokens(), value.requests) > (entry.tokens(), entry.requests) {
+            *entry = *value;
+        }
+    }
+    let rollup_prefix = rollup_prefix_for_node(node);
+    for (key, row) in &cached.rollup {
+        if !key.starts_with(&rollup_prefix) || parse_rollup_key(key).is_none() {
+            continue;
+        }
+        let entry = fresh.rollup.entry(key.clone()).or_default();
+        if (row.usage.tokens(), row.usage.requests)
+            > (entry.usage.tokens(), entry.usage.requests)
+        {
+            *entry = row.clone();
         }
     }
 }
@@ -1124,5 +1197,55 @@ mod tests {
         assert_eq!(loaded.backends.len(), 1);
         assert_eq!(loaded.settings.poll_interval_s, Some(1.5));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cached_outage_accounting_wins_over_older_kv_rows() {
+        let usage = |requests, prompt| Usage {
+            prompt,
+            completion: 0,
+            requests,
+            cached: 0,
+            reasoning: 0,
+        };
+        let rollup = |requests, prompt| Rollup {
+            model: "m1".to_string(),
+            user: None,
+            usage: usage(requests, prompt),
+        };
+        let mut fresh = Snapshot::default();
+        fresh
+            .usage
+            .insert("usage.zeus.tok.2026-12-30".into(), usage(1, 10));
+        fresh.rollup.insert(
+            "rollup.zeus.tok.2026-12-30.m1".into(),
+            rollup(1, 10),
+        );
+        fresh
+            .usage
+            .insert("usage.atlant.other.2026-12-30".into(), usage(9, 90));
+        let mut cached = Snapshot::default();
+        cached
+            .usage
+            .insert("usage.zeus.tok.2026-12-30".into(), usage(3, 30));
+        cached.rollup.insert(
+            "rollup.zeus.tok.2026-12-30.m1".into(),
+            rollup(4, 40),
+        );
+        // A legacy malformed key produced by the old cache writer must not
+        // poison the snapshot.
+        cached.rollup.insert(
+            "rollup.zeus.tok\u{1f}2026-12-30\u{1f}m1".into(),
+            rollup(99, 990),
+        );
+        // Other nodes' cached rows are stale by definition: KV wins.
+        cached
+            .usage
+            .insert("usage.atlant.other.2026-12-30".into(), usage(99, 990));
+        merge_cached_accounting(&mut fresh, &cached, "zeus");
+        assert_eq!(fresh.usage["usage.zeus.tok.2026-12-30"].requests, 3);
+        assert_eq!(fresh.rollup["rollup.zeus.tok.2026-12-30.m1"].usage.requests, 4);
+        assert_eq!(fresh.usage["usage.atlant.other.2026-12-30"].requests, 9);
+        assert!(!fresh.rollup.contains_key("rollup.zeus.tok\u{1f}2026-12-30\u{1f}m1"));
     }
 }

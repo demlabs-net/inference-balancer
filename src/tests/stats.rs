@@ -267,6 +267,18 @@ fn stats_row_user_wins_over_the_tokens_current_owner() {
 }
 
 #[test]
+fn csv_cells_neutralize_formulas_and_quote_control_chars() {
+    assert_eq!(crate::stats::csv_cell("plain"), "plain");
+    assert_eq!(
+        crate::stats::csv_cell("=HYPERLINK(\"x\")"),
+        "\"'=HYPERLINK(\"\"x\"\")\""
+    );
+    assert_eq!(crate::stats::csv_cell("@cmd"), "'@cmd");
+    assert_eq!(crate::stats::csv_cell("a,b"), "\"a,b\"");
+    assert_eq!(crate::stats::csv_cell("a\rb"), "\"a\rb\"");
+}
+
+#[test]
 fn stats_windows_and_group_by_are_normalised() {
     assert_eq!(window_bounds(None), (0, 7));
     assert_eq!(window_bounds(Some("24h")), (24, 0));

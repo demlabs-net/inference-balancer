@@ -233,9 +233,10 @@ impl Balancer {
     /// returns — no request is admitted under an unenforceable fleet cap.
     pub(crate) async fn acquire_one_lane(&self, cap: &LaneCap) -> Option<ModelLaneSlot> {
         if let Some(store) = self.store.as_ref() {
+            let holder = store.new_lane_holder();
             let outcome = tokio::time::timeout(
                 Duration::from_millis(1500),
-                store.acquire_lane(&cap.subject, &cap.pool, cap.cap),
+                store.acquire_lane(&cap.subject, &cap.pool, cap.cap, &holder),
             )
             .await;
             match outcome {
@@ -246,6 +247,7 @@ impl Balancer {
                             store: Arc::clone(store),
                             subject: cap.subject.clone(),
                             pool: cap.pool.clone(),
+                            holder,
                         },
                         freed: Arc::clone(&self.slot_freed),
                     });
@@ -256,7 +258,7 @@ impl Balancer {
                 }
                 Ok(Err(err)) => {
                     self.note_lane_store_error(&err);
-                    self.compensate_lane(store, cap);
+                    self.compensate_lane(store, cap, &holder);
                     if self.hot().lane_store_policy == "closed" {
                         return None;
                     }
@@ -265,7 +267,7 @@ impl Balancer {
                     self.note_lane_store_error(&anyhow::anyhow!(
                         "the lane counter did not answer within 1.5 s"
                     ));
-                    self.compensate_lane(store, cap);
+                    self.compensate_lane(store, cap, &holder);
                     if self.hot().lane_store_policy == "closed" {
                         return None;
                     }
@@ -276,15 +278,16 @@ impl Balancer {
     }
 
     /// A KV increment behind a failed acquire may still have committed (the
-    /// answer was lost, not the write). Send a compensating release: it only
-    /// touches this instance's share and stops at zero, so it is harmless
-    /// when nothing was committed and repairs the phantom lane when it was.
-    fn compensate_lane(&self, store: &Arc<store::Store>, cap: &LaneCap) {
+    /// answer was lost, not the write). Send a compensating release for this
+    /// request's holder id: it is a no-op when nothing was committed and
+    /// removes exactly this lane when it was, never another live request's.
+    fn compensate_lane(&self, store: &Arc<store::Store>, cap: &LaneCap, holder: &str) {
         let store = Arc::clone(store);
         let subject = cap.subject.clone();
         let pool = cap.pool.clone();
+        let holder = holder.to_string();
         tokio::spawn(async move {
-            if let Err(err) = store.release_lane(&subject, &pool).await {
+            if let Err(err) = store.release_lane(&subject, &pool, &holder).await {
                 eprintln!("[balancer] lane: compensating release failed: {err:#}");
             }
         });
@@ -384,6 +387,7 @@ enum LaneSlotKind {
         store: Arc<store::Store>,
         subject: String,
         pool: String,
+        holder: String,
     },
 }
 
@@ -408,10 +412,11 @@ impl Drop for ModelLaneSlot {
                 store,
                 subject,
                 pool,
+                holder,
             } => {
                 // A Drop cannot await; the store's release worker drains the
                 // queue and retries until NATS accepts the decrement.
-                store.queue_lane_release(subject, pool);
+                store.queue_lane_release(subject, pool, holder);
             }
         }
         self.freed.notify_one();

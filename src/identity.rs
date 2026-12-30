@@ -16,32 +16,65 @@ impl Balancer {
     pub(crate) async fn admin_authorized(&self, headers: &HeaderMap) -> bool {
         // With a password configured the admin is password-only: a dashboard
         // token (or no token at all) must not bypass it.
-        if self
-            .hot()
+        let hot = self.hot();
+        let Some(password) = hot
             .admin_password
             .as_deref()
-            .is_none_or(|password| password.is_empty())
-        {
+            .filter(|password| !password.is_empty())
+        else {
             return dashboard_allowed(self, headers);
-        }
+        };
         if let Some(sid) = cookie_value(headers, "inference_admin") {
             let sessions = self.admin_sessions.read().await;
-            if sessions
-                .get(&sid)
-                .is_some_and(|at| at.elapsed() <= ADMIN_SESSION_TTL)
-            {
+            let fingerprint = password_fingerprint(password);
+            if sessions.get(&sid).is_some_and(|(at, fp)| {
+                at.elapsed() <= ADMIN_SESSION_TTL && fp == &fingerprint
+            }) {
                 return true;
             }
         }
-        // A client token flagged `admin` opens the admin with its own key.
+        // A client token flagged `admin` opens the admin with its own key; the
+        // owning user must still exist and be enabled, exactly as in identify().
         if let Some(secret) = client_token(headers) {
-            let tokens = self.tokens.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(token) = tokens.get(&hash_secret(&secret)) {
-                return token.enabled && token.admin;
+            let token = {
+                let tokens = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+                tokens.get(&hash_secret(&secret)).cloned()
+            };
+            if let Some(token) = token {
+                if !token.enabled || !token.admin {
+                    return false;
+                }
+                if let Some(user) = token.user.as_deref() {
+                    let users = self.users.read().unwrap_or_else(|p| p.into_inner());
+                    return users.get(user).is_some_and(|row| row.enabled);
+                }
+                return true;
             }
         }
         false
     }
+
+    /// Sensitive read endpoints used by admin tabs (statistics, billing): a
+    /// configured dashboard token still grants access, but the open-dashboard
+    /// fallback (no dashboard_token) must not bypass an admin_password. With
+    /// neither secret configured the dashboard remains open, as before.
+    pub(crate) async fn admin_or_dashboard_authorized(&self, headers: &HeaderMap) -> bool {
+        let dashboard_configured = self
+            .hot()
+            .dashboard_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty());
+        if dashboard_configured && dashboard_allowed(self, headers) {
+            return true;
+        }
+        self.admin_authorized(headers).await
+    }
+}
+
+/// Sessions are bound to the password that created them: rotating the fleet
+/// admin_password invalidates every cookie issued for the previous one.
+pub(crate) fn password_fingerprint(password: &str) -> String {
+    hex(&Sha256::digest(password.as_bytes()))
 }
 
 /// Compare through SHA-256 so the comparison does not leak the token length; the value itself is

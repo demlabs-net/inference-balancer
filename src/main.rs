@@ -170,9 +170,12 @@ async fn main() -> anyhow::Result<()> {
                     );
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
-                Err(err) => eprintln!(
-                    "[balancer] store: {err:#}; starting from {config_path} (changes will be local)"
-                ),
+                Err(err) => {
+                    eprintln!(
+                        "[balancer] store: {err:#}; starting from {config_path} (changes will be local)"
+                    );
+                    break;
+                }
             }
         }
     }

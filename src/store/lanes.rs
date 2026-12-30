@@ -2,6 +2,8 @@
 
 use super::*;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// Fleet-wide lane counters live in their own bucket (`<bucket>-lanes`):
 /// every acquire/release is a CAS update there, so the cap is one counter for
 /// the whole fleet, not one per balancer.
@@ -82,11 +84,31 @@ impl Store {
 
 impl Store {
     // ── fleet-wide lane counters ─────────────────────────────────────────
-    /// Take one lane of a fleet-wide counter; `false` means the cap is full.
-    /// The update is a KV compare-and-swap, so two balancers cannot both slip
-    /// a lane in over the cap. The counter value holds a per-instance map, so a
-    /// crashed balancer's share can be released by the sweeper.
-    pub async fn acquire_lane(&self, subject: &str, pool: &str, cap: u32) -> anyhow::Result<bool> {
+    /// A fresh unique holder id for one lane acquisition. Counter values keep
+    /// one entry per holder instead of one per process: a release (including a
+    /// compensating release after an ambiguous timeout) can then remove exactly
+    /// the lane it took and never another live request's lane of the same
+    /// instance.
+    pub(crate) fn new_lane_holder(&self) -> String {
+        static LANE_HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
+        format!(
+            "{}|{}",
+            self.instance,
+            LANE_HOLDER_SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Take one lane of a fleet-wide counter under the unique `holder` id;
+    /// `false` means the cap is full. The update is a KV compare-and-swap, so
+    /// two balancers cannot both slip a lane in over the cap. A crashed
+    /// balancer's holders are released by the sweeper via the instance prefix.
+    pub async fn acquire_lane(
+        &self,
+        subject: &str,
+        pool: &str,
+        cap: u32,
+        holder: &str,
+    ) -> anyhow::Result<bool> {
         let key = lane_counter_key(subject, pool);
         for _ in 0..LANE_CAS_ATTEMPTS {
             let entry = self
@@ -112,7 +134,7 @@ impl Store {
             counter.subject = subject.to_string();
             counter.pool = pool.to_string();
             counter.updated = unix_seconds();
-            *counter.counts.entry(self.instance.clone()).or_insert(0) += 1;
+            counter.counts.insert(holder.to_string(), 1);
             let value = bytes::Bytes::from(serde_json::to_vec(&counter)?);
             let result: anyhow::Result<()> = match revision {
                 Some(revision) => self
@@ -144,8 +166,15 @@ impl Store {
         Err(anyhow!("lane counter {key} stays contended"))
     }
 
-    /// Give one lane back (CAS decrement of this instance's share).
-    pub async fn release_lane(&self, subject: &str, pool: &str) -> anyhow::Result<()> {
+    /// Give one lane back (CAS removal of the exact `holder` entry). Releasing
+    /// an unknown holder — e.g. compensation for an acquire that never
+    /// committed — is a no-op.
+    pub async fn release_lane(
+        &self,
+        subject: &str,
+        pool: &str,
+        holder: &str,
+    ) -> anyhow::Result<()> {
         let key = lane_counter_key(subject, pool);
         for _ in 0..LANE_CAS_ATTEMPTS {
             let Some(entry) = self
@@ -162,13 +191,8 @@ impl Store {
             }
             let mut counter: LaneCounter =
                 serde_json::from_slice(&entry.value).context("lane release: parse")?;
-            let Some(count) = counter.counts.get_mut(&self.instance) else {
+            if counter.counts.remove(holder).is_none() {
                 return Ok(());
-            };
-            if *count > 1 {
-                *count -= 1;
-            } else {
-                counter.counts.remove(&self.instance);
             }
             counter.updated = unix_seconds();
             let value = bytes::Bytes::from(serde_json::to_vec(&counter)?);
@@ -193,9 +217,9 @@ impl Store {
     }
 
     /// Enqueue a release from `ModelLaneSlot::drop`, which cannot await.
-    pub fn queue_lane_release(&self, subject: &str, pool: &str) {
+    pub fn queue_lane_release(&self, subject: &str, pool: &str, holder: &str) {
         if let Ok(mut queue) = self.lane_releases.lock() {
-            queue.push((subject.to_string(), pool.to_string()));
+            queue.push((subject.to_string(), pool.to_string(), holder.to_string()));
         }
         self.lane_release_notify.notify_one();
     }
@@ -211,12 +235,12 @@ impl Store {
                 .unwrap_or_default();
             if !batch.is_empty() {
                 let mut failed = Vec::new();
-                for (subject, pool) in batch {
-                    if let Err(err) = self.release_lane(&subject, &pool).await {
+                for (subject, pool, holder) in batch {
+                    if let Err(err) = self.release_lane(&subject, &pool, &holder).await {
                         eprintln!(
                             "[balancer] store: lane release {subject}/{pool} failed: {err:#}"
                         );
-                        failed.push((subject, pool));
+                        failed.push((subject, pool, holder));
                     }
                 }
                 if !failed.is_empty() {
@@ -249,7 +273,9 @@ impl Store {
     pub(super) async fn lane_heartbeat_loop(self: Arc<Self>) {
         let mut last_error: Option<std::time::Instant> = None;
         loop {
-            tokio::time::sleep(LANE_HEARTBEAT_EVERY).await;
+            // Heartbeat before the first sleep: an instance that takes lanes
+            // immediately after boot must already have an hb key, else a crash
+            // before the first tick leaves unowned counters no sweeper claims.
             match self.heartbeat_lane_instance().await {
                 Ok(()) => last_error = None,
                 Err(err) => {
@@ -262,6 +288,7 @@ impl Store {
                     }
                 }
             }
+            tokio::time::sleep(LANE_HEARTBEAT_EVERY).await;
         }
     }
 
@@ -352,6 +379,31 @@ impl Store {
             return Ok(());
         }
         for (heartbeat_key, instance) in stale {
+            // Re-read right before removing: a partitioned node whose
+            // heartbeat resumed while we scanned must not lose its live lanes.
+            let still_stale = {
+                let timestamp = unix_seconds();
+                match self.lanes_bucket().await?.entry(&heartbeat_key).await? {
+                    Some(entry)
+                        if matches!(
+                            entry.operation,
+                            async_nats::jetstream::kv::Operation::Put
+                        ) =>
+                    {
+                        serde_json::from_slice::<LaneHeartbeat>(&entry.value)
+                            .map(|heartbeat| {
+                                heartbeat.instance == instance
+                                    && timestamp.saturating_sub(heartbeat.ts)
+                                        > LANE_DEAD_INSTANCE_S
+                            })
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            };
+            if !still_stale {
+                continue;
+            }
             self.remove_instance_lanes(&instance).await?;
             let _ = self.lanes_bucket().await?.delete(&heartbeat_key).await;
             eprintln!("[balancer] store: released the lanes of dead instance {instance}");
@@ -383,7 +435,14 @@ impl Store {
                 let Ok(mut counter) = serde_json::from_slice::<LaneCounter>(&entry.value) else {
                     break;
                 };
-                if counter.counts.remove(instance).is_none() {
+                // New counters key each lane by `<instance>|<seq>`; legacy
+                // entries (from an older binary) are keyed by the instance id.
+                let prefix = format!("{instance}|");
+                let before = counter.counts.len();
+                counter
+                    .counts
+                    .retain(|holder, _| holder != instance && !holder.starts_with(&prefix));
+                if counter.counts.len() == before {
                     break;
                 }
                 counter.updated = unix_seconds();

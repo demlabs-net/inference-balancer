@@ -268,16 +268,21 @@ pub(crate) fn validate_config(cfg: &Config) -> Vec<String> {
             errors.push("admin_password must be empty (off) or 4..200 characters".to_string());
         }
     }
-    for (label, value) in [
-        ("poll_interval_s", cfg.poll_interval_s),
-        ("stick_ttl_s", cfg.stick_ttl_s),
-        ("connect_timeout_s", cfg.connect_timeout_s),
-        ("read_timeout_s", cfg.read_timeout_s),
-        ("down_cooldown_s", cfg.down_cooldown_s),
-        ("queue_timeout_s", cfg.queue_timeout_s),
+    for (label, value, max) in [
+        ("poll_interval_s", cfg.poll_interval_s, 300.0),
+        ("stick_ttl_s", cfg.stick_ttl_s, 30.0 * 86_400.0),
+        ("connect_timeout_s", cfg.connect_timeout_s, 300.0),
+        ("read_timeout_s", cfg.read_timeout_s, 86_400.0),
+        ("down_cooldown_s", cfg.down_cooldown_s, 86_400.0),
+        ("queue_timeout_s", cfg.queue_timeout_s, 86_400.0),
+        ("shutdown_drain_s", cfg.shutdown_drain_s, 86_400.0),
     ] {
         if !value.is_finite() || value < 0.0 {
             errors.push(format!("{label} must be a non-negative number"));
+        } else if value > max {
+            // Duration::from_secs_f64 panics on overflow; reject absurd values
+            // and keep every timeout representable.
+            errors.push(format!("{label} must be at most {max} seconds"));
         }
     }
     // The raw JSON editor bypasses the form's min/max, and a 0.01 s health
@@ -438,6 +443,15 @@ pub(crate) fn redact_config(value: &mut Value) {
             object.insert(key.to_string(), json!("***"));
         }
     }
+    if let Some(store) = object.get_mut("store").and_then(Value::as_object_mut) {
+        if store
+            .get("password")
+            .and_then(Value::as_str)
+            .is_some_and(|secret| !secret.is_empty() && !secret.contains("${"))
+        {
+            store.insert("password".to_string(), json!("***"));
+        }
+    }
     if let Some(backends) = object.get_mut("backends").and_then(Value::as_array_mut) {
         for backend in backends {
             if let Some(map) = backend.as_object_mut() {
@@ -482,6 +496,28 @@ pub(crate) fn restore_secrets(incoming: &mut Value, current: &Value) {
             },
             Some("") => {
                 inc.remove(key);
+            }
+            _ => {}
+        }
+    }
+    let current_store_password = cur
+        .get("store")
+        .and_then(|store| store.get("password"))
+        .and_then(Value::as_str)
+        .filter(|secret| !secret.is_empty())
+        .map(str::to_string);
+    if let Some(store) = inc.get_mut("store").and_then(Value::as_object_mut) {
+        match store.get("password").and_then(Value::as_str) {
+            Some("***") => match current_store_password {
+                Some(secret) => {
+                    store.insert("password".to_string(), json!(secret));
+                }
+                None => {
+                    store.remove("password");
+                }
+            },
+            Some("") => {
+                store.remove("password");
             }
             _ => {}
         }
@@ -654,12 +690,10 @@ pub(crate) fn apply_snapshot_to_cfg(cfg: &mut Config, snapshot: &store::Snapshot
         queue_timeout_s,
         shutdown_drain_s
     );
-    if let Some(value) = &s.admin_password {
-        cfg.admin_password = Some(value.clone());
-    }
-    if let Some(value) = &s.dashboard_token {
-        cfg.dashboard_token = Some(value.clone());
-    }
+    // Store settings are authoritative: an absent secret means it was removed,
+    // not that the bootstrap file's value should resurrect it.
+    cfg.admin_password = s.admin_password.clone();
+    cfg.dashboard_token = s.dashboard_token.clone();
     if let Some(value) = &s.peers {
         cfg.peers = value.clone();
     }

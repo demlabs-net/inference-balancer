@@ -102,7 +102,10 @@ pub(crate) fn compute_user_bills(snapshot: &store::Snapshot, rows: &[StatRow]) -
         .map(|name| {
             let cfg = snapshot.users.get(&name);
             let models = per_user.remove(&name).unwrap_or_default();
-            let used: u64 = models.values().map(|u| u.tokens()).sum();
+            let used: u64 = models
+                .values()
+                .map(|u| u.tokens())
+                .fold(0u64, u64::saturating_add);
             let (plan_name, plan): (&str, Option<&store::Plan>) =
                 match effective_plan(pricing, cfg.and_then(|u| u.plan.as_deref())) {
                     Some((name, plan)) => (name, Some(plan)),
@@ -120,7 +123,7 @@ pub(crate) fn compute_user_bills(snapshot: &store::Snapshot, rows: &[StatRow]) -
                     let inside = remaining.min(tokens);
                     remaining -= inside;
                     let overage = tokens - inside;
-                    overage_used += overage;
+                    overage_used = overage_used.saturating_add(overage);
                     let rate =
                         plan.and_then(|p| p.overage.get(model).or_else(|| p.overage.get("*")));
                     let cost = match rate {
@@ -192,8 +195,8 @@ pub(crate) async fn billing_api(
     headers: HeaderMap,
 ) -> Response {
     // The admin Price list tab calls this with the admin session cookie, the
-    // dashboard with its token — either principal is fine.
-    if !dashboard_allowed(&balancer, &headers) && !balancer.admin_authorized(&headers).await {
+    // dashboard with its configured token — either principal is fine.
+    if !balancer.admin_or_dashboard_authorized(&headers).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Some(store) = balancer.store.as_ref() else {
@@ -234,7 +237,13 @@ pub(crate) async fn billing_api(
         model: None,
     };
     let rows = collect_stat_rows(&snapshot, &own, &node, &filter);
-    let mut bills = compute_user_bills(&snapshot, &rows);
+    // A future month has no usage and must not bill configured subscribers
+    // their flat base price yet (the ledger has nothing for it anyway).
+    let mut bills = if month.as_str() > utc_month().as_str() {
+        Vec::new()
+    } else {
+        compute_user_bills(&snapshot, &rows)
+    };
     bills.sort_by(|a, b| {
         b.total
             .partial_cmp(&a.total)

@@ -127,8 +127,8 @@ pub(crate) async fn admin_login(
     {
         let mut sessions = balancer.admin_sessions.write().await;
         let now = Instant::now();
-        sessions.retain(|_, at| now.duration_since(*at) <= ADMIN_SESSION_TTL);
-        sessions.insert(sid.clone(), now);
+        sessions.retain(|_, (at, _)| now.duration_since(*at) <= ADMIN_SESSION_TTL);
+        sessions.insert(sid.clone(), (now, password_fingerprint(expected)));
     }
     balancer.audit("login", json!({"ok": true}));
     Response::builder()
@@ -209,7 +209,7 @@ pub(crate) async fn admin_state(
         }));
     }
     let token_required = balancer
-        .cfg
+        .hot()
         .dashboard_token
         .as_deref()
         .is_some_and(|t| !t.is_empty());
@@ -317,12 +317,24 @@ pub(crate) async fn admin_store(
         return axum::Json(json!({"ok": true, "enabled": false})).into_response();
     };
     let snapshot = store.snapshot();
+    let mut settings = serde_json::to_value(&snapshot.settings).unwrap_or(Value::Null);
+    if let Some(map) = settings.as_object_mut() {
+        for key in ["admin_password", "dashboard_token"] {
+            if map
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|secret| !secret.is_empty())
+            {
+                map.insert(key.to_string(), json!("***"));
+            }
+        }
+    }
     axum::Json(json!({
         "ok": true,
         "enabled": true,
         "status": store.status(),
         "backends": snapshot.backend_order(),
-        "settings": snapshot.settings,
+        "settings": settings,
     }))
     .into_response()
 }
@@ -360,7 +372,7 @@ pub(crate) async fn admin_diagnostics(
         "config_exists": balancer.config_path.exists(),
         "backups": list_backups(&balancer.config_path).len(),
         "admin_password_set": balancer
-            .cfg
+            .hot()
             .admin_password
             .as_deref()
             .is_some_and(|password| !password.is_empty()),
