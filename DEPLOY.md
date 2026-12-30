@@ -62,8 +62,11 @@ ssh naeper@zeus.local 'sudo install -m 755 /tmp/inference-balancer.new /opt/zeus
     --env-file /etc/zeus-balancer.env \
     -v /opt/zeus-balancer/config.json:/etc/inference-balancer/config.json:ro \
     -v /opt/zeus-balancer/state:/var/lib/inference-balancer \
+    -v /run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf:ro \
     inference-balancer:local'
 
+# Docker snapshots the container's /etc/resolv.conf at creation; mount the host's
+# systemd-resolved stub read-only so DNS changes (and the LAN demlabs zone) apply live.
 # ARM64 для Mac Studio собирается кросс-компиляцией на zeus/локальном x86:
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
   cargo build --release --target aarch64-unknown-linux-gnu
