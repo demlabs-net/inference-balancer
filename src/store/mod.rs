@@ -484,6 +484,16 @@ impl Store {
         Ok(rev)
     }
 
+    /// CAS mutation of one backend (e.g. the enable switch) so a concurrent
+    /// config save cannot lose the change and vice versa.
+    pub async fn update_backend<F>(&self, name: &str, mutate: F) -> anyhow::Result<Option<u64>>
+    where
+        F: FnMut(&mut BackendCfg),
+    {
+        self.cas_update::<BackendCfg, F>(&backend_key(name), None, mutate)
+            .await
+    }
+
     pub async fn delete_backend(&self, name: &str) -> anyhow::Result<()> {
         let key = backend_key(name);
         match self.bucket().await?.delete(key).await {
@@ -503,15 +513,87 @@ impl Store {
         }
     }
 
-    pub async fn put_settings(&self, settings: &Settings) -> anyhow::Result<u64> {
-        let value = serde_json::to_vec(settings)?;
-        let rev = self
-            .bucket()
+    /// Compare-and-swap read-modify-write on one KV JSON object. Two admins
+    /// (or two nodes) changing different fields of the same document can no
+    /// longer lose each other's update: the loser re-reads and re-applies its
+    /// mutation on the fresh revision. Returns `None` when `create` is false
+    /// and the key does not exist.
+    async fn cas_update<T, F>(
+        &self,
+        key: &str,
+        initial: Option<T>,
+        mut mutate: F,
+    ) -> anyhow::Result<Option<u64>>
+    where
+        T: Clone + serde::de::DeserializeOwned + Serialize,
+        F: FnMut(&mut T),
+    {
+        for _ in 0..LANE_CAS_ATTEMPTS {
+            let kv = self.bucket().await?;
+            let entry = kv.entry(key).await.context("store: read for update")?;
+            let (mut value, revision) = match entry.filter(|entry| {
+                matches!(entry.operation, async_nats::jetstream::kv::Operation::Put)
+            }) {
+                Some(entry) => (
+                    serde_json::from_slice::<T>(&entry.value)
+                        .with_context(|| format!("store: parse {key}"))?,
+                    Some(entry.revision),
+                ),
+                None => match initial.as_ref() {
+                    Some(value) => (value.clone(), None),
+                    None => return Ok(None),
+                },
+            };
+            mutate(&mut value);
+            let payload = bytes::Bytes::from(serde_json::to_vec(&value)?);
+            let result: Result<u64, String> = match revision {
+                Some(revision) => kv
+                    .update(key, payload, revision)
+                    .await
+                    .map_err(|err| format!("{err:#}")),
+                None => kv
+                    .create(key, payload)
+                    .await
+                    .map_err(|err| format!("{err:#}")),
+            };
+            match result {
+                Ok(revision) => return Ok(Some(revision)),
+                Err(text) if cas_conflict(&text) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(text) => return Err(anyhow!("{text}")).context("store: cas update"),
+            }
+        }
+        Err(anyhow!("store: {key} stays contended"))
+    }
+
+    /// CAS mutation of the shared settings document (create when missing).
+    pub async fn update_settings<F>(&self, mutate: F) -> anyhow::Result<u64>
+    where
+        F: FnMut(&mut Settings),
+    {
+        self.cas_update::<Settings, F>(KEY_SETTINGS, Some(Settings::default()), mutate)
             .await?
-            .put(KEY_SETTINGS, bytes::Bytes::from(value))
+            .ok_or_else(|| anyhow!("settings disappeared"))
+    }
+
+    /// CAS mutation of one user; `None` means the user does not exist.
+    pub async fn update_user<F>(&self, name: &str, mutate: F) -> anyhow::Result<Option<u64>>
+    where
+        F: FnMut(&mut UserCfg),
+    {
+        self.cas_update::<UserCfg, F>(&user_key(name), None, mutate)
             .await
-            .context("store: put settings")?;
-        Ok(rev)
+    }
+
+    /// CAS mutation of one token; `None` means the token does not exist.
+    pub async fn update_token<F>(&self, id: &str, mutate: F) -> anyhow::Result<Option<u64>>
+    where
+        F: FnMut(&mut TokenCfg),
+    {
+        self.cas_update::<TokenCfg, F>(&token_key(id), None, mutate)
+            .await
     }
 
     /// Create or replace a user.
@@ -575,7 +657,7 @@ impl Store {
         self.bucket()
             .await?
             .put(
-                rollup_key(node, token, bucket, model),
+                rollup_key(node, token, bucket, model, rollup.user.as_deref()),
                 bytes::Bytes::from(value),
             )
             .await
@@ -598,6 +680,25 @@ impl Store {
             .put(KEY_PRICING, bytes::Bytes::from(value))
             .await
             .context("store: put pricing")
+    }
+
+    /// Freeze the billing terms of one closed month (`billing.<YYYY-MM>`).
+    /// First writer wins in practice: both balancers compute the same terms at
+    /// the month boundary; a second put is identical and apply_entry no-ops.
+    pub async fn put_billing_month(
+        &self,
+        month: &str,
+        frozen: &BillingMonth,
+    ) -> anyhow::Result<u64> {
+        let value = serde_json::to_vec(frozen)?;
+        self.bucket()
+            .await?
+            .put(
+                format!("{KEY_BILLING_PREFIX}{month}"),
+                bytes::Bytes::from(value),
+            )
+            .await
+            .context("store: put billing month")
     }
 
     /// Per-node board: `board.<node>.<name>`. The node id is slugged, the board
@@ -727,20 +828,27 @@ impl Store {
                 writes += 1;
             }
         }
-        let mut settings = settings_from_config(cfg);
+        let base = settings_from_config(cfg);
         // Host/fleet-only settings the admin config editor does not carry:
         // keep whatever the bucket already says instead of wiping it.
-        settings.auth_mode = current.settings.auth_mode.clone();
-        settings.trust_forwarded_for = current.settings.trust_forwarded_for;
-        settings.dashboard_default = current.settings.dashboard_default.clone();
-        settings.model_lanes = current.settings.model_lanes.clone();
-        settings.model_lanes_default = current.settings.model_lanes_default;
-        settings.model_lanes_total = current.settings.model_lanes_total.clone();
-        settings.model_lanes_total_default = current.settings.model_lanes_total_default;
-        settings.lane_store_policy = current.settings.lane_store_policy.clone();
-        let changed = serde_json::to_value(&settings)? != serde_json::to_value(&current.settings)?;
+        let build = |cur: &Settings| -> Settings {
+            let mut settings = base.clone();
+            settings.auth_mode = cur.auth_mode.clone();
+            settings.trust_forwarded_for = cur.trust_forwarded_for;
+            settings.dashboard_default = cur.dashboard_default.clone();
+            settings.model_lanes = cur.model_lanes.clone();
+            settings.model_lanes_default = cur.model_lanes_default;
+            settings.model_lanes_total = cur.model_lanes_total.clone();
+            settings.model_lanes_total_default = cur.model_lanes_total_default;
+            settings.lane_store_policy = cur.lane_store_policy.clone();
+            settings
+        };
+        let desired = build(&current.settings);
+        let changed = serde_json::to_value(&desired)? != serde_json::to_value(&current.settings)?;
         if changed {
-            self.put_settings(&settings).await?;
+            // CAS: preserve fields another admin changed concurrently instead
+            // of writing a stale settings document over them.
+            self.update_settings(|cur| *cur = build(cur)).await?;
             writes += 1;
         }
         Ok(writes)
@@ -906,15 +1014,16 @@ impl Store {
                 .insert(format!("{}{key}", usage_prefix_for_node(node)), *value);
         }
         for (key, row) in rollups {
-            // Local keys are `token SEP bucket SEP model`; the cached snapshot
-            // must carry the dotted KV key format, otherwise the startup seed
-            // (parse_rollup_key) drops every outage rollup.
-            let Some((token, bucket, model)) = crate::usage::split_rollup_key(key) else {
+            // Local keys are `token SEP bucket SEP model USR user`; the cached
+            // snapshot must carry the dotted KV key format, otherwise the
+            // startup seed (parse_rollup_key) drops every outage rollup.
+            let Some((token, bucket, model, _)) = crate::usage::split_rollup_key_full(key) else {
                 continue;
             };
-            snapshot
-                .rollup
-                .insert(rollup_key(node, token, bucket, model), row.clone());
+            snapshot.rollup.insert(
+                rollup_key(node, token, bucket, model, row.user.as_deref()),
+                row.clone(),
+            );
         }
         if let Err(err) = save_cache(path, &snapshot) {
             eprintln!("[balancer] store: accounting cache write failed: {err:#}");
@@ -1197,6 +1306,28 @@ mod tests {
         assert_eq!(loaded.backends.len(), 1);
         assert_eq!(loaded.settings.poll_interval_s, Some(1.5));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn billing_snapshot_keys_apply_and_remove() {
+        let mut snapshot = Snapshot::default();
+        let frozen = BillingMonth {
+            pricing: None,
+            users: BTreeMap::from([(
+                "alice".to_string(),
+                BillingUser {
+                    display: Some("Alice".to_string()),
+                    commercial: Some(true),
+                    plan: Some("start".to_string()),
+                },
+            )]),
+        };
+        let encoded = serde_json::to_vec(&frozen).unwrap();
+        assert!(apply_entry(&mut snapshot, "billing.2026-11", &encoded));
+        assert_eq!(snapshot.billing["2026-11"], frozen);
+        assert!(!apply_entry(&mut snapshot, "billing.2026-11", &encoded));
+        assert!(remove_entry(&mut snapshot, "billing.2026-11"));
+        assert!(!snapshot.billing.contains_key("2026-11"));
     }
 
     #[test]

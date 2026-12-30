@@ -256,3 +256,71 @@ fn idle_configured_users_still_carry_their_flat_price() {
     );
     assert!((by_user["mgmt"].total - 0.0).abs() < 1e-9);
 }
+
+#[test]
+fn month_helpers_cover_previous_month_and_retention() {
+    assert_eq!(prev_month("2026-01"), "2025-12");
+    assert_eq!(prev_month("2026-12"), "2026-11");
+    assert!(month_within_retention("2026-12", "2025-11-25"));
+    assert!(month_within_retention("2025-12", "2025-11-25"));
+    // November 2025 starts before the 2025-11-25 cutoff: partial, reject.
+    assert!(!month_within_retention("2025-11", "2025-11-25"));
+    assert!(!month_within_retention("2025-10", "2025-11-25"));
+}
+
+#[test]
+fn frozen_month_terms_win_over_later_price_and_plan_changes() {
+    let mut snapshot = priced_snapshot();
+    // Freeze November with the original plan (1000 flat, 1M included).
+    let frozen = billing_month_from_snapshot(&snapshot);
+    snapshot.billing.insert("2026-11".to_string(), frozen);
+    // December: prices doubled and the user's plan changed.
+    snapshot
+        .pricing
+        .as_mut()
+        .unwrap()
+        .plans
+        .get_mut("start")
+        .unwrap()
+        .price = 2000.0;
+    snapshot.users.insert(
+        "sales-1".to_string(),
+        user_cfg("sales-1", true, Some("default")),
+    );
+    let rows = vec![row("sales-1", "b-model", 300, 200, 0, 0)];
+
+    let frozen_month = &snapshot.billing["2026-11"];
+    let frozen_users: BTreeMap<String, store::UserCfg> = frozen_month
+        .users
+        .iter()
+        .map(|(name, user)| {
+            (
+                name.clone(),
+                store::UserCfg {
+                    name: name.clone(),
+                    display: user.display.clone(),
+                    commercial: user.commercial,
+                    plan: user.plan.clone(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let old_bill = compute_user_bills_with(
+        frozen_month.pricing.as_ref(),
+        &frozen_users,
+        &rows,
+    );
+    let old = old_bill.iter().find(|b| b.user == "sales-1").unwrap();
+    assert_eq!(old.plan, "start");
+    assert!((old.base - 1000.0).abs() < 1e-9);
+    assert!(old.total < 1000.1);
+
+    // The live (December) computation uses the new price/plan.
+    let live = compute_user_bills(&snapshot, &rows);
+    let now = live.iter().find(|b| b.user == "sales-1").unwrap();
+    assert_eq!(now.plan, "default");
+    assert!(now.total > 0.03, "default plan is pay-as-you-go");
+    assert!(now.base < 1e-9);
+}

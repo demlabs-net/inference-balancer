@@ -17,9 +17,15 @@ const KEY_TOKEN_PREFIX: &str = "token.";
 const KEY_USAGE_PREFIX: &str = "usage.";
 
 /// Time-bucketed usage rollups (ledger v2, the statistics and billing source):
-/// `rollup.<node>.<token>.<bucket>.<model-slug>`, bucket = `2026-12-28` (day)
-/// or `2026-12-28T14` (hour). Each node owns and prunes its own buckets.
+/// `rollup.<node>.<token>.<bucket>.<model-slug>.<user-slug>`, bucket = `2026-12-28`
+/// (day) or `2026-12-28T14` (hour). Each node owns and prunes its own buckets.
 const KEY_ROLLUP_PREFIX: &str = "rollup.";
+
+/// Frozen billing terms for a closed month: `billing.<YYYY-MM>`. Written once
+/// when the month closes (or right before its terms would change) so editing
+/// the price list or a user's plan/commercial flag later cannot rewrite the
+/// already-closed month's bill.
+pub(super) const KEY_BILLING_PREFIX: &str = "billing.";
 
 /// Legacy fleet-wide boards (`dashboard.<name>`). Read once at startup and
 /// copied into each node's own namespace.
@@ -258,12 +264,34 @@ pub(crate) struct PriceList {
     pub plans: BTreeMap<String, Plan>,
 }
 
+/// A user's billing-relevant terms captured in a closed-month snapshot.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct BillingUser {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commercial: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+/// The frozen billing terms of one closed month (price list + user plans).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct BillingMonth {
+    #[serde(default)]
+    pub pricing: Option<PriceList>,
+    #[serde(default)]
+    pub users: BTreeMap<String, BillingUser>,
+}
+
 /// What the fleet agrees on right now.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Snapshot {
     pub settings: Settings,
     /// The price list (`pricing` key), absent until the admin sets one.
     pub pricing: Option<PriceList>,
+    /// Frozen billing terms per closed month (`billing.<YYYY-MM>`).
+    pub billing: BTreeMap<String, BillingMonth>,
     pub backends: BTreeMap<String, BackendCfg>,
     pub users: BTreeMap<String, UserCfg>,
     pub tokens: BTreeMap<String, TokenCfg>,
@@ -382,7 +410,29 @@ pub(crate) fn rollup_prefix_for_node(node: &str) -> String {
     format!("{KEY_ROLLUP_PREFIX}{}.", entity_key("", node))
 }
 
-pub(super) fn rollup_key(node: &str, token: &str, bucket: &str, model: &str) -> String {
+/// Current rollup key: `rollup.<node>.<token>.<bucket>.<model-slug>.<user-slug>`.
+/// The trailing user segment keeps rows booked to different users under the
+/// same token/bucket/model apart (token reassignment mid-day starts a new row).
+pub(crate) fn rollup_key(
+    node: &str,
+    token: &str,
+    bucket: &str,
+    model: &str,
+    user: Option<&str>,
+) -> String {
+    format!(
+        "{KEY_ROLLUP_PREFIX}{}.{}.{}.{}.{}",
+        entity_key("", node),
+        token,
+        bucket,
+        entity_key("", model),
+        entity_key("u_", user.unwrap_or(""))
+    )
+}
+
+/// The pre-attribution four-segment key; only used to delete a legacy row once
+/// its totals have been republished under the current key.
+pub(crate) fn legacy_rollup_key(node: &str, token: &str, bucket: &str, model: &str) -> String {
     format!(
         "{KEY_ROLLUP_PREFIX}{}.{}.{}.{}",
         entity_key("", node),
@@ -392,8 +442,10 @@ pub(super) fn rollup_key(node: &str, token: &str, bucket: &str, model: &str) -> 
     )
 }
 
-/// Split a rollup key into its four segments (node, token, bucket, model slug).
-/// Every segment is dot-free by construction (entity_key slugs dots away).
+/// Split a rollup key into its four identity segments (node, token, bucket,
+/// model slug); the optional trailing user slug of the current format is
+/// ignored here (the booked user lives in the row value). Every segment is
+/// dot-free by construction (entity_key slugs dots away).
 pub(crate) fn parse_rollup_key(key: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = key.strip_prefix(KEY_ROLLUP_PREFIX)?;
     let mut parts = rest.split('.');
@@ -402,10 +454,7 @@ pub(crate) fn parse_rollup_key(key: &str) -> Option<(&str, &str, &str, &str)> {
     else {
         return None;
     };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((node, token, bucket, model))
+    (parts.count() <= 1).then_some((node, token, bucket, model))
 }
 
 pub(super) fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> bool {
@@ -435,6 +484,25 @@ pub(super) fn apply_entry(snapshot: &mut Snapshot, key: &str, value: &[u8]) -> b
                 return false;
             }
         }
+    }
+    if let Some(month) = key.strip_prefix(KEY_BILLING_PREFIX) {
+        if month.is_empty() {
+            return false;
+        }
+        return match serde_json::from_slice::<BillingMonth>(value) {
+            Ok(frozen) => {
+                let same = snapshot
+                    .billing
+                    .get(month)
+                    .is_some_and(|old| old == &frozen);
+                snapshot.billing.insert(month.to_string(), frozen);
+                !same
+            }
+            Err(err) => {
+                eprintln!("[balancer] store: billing snapshot {month} is not valid JSON: {err}");
+                false
+            }
+        };
     }
     if key.starts_with(KEY_BACKEND_PREFIX)
         || key.starts_with(KEY_USER_PREFIX)
@@ -594,6 +662,9 @@ pub(super) fn remove_entry(snapshot: &mut Snapshot, key: &str) -> bool {
         snapshot.pricing = None;
         return true;
     }
+    if let Some(month) = key.strip_prefix(KEY_BILLING_PREFIX) {
+        return snapshot.billing.remove(month).is_some();
+    }
     if key.starts_with(KEY_USAGE_PREFIX) {
         return snapshot.usage.remove(key).is_some();
     }
@@ -744,6 +815,8 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
         #[serde(default)]
         pricing: Option<PriceList>,
         #[serde(default)]
+        billing: BTreeMap<String, BillingMonth>,
+        #[serde(default)]
         backends: BTreeMap<String, BackendCfg>,
         #[serde(default)]
         users: BTreeMap<String, UserCfg>,
@@ -765,6 +838,7 @@ pub(super) fn load_cache(path: &Path) -> Option<Snapshot> {
     Some(Snapshot {
         settings: cached.settings,
         pricing: cached.pricing,
+        billing: cached.billing,
         backends: cached.backends,
         users: cached.users,
         tokens: cached.tokens,
@@ -790,6 +864,8 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
     struct Cached<'a> {
         settings: &'a Settings,
         pricing: Option<&'a PriceList>,
+        #[serde(default)]
+        billing: &'a BTreeMap<String, BillingMonth>,
         backends: &'a BTreeMap<String, BackendCfg>,
         users: &'a BTreeMap<String, UserCfg>,
         tokens: &'a BTreeMap<String, TokenCfg>,
@@ -804,6 +880,7 @@ pub(super) fn save_cache(path: &Path, snapshot: &Snapshot) -> anyhow::Result<()>
     let body = serde_json::to_vec_pretty(&Cached {
         settings: &snapshot.settings,
         pricing: snapshot.pricing.as_ref(),
+        billing: &snapshot.billing,
         backends: &snapshot.backends,
         users: &snapshot.users,
         tokens: &snapshot.tokens,

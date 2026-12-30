@@ -90,6 +90,32 @@ Detached store mode, usage statistics and first billing.
     no longer include an extra bucket and `granularity=day&window=24h` returns
     one day, not seven; future billing months no longer charge base prices;
     own-node rollup comparison uses the same key slug as the ledger publisher.
+- **Third review round (remaining limits closed):**
+  - *Closed-month billing freeze*: the publisher (and any admin edit of the
+    price list / a user's plan or commercial flag) writes `billing.<YYYY-MM>`
+    with the month's price list and user terms before they can change; billing
+    for a closed month reads that frozen snapshot, so later price/plan edits no
+    longer retroactively re-price closed months. Existing months with ledger
+    rows are frozen on the first tick after upgrade. `/api/billing` reports
+    `frozen`, rejects months whose first day is older than the 400-day rollup
+    retention (a 400), validates user plans against the price list, and clamps
+    configured prices/rates to finite values ≤ 1e9.
+  - *Token reassignment attribution*: rollup rows are keyed by a fifth KV
+    segment with the booked user slug (and the local key carries a user
+    suffix), so a token moved to another user mid-day/hour starts a new row
+    instead of billing the new owner's requests to the first user. Pre-existing
+    four-segment rows are migrated on the publisher's first pass (new key
+    written, legacy key deleted).
+  - *Retention / dead-node cleanup*: expired rollup rows are pruned for every
+    node (a decommissioned node no longer keeps its ledger forever), and stale
+    `usage.<node>.<token>.<window>` legacy rows are pruned fleet-wide, not only
+    for the sweeping node.
+  - *Admin CAS*: settings, users, tokens and backend enable switches now use
+    compare-and-swap read-modify-write against the KV revision (`update_settings`,
+    `update_user`, `update_token`, `update_backend`) with retry on a conflict,
+    so two admins/nodes changing different fields of the same document no
+    longer lose each other's edits; `sync_config` preserves concurrently
+    changed host-only settings inside the same CAS loop.
 
 ## 0.3.0 — 2026-12-19
 

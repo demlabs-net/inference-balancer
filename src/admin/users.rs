@@ -228,6 +228,27 @@ pub(crate) async fn admin_users(
     .into_response()
 }
 
+/// Apply an admin create/update body to a user object. Absent fields keep the
+/// stored value (lane map, commercial flag, plan); `null`/empty clears where
+/// documented. Used both for CAS updates of an existing user and for creation.
+fn apply_user_body(user: &mut store::UserCfg, body: &UserBody) {
+    user.display = body.display.clone();
+    user.note = body.note.clone();
+    user.enabled = body.enabled;
+    match &body.model_lanes {
+        None => {}
+        Some(Some(lanes)) if !lanes.is_empty() => user.model_lanes = Some(lanes.clone()),
+        Some(_) => user.model_lanes = None,
+    }
+    if let Some(commercial) = body.commercial {
+        user.commercial = Some(commercial);
+    }
+    if let Some(plan) = &body.plan {
+        let plan = plan.trim();
+        user.plan = (!plan.is_empty()).then(|| plan.to_string());
+    }
+}
+
 pub(crate) async fn admin_user_save(
     State(balancer): State<Arc<Balancer>>,
     _gate: AdminGate,
@@ -244,42 +265,48 @@ pub(crate) async fn admin_user_save(
         )
             .into_response();
     }
-    // Editing an existing user keeps its creation date. The lane map is only
-    // touched when the request carries it: an absent field keeps the stored
-    // map (a plain enable/disable must not wipe the caps), while `null` or an
-    // empty object clears it.
-    let previous = store.snapshot().users.get(&name).cloned();
-    let model_lanes = match body.model_lanes {
-        None => previous.as_ref().and_then(|user| user.model_lanes.clone()),
-        Some(Some(lanes)) if !lanes.is_empty() => Some(lanes),
-        Some(_) => None,
-    };
-    let user = store::UserCfg {
-        name: name.clone(),
-        display: body.display,
-        note: body.note,
-        enabled: body.enabled,
-        model_lanes,
-        commercial: body
-            .commercial
-            .or_else(|| previous.as_ref().and_then(|user| user.commercial)),
-        plan: match body.plan {
-            None => previous.as_ref().and_then(|user| user.plan.clone()),
-            Some(plan) => {
-                let plan = plan.trim().to_string();
-                (!plan.is_empty()).then_some(plan)
+    if let Some(plan) = body.plan.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(pricing) = store.snapshot().pricing.as_ref() {
+            if !pricing.plans.contains_key(plan) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"ok": false, "error": format!("unknown plan '{plan}': it is not in the price list")})),
+                )
+                    .into_response();
             }
-        },
-        created_at: previous
-            .as_ref()
-            .and_then(|user| user.created_at.clone())
-            .or_else(|| Some(utc_day())),
-    };
-    match store.put_user(&user).await {
-        Ok(_) => {
-            balancer.audit("user_saved", json!({"name": name}));
-            axum::Json(json!({"ok": true, "name": user.name})).into_response()
         }
+    }
+    // Freeze the previous month's terms before a plan/commercial change can
+    // overwrite them (the month is already closed).
+    let _ = crate::billing::freeze_closed_month(store).await;
+    let existing = store.snapshot().users.contains_key(&name);
+    let result = if existing {
+        store
+            .update_user(&name, |user| apply_user_body(user, &body))
+            .await
+            .map(|updated| updated.is_some())
+    } else {
+        let mut user = store::UserCfg {
+            name: name.clone(),
+            enabled: body.enabled,
+            created_at: Some(utc_day()),
+            ..Default::default()
+        };
+        apply_user_body(&mut user, &body);
+        user.name = name.clone();
+        user.created_at = Some(utc_day());
+        store.put_user(&user).await.map(|_| true)
+    };
+    match result {
+        Ok(true) => {
+            balancer.audit("user_saved", json!({"name": name}));
+            axum::Json(json!({"ok": true, "name": name})).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "user disappeared while saving"})),
+        )
+            .into_response(),
         Err(err) => store_err(&err),
     }
 }
@@ -292,6 +319,7 @@ pub(crate) async fn admin_user_delete(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("users and tokens need one");
     };
+    let _ = crate::billing::freeze_closed_month(store).await;
     match store.delete_user(&name).await {
         Ok(()) => {
             balancer.audit("user_deleted", json!({"name": name}));
@@ -389,65 +417,71 @@ pub(crate) async fn admin_token_patch(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("users and tokens need one");
     };
-    let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({"ok": false, "error": "unknown token"})),
-        )
-            .into_response();
-    };
-    if let Some(enabled) = body.enabled {
-        token.enabled = enabled;
-    }
-    if let Some(note) = body.note {
-        token.note = Some(note);
-    }
-    if let Some(user) = body.user {
-        if !user.is_empty() && !store.snapshot().users.contains_key(&user) {
+    if let Some(user) = body.user.as_deref() {
+        if !user.is_empty() && !store.snapshot().users.contains_key(user) {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "error": format!("no such user '{user}': create the user first, or leave it unassigned")})),
             )
                 .into_response();
         }
-        token.user = (!user.is_empty()).then_some(user);
     }
-    if let Some(models) = body.models {
-        token.models = models;
-    }
-    if let Some(backends) = body.backends {
-        if let Some(error) = unknown_token_backends(store, &backends) {
+    if let Some(backends) = body.backends.as_ref() {
+        if let Some(error) = unknown_token_backends(store, backends) {
             return (
                 StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "error": error})),
             )
                 .into_response();
         }
-        token.backends = backends;
     }
-    if let Some(value) = body.rpm {
-        token.rpm = (value > 0).then_some(value);
-    }
-    if let Some(value) = body.concurrency {
-        token.concurrency = (value > 0).then_some(value);
-    }
-    if let Some(lanes) = body.model_lanes {
-        token.model_lanes = (!lanes.is_empty()).then_some(lanes);
-    }
-    if let Some(value) = body.daily_tokens {
-        token.daily_tokens = (value > 0).then_some(value);
-    }
-    if let Some(value) = body.monthly_tokens {
-        token.monthly_tokens = (value > 0).then_some(value);
-    }
-    if let Some(admin) = body.admin {
-        token.admin = admin;
-    }
-    match store.put_token(&token).await {
-        Ok(_) => {
-            balancer.audit("token_updated", json!({"id": token.id}));
+    let result = store
+        .update_token(&id, |token| {
+            if let Some(enabled) = body.enabled {
+                token.enabled = enabled;
+            }
+            if let Some(note) = &body.note {
+                token.note = Some(note.clone());
+            }
+            if let Some(user) = &body.user {
+                token.user = (!user.is_empty()).then(|| user.clone());
+            }
+            if let Some(models) = &body.models {
+                token.models = models.clone();
+            }
+            if let Some(backends) = &body.backends {
+                token.backends = backends.clone();
+            }
+            if let Some(value) = body.rpm {
+                token.rpm = (value > 0).then_some(value);
+            }
+            if let Some(value) = body.concurrency {
+                token.concurrency = (value > 0).then_some(value);
+            }
+            if let Some(lanes) = &body.model_lanes {
+                token.model_lanes = (!lanes.is_empty()).then(|| lanes.clone());
+            }
+            if let Some(value) = body.daily_tokens {
+                token.daily_tokens = (value > 0).then_some(value);
+            }
+            if let Some(value) = body.monthly_tokens {
+                token.monthly_tokens = (value > 0).then_some(value);
+            }
+            if let Some(admin) = body.admin {
+                token.admin = admin;
+            }
+        })
+        .await;
+    match result {
+        Ok(Some(_)) => {
+            balancer.audit("token_updated", json!({"id": id}));
             axum::Json(json!({"ok": true})).into_response()
         }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown token"})),
+        )
+            .into_response(),
         Err(err) => store_err(&err),
     }
 }
@@ -461,29 +495,32 @@ pub(crate) async fn admin_token_rotate(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("users and tokens need one");
     };
-    let Some(mut token) = store.snapshot().tokens.get(&id).cloned() else {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({"ok": false, "error": "unknown token"})),
-        )
-            .into_response();
-    };
     let secret = format!("ib_{}", random_hex(32));
     let hint = token_hint(&secret);
-    token.hash = hash_secret(&secret);
-    token.hint = hint.clone();
-    match store.put_token(&token).await {
-        Ok(_) => {
-            balancer.audit("token_rotated", json!({"id": token.id}));
+    let hash = hash_secret(&secret);
+    match store
+        .update_token(&id, |token| {
+            token.hash = hash.clone();
+            token.hint = hint.clone();
+        })
+        .await
+    {
+        Ok(Some(_)) => {
+            balancer.audit("token_rotated", json!({"id": id}));
             axum::Json(json!({
                 "ok": true,
-                "id": token.id,
+                "id": id,
                 "hint": hint,
                 "token": secret,
                 "message": "the previous secret stops working now",
             }))
             .into_response()
         }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"ok": false, "error": "unknown token"})),
+        )
+            .into_response(),
         Err(err) => store_err(&err),
     }
 }
@@ -527,9 +564,11 @@ pub(crate) async fn admin_auth_mode(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("users and tokens need one");
     };
-    let mut settings = store.snapshot().settings;
-    settings.auth_mode = Some(mode.clone());
-    match store.put_settings(&settings).await {
+    let chosen = mode.clone();
+    match store
+        .update_settings(|settings| settings.auth_mode = Some(chosen.clone()))
+        .await
+    {
         Ok(_) => {
             balancer.audit("auth_mode", json!({"mode": mode}));
             axum::Json(json!({"ok": true, "auth_mode": mode})).into_response()
@@ -568,24 +607,38 @@ pub(crate) async fn admin_model_lanes(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("users and tokens need one");
     };
-    let mut settings = store.snapshot().settings;
-    settings.model_lanes = (!body.models.is_empty()).then_some(body.models);
-    settings.model_lanes_default = body.default_lanes.filter(|limit| *limit > 0);
-    settings.model_lanes_total = (!body.totals.is_empty()).then_some(body.totals);
-    settings.model_lanes_total_default = body.total_default.filter(|limit| *limit > 0);
-    if let Some(policy) = body.policy.as_deref() {
-        let policy = policy.trim().to_ascii_lowercase();
-        if policy != "local" && policy != "closed" {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({"ok": false, "error": "policy must be local or closed"})),
-            )
-                .into_response();
+    let policy = match body.policy.as_deref() {
+        Some(policy) => {
+            let policy = policy.trim().to_ascii_lowercase();
+            if policy != "local" && policy != "closed" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"ok": false, "error": "policy must be local or closed"})),
+                )
+                    .into_response();
+            }
+            Some(policy)
         }
-        settings.lane_store_policy = Some(policy);
-    }
-    match store.put_settings(&settings).await {
+        None => None,
+    };
+    let models = (!body.models.is_empty()).then_some(body.models);
+    let default_lanes = body.default_lanes.filter(|limit| *limit > 0);
+    let totals = (!body.totals.is_empty()).then_some(body.totals);
+    let total_default = body.total_default.filter(|limit| *limit > 0);
+    let update = store
+        .update_settings(|settings| {
+            settings.model_lanes = models.clone();
+            settings.model_lanes_default = default_lanes;
+            settings.model_lanes_total = totals.clone();
+            settings.model_lanes_total_default = total_default;
+            if let Some(policy) = &policy {
+                settings.lane_store_policy = Some(policy.clone());
+            }
+        })
+        .await;
+    match update {
         Ok(_) => {
+            let settings = store.snapshot().settings;
             balancer.audit(
                 "model_lanes",
                 json!({

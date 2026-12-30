@@ -181,17 +181,29 @@ fn rollup_sink_records_hour_and_day_buckets_per_model() {
             assert_eq!(bucket, utc_day());
         }
     }
-    let day_big = &rows[&format!("tok{ROLLUP_SEP}{}{ROLLUP_SEP}cx/gpt-6.2-astra", utc_day())];
+    let day_big = &rows[&crate::usage::rollup_local_key(
+        "tok",
+        &utc_day(),
+        "cx/gpt-6.2-astra",
+        Some("writer"),
+    )];
     assert_eq!(day_big.usage.requests, 2);
     assert_eq!(day_big.usage.prompt, 110);
     assert_eq!(day_big.usage.cached, 25);
     assert_eq!(day_big.usage.reasoning, 10);
-    let day_small = &rows[&format!("tok{ROLLUP_SEP}{}{ROLLUP_SEP}auto-medium", utc_day())];
+    let day_small = &rows[&crate::usage::rollup_local_key(
+        "tok",
+        &utc_day(),
+        "auto-medium",
+        Some("writer"),
+    )];
     assert_eq!(day_small.usage.requests, 1);
     assert_eq!(day_small.usage.prompt, 7);
-    assert!(rows.contains_key(&format!(
-        "tok{ROLLUP_SEP}{}{ROLLUP_SEP}auto-medium",
-        utc_hour()
+    assert!(rows.contains_key(&crate::usage::rollup_local_key(
+        "tok",
+        &utc_hour(),
+        "auto-medium",
+        Some("writer"),
     )));
     assert_eq!(
         dirty.read().unwrap().len(),
@@ -206,6 +218,82 @@ fn rollup_sink_records_hour_and_day_buckets_per_model() {
     assert_eq!(day.cached, 25);
     assert_eq!(day.reasoning, 10);
     assert_eq!(day.requests, 3);
+    drop(rows);
+    drop(legacy);
+
+    // A token reassigned mid-day starts its own row for the new owner instead
+    // of merging into the old owner's row.
+    let second = UsageSink {
+        map: Arc::new(StdRwLock::new(HashMap::new())),
+        token: "tok".to_string(),
+        day: utc_day(),
+        month: utc_month(),
+        rollup: Some(RollupSink {
+            map: Arc::clone(&map),
+            dirty: Arc::clone(&dirty),
+            token: "tok".to_string(),
+            hour: utc_hour(),
+            day: utc_day(),
+            user: Some("editor".to_string()),
+        }),
+    };
+    second.record(50, 20, 0, 0, Some("auto-medium"));
+    let rows = map.read().unwrap();
+    let old = &rows[&crate::usage::rollup_local_key(
+        "tok",
+        &utc_day(),
+        "auto-medium",
+        Some("writer"),
+    )];
+    let new = &rows[&crate::usage::rollup_local_key(
+        "tok",
+        &utc_day(),
+        "auto-medium",
+        Some("editor"),
+    )];
+    assert_eq!(old.user.as_deref(), Some("writer"));
+    assert_eq!(new.user.as_deref(), Some("editor"));
+    assert_eq!(new.usage.prompt, 50);
+    assert_eq!(old.usage.prompt, 7);
+    let key = crate::usage::rollup_local_key("tok", "2026-12-30", "auto-medium", Some("editor"));
+    assert_eq!(
+        split_rollup_key_full(&key),
+        Some(("tok", "2026-12-30", "auto-medium", Some("editor")))
+    );
+    // Keys written by an older process (no user suffix) still parse.
+    assert_eq!(
+        split_rollup_key_full("tok\u{1f}2026-12-30\u{1f}auto-medium"),
+        Some(("tok", "2026-12-30", "auto-medium", None))
+    );
+}
+
+#[test]
+fn stale_usage_windows_of_any_node_are_detected() {
+    assert!(stale_usage_window(
+        "usage.mira.abc123.2026-12-09",
+        "2026-12-30",
+        "2026-12"
+    ));
+    assert!(stale_usage_window(
+        "usage.zeus.abc123.2026-11",
+        "2026-12-30",
+        "2026-12"
+    ));
+    assert!(!stale_usage_window(
+        "usage.zeus.abc123.2026-12-30",
+        "2026-12-30",
+        "2026-12"
+    ));
+    assert!(!stale_usage_window(
+        "usage.zeus.abc123.2026-12",
+        "2026-12-30",
+        "2026-12"
+    ));
+    assert!(!stale_usage_window(
+        "rollup.zeus.abc123.2026-12-30.m",
+        "2026-12-30",
+        "2026-12"
+    ));
 }
 
 #[test]
@@ -217,8 +305,14 @@ fn rollup_keys_round_trip_and_retention_fences() {
     );
     assert_eq!(store::parse_rollup_key("rollup.zeus.tok1.2026-12-28"), None);
     assert_eq!(store::parse_rollup_key("usage.zeus.tok1.2026-12-28"), None);
+    // The current key has a trailing user slug; the identity quadruple is the
+    // same, and only extra segments beyond five are malformed.
     assert_eq!(
-        store::parse_rollup_key("rollup.zeus.tok1.2026-12-28T03.slug.extra"),
+        store::parse_rollup_key("rollup.zeus.tok1.2026-12-28T03.slug.u_editor"),
+        Some(("zeus", "tok1", "2026-12-28T03", "slug"))
+    );
+    assert_eq!(
+        store::parse_rollup_key("rollup.zeus.tok1.2026-12-28T03.slug.u_editor.extra"),
         None
     );
 

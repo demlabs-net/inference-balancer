@@ -21,7 +21,7 @@ const LANE_SWEEP_EVERY: Duration = Duration::from_secs(15);
 
 /// CAS retries for one counter update: contention is short-lived, so a few
 /// rounds are enough; giving up parks the request instead of over-admitting.
-const LANE_CAS_ATTEMPTS: usize = 64;
+pub(super) const LANE_CAS_ATTEMPTS: usize = 64;
 
 /// Plain NATS subject: a lane was released anywhere in the fleet. Every node
 /// wakes its parked lane waiters immediately instead of waiting out the poll.
@@ -524,7 +524,7 @@ fn lane_heartbeat_key(instance: &str) -> String {
 
 /// JetStream reports a lost CAS race as "wrong last sequence" (code 10071) or
 /// "key already exists" for a concurrent create.
-fn cas_conflict(text: &str) -> bool {
+pub(super) fn cas_conflict(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("wrong last sequence")
         || text.contains("wronglastsequence")

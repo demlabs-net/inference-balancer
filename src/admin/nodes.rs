@@ -365,10 +365,11 @@ pub(crate) async fn admin_enable(
     backend.enabled.store(body.enabled, Ordering::Relaxed);
     let mut persisted = false;
     if let Some(store) = balancer.store.as_ref() {
-        if let Some(mut row) = store.snapshot().backends.get(&body.name).cloned() {
-            row.enabled = body.enabled;
-            persisted = store.put_backend(&row).await.is_ok();
-        }
+        persisted = store
+            .update_backend(&body.name, |row| row.enabled = body.enabled)
+            .await
+            .map(|updated| updated.is_some())
+            .unwrap_or(false);
     } else if !balancer.config_path.as_os_str().is_empty() {
         let (mut current, _) = read_config_checked(&balancer.config_path);
         if let Some(rows) = current.get_mut("backends").and_then(Value::as_array_mut) {

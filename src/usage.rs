@@ -19,6 +19,25 @@ pub(crate) struct UsageSink {
 /// a character no id or model name ever contains.
 pub(crate) const ROLLUP_SEP: char = '\u{1f}';
 
+/// Second local separator: the booked user appended to the row key, so a token
+/// reassigned mid-day/hour books new requests to a separate row instead of
+/// merging into the first owner's row. An absent user is an empty suffix.
+pub(crate) const ROLLUP_USER_SEP: char = '\u{1e}';
+
+/// The local row key (`token SEP bucket SEP model USR user`). Built here (and
+/// parsed back by `split_rollup_key_full`) so every producer agrees.
+pub(crate) fn rollup_local_key(
+    token: &str,
+    bucket: &str,
+    model: &str,
+    user: Option<&str>,
+) -> String {
+    format!(
+        "{token}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{model}{ROLLUP_USER_SEP}{}",
+        user.unwrap_or("")
+    )
+}
+
 /// One node's in-memory copy of its time-bucket rollups. `map` holds
 /// `token SEP bucket SEP model -> Rollup`; `dirty` names the rows touched
 /// since the last publish so the publisher ships only changes, not the whole
@@ -63,15 +82,13 @@ impl UsageSink {
             let mut map = rollup.map.write().unwrap();
             let mut dirty = rollup.dirty.write().unwrap();
             for bucket in [rollup.hour.as_str(), rollup.day.as_str()] {
-                let key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{model}", rollup.token);
+                let key = rollup_local_key(&rollup.token, bucket, &model, rollup.user.as_deref());
                 let entry = map.entry(key.clone()).or_default();
                 entry.usage.add(prompt, completion, cached, reasoning);
                 if entry.model.is_empty() {
                     entry.model = model.clone();
                 }
-                if entry.user.is_none() {
-                    entry.user = rollup.user.clone();
-                }
+                entry.user = rollup.user.clone();
                 dirty.insert(key);
             }
         }
@@ -221,7 +238,7 @@ impl Balancer {
             let Some((_, token, bucket, _)) = store::parse_rollup_key(key) else {
                 continue;
             };
-            let local_key = format!("{}{ROLLUP_SEP}{bucket}{ROLLUP_SEP}{}", token, row.model);
+            let local_key = rollup_local_key(token, bucket, &row.model, row.user.as_deref());
             let entry = local.entry(local_key.clone()).or_default();
             if (row.usage.tokens(), row.usage.requests)
                 > (entry.usage.tokens(), entry.usage.requests)
@@ -263,6 +280,7 @@ impl Balancer {
             // The last values that reached the store, so a tick with no new
             // traffic performs no KV writes.
             let mut shipped: HashMap<String, store::Usage> = HashMap::new();
+            let mut last_freeze_error: Option<std::time::Instant> = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 tick += 1;
@@ -304,7 +322,7 @@ impl Balancer {
                 };
                 let mut pending = dirty.into_iter();
                 while let Some(key) = pending.next() {
-                    let Some((token, bucket, model)) = split_rollup_key(&key) else {
+                    let Some((token, bucket, model, _)) = split_rollup_key_full(&key) else {
                         continue;
                     };
                     let rollup = match balancer.rollup_local.read().unwrap().get(&key) {
@@ -319,6 +337,20 @@ impl Balancer {
                         degraded = true;
                         break;
                     }
+                    // Migrate pre-attribution rows: the current key carries the
+                    // booked user; the old four-segment key is removed once the
+                    // totals are safely under the new key.
+                    let legacy = store::legacy_rollup_key(&node, token, bucket, model);
+                    let current = store::rollup_key(
+                        &node,
+                        token,
+                        bucket,
+                        model,
+                        rollup.user.as_deref(),
+                    );
+                    if legacy != current && store.snapshot().rollup.contains_key(&legacy) {
+                        let _ = store.delete_rollup(&legacy).await;
+                    }
                 }
                 // While the store cannot take writes, keep the on-disk cache
                 // fresh with the live counters: a restart mid-outage must not
@@ -327,6 +359,21 @@ impl Balancer {
                     let usage = balancer.usage_local.read().unwrap().clone();
                     let rollups = balancer.rollup_local.read().unwrap().clone();
                     store.cache_local_accounting(&node, &usage, &rollups);
+                } else {
+                    // Freeze the previous month's billing terms right after the
+                    // UTC boundary (and on the first tick after an upgrade), so
+                    // later price/plan edits cannot rewrite a closed month.
+                    if let Err(err) = crate::billing::freeze_closed_month(&store).await {
+                        let due = last_freeze_error
+                            .map(|at: std::time::Instant| at.elapsed() > Duration::from_secs(60))
+                            .unwrap_or(true);
+                        if due {
+                            eprintln!("[balancer] store: billing freeze failed: {err:#}");
+                            last_freeze_error = Some(std::time::Instant::now());
+                        }
+                    } else {
+                        last_freeze_error = None;
+                    }
                 }
                 // Retention sweep: half-hourly, so ledger size is bounded even
                 // though the publish path only ever touches live buckets.
@@ -335,34 +382,47 @@ impl Balancer {
                 // is not urgent during an outage.
                 if tick % 360 == 1 && !degraded {
                     prune_rollups(&balancer, &store, &node).await;
-                    prune_usage_windows(&balancer, &store, &node, &mut shipped).await;
+                    prune_usage_windows(&balancer, &store, &mut shipped).await;
                 }
             }
         });
     }
 }
 
-/// Drop this node's legacy `usage.<node>.<token>.<window>` rows for windows
-/// past: only the current day/month windows feed quotas and the usage widget,
-/// and the statistics ledger carries the history. Without this the bucket
-/// grows forever and every publish tick re-ships years of unchanged rows.
+/// Whether a legacy `usage.<node>.<token>.<window>` key is for a past window
+/// (neither the current UTC day nor the current month). Only the live windows
+/// feed quotas and the usage widget; history lives in the statistics ledger.
+pub(crate) fn stale_usage_window(key: &str, day: &str, month: &str) -> bool {
+    let Some(rest) = key.strip_prefix("usage.") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(_node), Some(_token), Some(window)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    window != day && window != month
+}
+
+/// Drop legacy `usage.<node>.<token>.<window>` rows for windows past — for
+/// EVERY node, so a decommissioned node's keys (mira, …) cannot sit in the
+/// bucket forever. Only the current day/month windows feed quotas and the
+/// usage widget, and the statistics ledger carries the history.
 async fn prune_usage_windows(
     balancer: &Balancer,
     store: &store::Store,
-    node: &str,
     shipped: &mut HashMap<String, store::Usage>,
 ) {
     let (day, month) = (utc_day(), utc_month());
-    let prefix = store::usage_prefix_for_node(node);
     let stale: Vec<String> = store
         .snapshot()
         .usage
         .keys()
-        .filter_map(|key| {
-            let rest = key.strip_prefix(&prefix)?;
-            let (_, window) = rest.split_once('.')?;
-            (window != day && window != month).then(|| key.clone())
-        })
+        .filter(|key| stale_usage_window(key, &day, &month))
+        .cloned()
         .collect();
     for key in stale {
         if let Err(err) = store.delete_usage(&key).await {
@@ -383,15 +443,28 @@ async fn prune_usage_windows(
 pub(crate) const ROLLUP_RETAIN_HOURS: u64 = 48;
 pub(crate) const ROLLUP_RETAIN_DAYS: u64 = 400;
 
-/// Split a local rollup key (`token SEP bucket SEP model`). `splitn(3)` keeps
-/// the model intact even if a client-supplied model name contains the separator.
-pub(crate) fn split_rollup_key(key: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = key.splitn(3, ROLLUP_SEP);
+/// Split a local rollup key (`token SEP bucket SEP model USR user`). Keys from
+/// an older process without the user suffix remain valid (`user = None`);
+/// `splitn(3)` on the first separator keeps a model containing the separator
+/// intact, and `rsplit_once` takes the user suffix appended after the model.
+pub(crate) fn split_rollup_key_full(
+    key: &str,
+) -> Option<(&str, &str, &str, Option<&str>)> {
+    let (main, user) = match key.rsplit_once(ROLLUP_USER_SEP) {
+        Some((main, user)) => (main, (!user.is_empty()).then_some(user)),
+        None => (key, None),
+    };
+    let mut parts = main.splitn(3, ROLLUP_SEP);
     let (Some(token), Some(bucket), Some(model)) = (parts.next(), parts.next(), parts.next())
     else {
         return None;
     };
-    Some((token, bucket, model))
+    Some((token, bucket, model, user))
+}
+
+/// Compatibility wrapper for callers that only need the identity triple.
+pub(crate) fn split_rollup_key(key: &str) -> Option<(&str, &str, &str)> {
+    split_rollup_key_full(key).map(|(token, bucket, model, _)| (token, bucket, model))
 }
 
 pub(crate) fn rollup_expired(bucket: &str, hour_cutoff: &str, day_cutoff: &str) -> bool {
@@ -408,16 +481,17 @@ pub(crate) fn rollup_expired(bucket: &str, hour_cutoff: &str, day_cutoff: &str) 
 async fn prune_rollups(balancer: &Balancer, store: &store::Store, node: &str) {
     let hour_cutoff = utc_hour_at(ROLLUP_RETAIN_HOURS);
     let day_cutoff = utc_day_at(ROLLUP_RETAIN_DAYS);
-    // Parse_rollup_key returns the node's key slug, not the display name.
-    let node_key = store::entity_key("", node);
+    // Expired buckets are deleted for every node: a decommissioned node never
+    // runs its own sweep, and a row whose bucket is past retention is dead
+    // regardless of which node wrote it. (The local ledger below is only ours.)
+    let _ = node;
     let stale: Vec<String> = store
         .snapshot()
         .rollup
         .keys()
         .filter_map(|key| {
-            let (key_node, _, bucket, _) = store::parse_rollup_key(key)?;
-            (key_node == node_key && rollup_expired(bucket, &hour_cutoff, &day_cutoff))
-                .then(|| key.clone())
+            let (_, _, bucket, _) = store::parse_rollup_key(key)?;
+            rollup_expired(bucket, &hour_cutoff, &day_cutoff).then(|| key.clone())
         })
         .collect();
     for key in stale {
@@ -426,8 +500,8 @@ async fn prune_rollups(balancer: &Balancer, store: &store::Store, node: &str) {
         }
     }
     let mut local = balancer.rollup_local.write().unwrap();
-    local.retain(|key, _| match split_rollup_key(key) {
-        Some((_, bucket, _)) => !rollup_expired(bucket, &hour_cutoff, &day_cutoff),
+    local.retain(|key, _| match split_rollup_key_full(key) {
+        Some((_, bucket, _, _)) => !rollup_expired(bucket, &hour_cutoff, &day_cutoff),
         None => false,
     });
 }

@@ -72,9 +72,98 @@ pub(crate) fn next_month(month: &str) -> String {
     }
 }
 
-/// Price every user's month. `rows` come from the statistics ledger
-/// (already fleet-merged), so billing and the stats tab never disagree.
+/// A month is billable only when its first day is still inside the 400-day
+/// day-bucket retention; earlier months would silently be partial.
+pub(crate) fn month_within_retention(month: &str, earliest_day: &str) -> bool {
+    format!("{month}-01").as_str() >= earliest_day
+}
+
+pub(crate) fn prev_month(month: &str) -> String {
+    let year: i64 = month[..4].parse().unwrap_or(1970);
+    let m: u32 = month[5..].parse().unwrap_or(1);
+    if m <= 1 {
+        format!("{:04}-12", year - 1)
+    } else {
+        format!("{year:04}-{:02}", m - 1)
+    }
+}
+
+/// Capture the current billing terms for a closed month.
+pub(crate) fn billing_month_from_snapshot(snapshot: &store::Snapshot) -> store::BillingMonth {
+    store::BillingMonth {
+        pricing: snapshot.pricing.clone(),
+        users: snapshot
+            .users
+            .iter()
+            .map(|(name, user)| {
+                (
+                    name.clone(),
+                    store::BillingUser {
+                        display: user.display.clone(),
+                        commercial: user.commercial,
+                        plan: user.plan.clone(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Freeze the just-closed month's price list and user plans/commercial flags
+/// if not frozen yet. Called by the publisher tick and before any admin edit
+/// that would change the current terms, so a later price or plan change never
+/// rewrites an already-closed month's bill.
+pub(crate) async fn freeze_closed_month(store: &store::Store) -> anyhow::Result<()> {
+    let current = utc_month();
+    let snapshot = store.snapshot();
+    // Every closed month that has ledger rows and no frozen terms yet (covers
+    // the first run after an upgrade as well as a missed month boundary), plus
+    // the immediately previous month even without usage (idle subscribers'
+    // flat price must not change retroactively).
+    let mut months: BTreeSet<String> = BTreeSet::new();
+    months.insert(prev_month(&current));
+    for key in snapshot.rollup.keys() {
+        let Some((_, _, bucket, _)) = store::parse_rollup_key(key) else {
+            continue;
+        };
+        if bucket.len() < 7 {
+            continue;
+        }
+        let month = &bucket[..7];
+        let valid = month
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| if i == 4 { c == b'-' } else { c.is_ascii_digit() });
+        if valid && month < current.as_str() {
+            months.insert(month.to_string());
+        }
+    }
+    months.retain(|month| !snapshot.billing.contains_key(month));
+    if months.is_empty() {
+        return Ok(());
+    }
+    let frozen = billing_month_from_snapshot(&snapshot);
+    for month in months {
+        store.put_billing_month(&month, &frozen).await?;
+    }
+    Ok(())
+}
+
+/// Price every user's month from the live fleet terms. `rows` come from the
+/// statistics ledger (already fleet-merged), so billing and the stats tab
+/// never disagree.
+#[allow(dead_code)] // kept for tests and single-snapshot callers
 pub(crate) fn compute_user_bills(snapshot: &store::Snapshot, rows: &[StatRow]) -> Vec<UserBill> {
+    compute_user_bills_with(snapshot.pricing.as_ref(), &snapshot.users, rows)
+}
+
+/// The billing computation against explicit terms: live pricing/users for the
+/// open month, or a frozen `BillingMonth` for a closed one.
+pub(crate) fn compute_user_bills_with(
+    pricing: Option<&store::PriceList>,
+    users: &BTreeMap<String, store::UserCfg>,
+    rows: &[StatRow],
+) -> Vec<UserBill> {
     // user -> (model -> summed usage)
     let mut per_user: BTreeMap<String, BTreeMap<String, store::Usage>> = Default::default();
     for row in rows {
@@ -90,17 +179,15 @@ pub(crate) fn compute_user_bills(snapshot: &store::Snapshot, rows: &[StatRow]) -
         entry.merge(&usage);
     }
 
-    let pricing = snapshot.pricing.as_ref();
-
     // Users seen in the ledger plus every configured user (so an idle
     // subscriber still shows their flat price).
     let mut names: BTreeSet<String> = per_user.keys().cloned().collect();
-    names.extend(snapshot.users.keys().cloned());
+    names.extend(users.keys().cloned());
 
     names
         .into_iter()
         .map(|name| {
-            let cfg = snapshot.users.get(&name);
+            let cfg = users.get(&name);
             let models = per_user.remove(&name).unwrap_or_default();
             let used: u64 = models
                 .values()
@@ -219,6 +306,20 @@ pub(crate) async fn billing_api(
         Some(m) => m.to_string(),
         None => utc_month(),
     };
+    // The ledger retains 400 days of day buckets. A month reaching before that
+    // cutoff would return a partial total as if it were the whole month; say
+    // so instead of reporting a shrinking bill.
+    let earliest_day = utc_day_at(ROLLUP_RETAIN_DAYS);
+    if !month_within_retention(&month, &earliest_day) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "ok": false,
+                "error": format!("month {month} is older than the rollup retention (from {earliest_day})"),
+            })),
+        )
+            .into_response();
+    }
     let dims: HashSet<String> = ["user", "model"].iter().map(|s| s.to_string()).collect();
     let own = balancer
         .rollup_local
@@ -237,12 +338,39 @@ pub(crate) async fn billing_api(
         model: None,
     };
     let rows = collect_stat_rows(&snapshot, &own, &node, &filter);
-    // A future month has no usage and must not bill configured subscribers
-    // their flat base price yet (the ledger has nothing for it anyway).
+    // Closed months use their frozen terms when present; the open month uses
+    // the live price list/users. A future month has no usage and must not
+    // bill configured subscribers their flat base price yet.
+    let frozen = snapshot.billing.get(&month);
+    let frozen_users: BTreeMap<String, store::UserCfg> = frozen
+        .map(|month| {
+            month
+                .users
+                .iter()
+                .map(|(name, user)| {
+                    (
+                        name.clone(),
+                        store::UserCfg {
+                            name: name.clone(),
+                            display: user.display.clone(),
+                            commercial: user.commercial,
+                            plan: user.plan.clone(),
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (pricing, users) = match frozen {
+        Some(month) => (month.pricing.as_ref(), &frozen_users),
+        None => (snapshot.pricing.as_ref(), &snapshot.users),
+    };
     let mut bills = if month.as_str() > utc_month().as_str() {
         Vec::new()
     } else {
-        compute_user_bills(&snapshot, &rows)
+        compute_user_bills_with(pricing, users, &rows)
     };
     bills.sort_by(|a, b| {
         b.total
@@ -275,8 +403,9 @@ pub(crate) async fn billing_api(
         "ok": true,
         "store": true,
         "month": month,
-        "currency": snapshot.pricing.as_ref().map(|p| p.currency.clone()).unwrap_or_default(),
-        "has_price_list": snapshot.pricing.is_some(),
+        "currency": pricing.map(|p| p.currency.clone()).unwrap_or_default(),
+        "has_price_list": pricing.is_some(),
+        "frozen": frozen.is_some(),
         "users": users,
         "totals": {
             "commercial": (commercial_total * 100.0).round() / 100.0,
@@ -309,22 +438,26 @@ pub(crate) async fn admin_pricing_save(
     let Some(store) = balancer.store.as_ref() else {
         return no_store("billing needs one");
     };
+    const MAX_PRICE: f64 = 1e9;
     let bad = body.plans.values().any(|plan| {
         !plan.price.is_finite()
             || plan.price < 0.0
+            || plan.price > MAX_PRICE
             || plan.overage.values().any(|rate| {
                 [rate.prompt, rate.completion, rate.cached, rate.reasoning]
                     .iter()
-                    .any(|v| !v.is_finite() || *v < 0.0)
+                    .any(|v| !v.is_finite() || *v < 0.0 || *v > MAX_PRICE)
             })
     });
     if bad {
         return (
             StatusCode::BAD_REQUEST,
-            axum::Json(json!({"ok": false, "error": "prices must be finite and non-negative"})),
+            axum::Json(json!({"ok": false, "error": "prices must be finite, non-negative and at most 1e9"})),
         )
             .into_response();
     }
+    // Freeze the closed month's terms before changing the price list.
+    let _ = freeze_closed_month(store).await;
     match store.put_pricing(&body).await {
         Ok(revision) => {
             balancer.audit(
