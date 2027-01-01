@@ -98,6 +98,11 @@ pub(crate) struct Backend {
     pub(crate) static_models: Vec<String>,
     /// Client model → upstream model, applied when the request is forwarded.
     pub(crate) model_map: HashMap<String, String>,
+    /// Compute-node grouping (see `BackendCfg::compute_node`); display only.
+    pub(crate) compute_node: Option<String>,
+    /// Pinned capacity for telemetry-less engines (`engine_slots`); the last
+    /// fallback before the conservative 1 slot.
+    pub(crate) engine_slots: Option<u32>,
 }
 
 pub(crate) fn backend_from_cfg(b: &BackendCfg) -> Backend {
@@ -125,6 +130,8 @@ pub(crate) fn backend_from_cfg(b: &BackendCfg) -> Backend {
         cloud: b.cloud || b.kind == "cloud",
         static_models: b.models.clone(),
         model_map: b.model_map.clone().unwrap_or_default(),
+        compute_node: b.compute_node.clone(),
+        engine_slots: b.engine_slots.filter(|v| *v > 0),
     }
 }
 
@@ -300,6 +307,27 @@ pub(crate) fn engine_capacity_from_hardware(value: &Value) -> Option<u32> {
         }
     }
     None
+}
+
+/// Slot count for an OpenAI-compatible backend: exact sidecar value > engine
+/// `/health` > vLLM KV concurrency > the config's `engine_slots` pin >
+/// conservative 1 (telemetry-less engines, cloud points). The pin sits below
+/// the live sources on purpose: an engine that starts reporting its slots
+/// later (a centralized guard, a newer build) is trusted over the operator's
+/// guess — the pin only rescues engines that publish nothing at all.
+pub(crate) fn openai_slot_capacity(
+    pinned: Option<u32>,
+    hardware: Option<&Value>,
+    health: Option<u32>,
+    metrics_text: &str,
+) -> u32 {
+    hardware
+        .and_then(engine_capacity_from_hardware)
+        .or(health)
+        .or_else(|| vllm_kv_capacity_from_metrics(metrics_text))
+        .or(pinned.filter(|v| *v > 0))
+        .unwrap_or(1)
+        .max(1)
 }
 
 /// Sum all samples of one Prometheus metric family from the `/metrics` text.

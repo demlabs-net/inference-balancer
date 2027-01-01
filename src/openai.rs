@@ -264,14 +264,15 @@ impl Balancer {
             }
         }
         // Live capacity: exact sidecar value > engine /health > vLLM KV
-        // concurrency > conservative 1 for telemetry-less/cloud endpoints.
-        let capacity = hardware
-            .as_ref()
-            .and_then(engine_capacity_from_hardware)
-            .or(health_capacity)
-            .or_else(|| vllm_kv_capacity_from_metrics(&text))
-            .unwrap_or(1)
-            .max(1);
+        // concurrency > the config's `engine_slots` pin > conservative 1 for
+        // telemetry-less/cloud endpoints (muse answers `/health` with bare
+        // `{"status":"ok"}` and has no `/metrics`, so it needs the pin).
+        let capacity = openai_slot_capacity(
+            backend.engine_slots,
+            hardware.as_ref(),
+            health_capacity,
+            &text,
+        );
         let running_u = running.ceil().max(0.0) as u32;
         let busy_slots = running_u.min(capacity);
         // Without per-request telemetry, the slot state follows the aggregate

@@ -266,6 +266,25 @@ fn dynamic_capacity_parsers_read_engine_telemetry() {
 }
 
 #[test]
+fn config_slot_pin_is_the_last_fallback_not_an_override() {
+    // muse-inference: bare {"status":"ok"} /health, no /metrics — only the
+    // operator's pin gives it a gate wider than one.
+    assert_eq!(openai_slot_capacity(Some(3), None, None, ""), 3);
+    assert_eq!(openai_slot_capacity(Some(1), None, None, ""), 1);
+    assert_eq!(openai_slot_capacity(None, None, None, ""), 1);
+    assert_eq!(openai_slot_capacity(Some(0), None, None, ""), 1);
+    // Any live source wins over the pin: an engine that starts reporting its
+    // real slots (a centralized guard) is trusted over the operator's guess.
+    assert_eq!(openai_slot_capacity(Some(3), None, Some(4), ""), 4);
+    let kv = "vllm:cache_config_info{kv_cache_max_concurrency=\"5.5\",engine=\"0\"} 1\n";
+    assert_eq!(openai_slot_capacity(Some(3), None, None, kv), 5);
+    assert_eq!(
+        openai_slot_capacity(Some(3), Some(&json!({"engine_slots": 6})), Some(4), kv),
+        6
+    );
+}
+
+#[test]
 fn sidecar_payload_accepts_an_array_and_an_object_with_totals() {
     let (records, totals) =
         parse_sidecar_payload(json!([{"prompt_tokens": 10}, {"prompt_tokens": 20}]));

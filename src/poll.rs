@@ -284,6 +284,11 @@ impl Balancer {
             .and_then(|c| c.get("max_positions"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
+        // Same last-resort pin as the OpenAI path: a Strata-family engine that
+        // reports no concurrency anywhere still gets the operator's number.
+        if requested == 0 {
+            requested = backend.engine_slots.unwrap_or(0);
+        }
         Ok(Polled {
             busy: active,
             requested: requested.max(1),

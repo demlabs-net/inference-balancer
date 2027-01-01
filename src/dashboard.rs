@@ -257,6 +257,7 @@ pub(crate) async fn dashboard_api(
             json!({
                 "kind": kind,
                 "label": label,
+                "compute_node": backend.as_ref().and_then(|b| b.compute_node.clone()),
                 "up": up,
                 "gate_slots": gate_slots,
                 "engine_slots": state.requested,
@@ -706,6 +707,7 @@ async fn engine_rows(balancer: &Arc<Balancer>) -> Vec<Value> {
             "name": backend.name,
             "kind": backend.kind,
             "label": backend.label,
+            "compute_node": backend.compute_node,
             "model": state.model,
             "up": state.up && enabled,
             "enabled": enabled,

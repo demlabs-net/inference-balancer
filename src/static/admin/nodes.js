@@ -28,7 +28,7 @@ function renderNodes() {
     const drain = rt.draining === true;
     const models = (rt.models || []).slice(0, 3).join(", ");
     return `<tr>
-      <td><b>${esc(b.name)}</b>${b.label ? ` <span class="muted">${esc(b.label)}</span>` : ""}</td>
+      <td><b>${esc(b.name)}</b>${b.label ? ` <span class="muted">${esc(b.label)}</span>` : ""}${b.compute_node ? ` <span class="muted"> · node: ${esc(b.compute_node)}</span>` : ""}</td>
       <td>${esc(b.kind || "")}${nodeType(b.kind).protocol !== b.kind ? `<span class="muted"> · ${esc(nodeType(b.kind).protocol)}</span>` : ""}${b.unified_memory === true ? `<span class="muted"> · unified</span>` : b.unified_memory === false ? `<span class="muted"> · discrete</span>` : ""}</td>
       <td>${b.base_url && (b.base_url.startsWith("unix:") || b.base_url.startsWith("ipc:")) ? "IPC" : "network"}</td>
       <td class="mono">${esc(b.base_url || "")}</td>
@@ -89,6 +89,8 @@ function openEditor(index) {
   $("#fTransport").value = transport;
   $("#fEndpoint").value = endpointOf(b);
   $("#fPriority").value = b.priority || 0;
+  $("#fCompute").value = b.compute_node || "";
+  $("#fSlots").value = b.engine_slots || 0;
   $("#fLabel").value = b.label || "";
   $("#fModels").value = (b.models || []).join(", ");
   $("#fModelMap").value = Object.entries(b.model_map || {}).map(([from, to]) => `${from}: ${to}`).join("\n");
@@ -134,6 +136,8 @@ function collectNode() {
     kind: $("#fKind").value,
     base_url: ep,
     priority: Number($("#fPriority").value || 0),
+    compute_node: $("#fCompute").value.trim() || undefined,
+    engine_slots: Number($("#fSlots").value || 0) || undefined,
     label: $("#fLabel").value.trim() || undefined,
     max_context: Number($("#fMaxCtx").value || 0) || undefined,
     hw_url: $("#fHw").value.trim() || undefined,
@@ -222,6 +226,10 @@ registerTab({
           <input id="fEndpoint" placeholder="http://127.0.0.1:8000"></div>
         <div class="field"><label>Priority <span class="hint" data-tip="Higher priority wins for new conversations when several nodes have a free slot. Stickiness still keeps an existing conversation where it is. 0 = normal.">?</span></label>
           <input id="fPriority" type="number" min="0" max="1000" value="0"></div>
+        <div class="field"><label>Compute node <span class="hint" data-tip="Physical machine this engine runs on. Backends sharing the same name are shown as ONE compute node on the dashboard: one card, its engines listed inside, the machine hardware once. Empty = the engine is its own node.">?</span></label>
+          <input id="fCompute" placeholder="Mac Studio"></div>
+        <div class="field"><label>Engine slots pin <span class="hint" data-tip="Pin the slot count for an engine that reports capacity nowhere (e.g. muse: /health is just status ok and there is no /metrics). 0 = discover live: sidecar /hw, then engine /health, then vLLM KV metrics. Any live source still wins over the pin.">?</span></label>
+          <input id="fSlots" type="number" min="0" value="0"></div>
         <div class="field"><label>Model label <span class="hint" data-tip="Optional display/model group name used by the dashboard. Empty = use the first model the node advertises.">?</span></label>
           <input id="fLabel" placeholder="model-0"></div>
         <div class="field"><label>Static models <span class="hint" data-tip="Cloud providers often expose no /v1/models: list the model ids here (comma-separated). They are advertised and routed exactly like engine-reported ones.">?</span></label>

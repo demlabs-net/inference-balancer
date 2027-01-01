@@ -452,6 +452,7 @@ impl Balancer {
                 "name": b.name,
                 "kind": b.kind,
                 "label": b.label,
+                "compute_node": b.compute_node,
                 "up": s.up && enabled,
                 "usable": is_usable,
                 "enabled": enabled,

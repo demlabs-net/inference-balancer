@@ -84,6 +84,17 @@ pub(crate) struct BackendCfg {
     /// (`qwen/qwen3.8-flash-next-2026-11-01`).
     #[serde(default)]
     pub(crate) model_map: Option<HashMap<String, String>>,
+    /// The physical machine this engine runs on. Several backends sharing one
+    /// id are ONE compute node: the dashboard groups their cards under it and
+    /// shows the machine's hardware once. Absent = the engine is its own node.
+    #[serde(default)]
+    pub(crate) compute_node: Option<String>,
+    /// Pinned slot count for an engine that reports no capacity anywhere
+    /// (no hw sidecar, no slot count in `/health`, no KV concurrency metric
+    /// — e.g. muse-inference's bare `{"status":"ok"}`). Only a fallback: any
+    /// live telemetry source still wins. Absent = telemetry only.
+    #[serde(default)]
+    pub(crate) engine_slots: Option<u32>,
 }
 
 /// One `context_slots` entry of a backend config.

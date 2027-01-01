@@ -102,6 +102,9 @@ export function flatEngine(name, e, node) {
   return {
     name: name || e.name,
     node: node || null,
+    // Physical machine grouping from the config: several engines on one host
+    // are one compute node (the `node` field above is the reporting balancer).
+    compute_node: e.compute_node || null,
     up: e.up === true,
     enabled: e.enabled !== false,
     draining: e.draining === true,
