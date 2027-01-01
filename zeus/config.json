@@ -107,7 +107,7 @@
     },
     {
       "api_key": null,
-      "base_url": "http://mac.demlabs:8012",
+      "base_url": "http://mac.demlabs:8011",
       "cloud": false,
       "context_slots": [],
       "enabled": true,
@@ -131,7 +131,7 @@
     },
     {
       "api_key": null,
-      "base_url": "http://0.metal.infer.demlabs:8010",
+      "base_url": "http://0.metal.infer.demlabs:8000",
       "cloud": false,
       "context_slots": [],
       "enabled": true,
