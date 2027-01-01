@@ -83,6 +83,76 @@
       "requests_url": "http://mac.demlabs:8099/requests",
       "telemetry_token": "${MAC_TELEMETRY_TOKEN}",
       "vision": false
+    },
+    {
+      "api_key": null,
+      "base_url": "http://zeus.demlabs:8091",
+      "cloud": false,
+      "context_slots": [],
+      "enabled": true,
+      "hw_url": "http://zeus.demlabs:8091/hw",
+      "kind": "vllm",
+      "label": "Qwen4-35B-A3B-NVFP4",
+      "max_context": 262144,
+      "model_map": {
+        "auto": "auto-medium"
+      },
+      "models": [],
+      "name": "MacBook M3 Max",
+      "order": 4,
+      "priority": 0,
+      "requests_url": null,
+      "telemetry_token": null,
+      "unified_memory": true,
+      "vision": false
+    },
+    {
+      "api_key": null,
+      "base_url": "http://mac.demlabs:8012",
+      "cloud": false,
+      "context_slots": [],
+      "enabled": true,
+      "hw_url": null,
+      "kind": "vllm",
+      "label": "muse-glimmer-1.5",
+      "max_context": 1048576,
+      "model_map": {
+        "muse-glimmer-1.5": "glimmer_1_5"
+      },
+      "models": [
+        "muse-glimmer-1.5"
+      ],
+      "name": "Mac Studio Glimmer",
+      "order": 5,
+      "priority": 100,
+      "requests_url": null,
+      "telemetry_token": null,
+      "unified_memory": true,
+      "vision": false
+    },
+    {
+      "api_key": null,
+      "base_url": "http://0.metal.infer.demlabs:8010",
+      "cloud": false,
+      "context_slots": [],
+      "enabled": true,
+      "hw_url": null,
+      "kind": "vllm",
+      "label": "muse-glimmer-1.5",
+      "max_context": 131072,
+      "model_map": {
+        "muse-glimmer-1.5": "glimmer_1_5"
+      },
+      "models": [
+        "muse-glimmer-1.5"
+      ],
+      "name": "Mac M4 Pro Glimmer",
+      "order": 6,
+      "priority": 10,
+      "requests_url": null,
+      "telemetry_token": null,
+      "unified_memory": true,
+      "vision": false
     }
   ],
   "dashboard_token": "${DASHBOARD_TOKEN}"
